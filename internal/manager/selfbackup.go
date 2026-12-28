@@ -30,7 +30,7 @@ import (
 
 	"golang.org/x/crypto/argon2"
 
-	"github.com/BlameTheDNS/HassFleet/internal/enroll"
+	"github.com/TheTractorHacker/HassFleet/internal/enroll"
 )
 
 const (

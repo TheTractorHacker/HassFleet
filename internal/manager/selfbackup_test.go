@@ -15,10 +15,10 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/BlameTheDNS/HassFleet/internal/connector"
-	"github.com/BlameTheDNS/HassFleet/internal/enroll"
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
-	"github.com/BlameTheDNS/HassFleet/internal/hatest"
+	"github.com/TheTractorHacker/HassFleet/internal/connector"
+	"github.com/TheTractorHacker/HassFleet/internal/enroll"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/hatest"
 )
 
 // postRestore sends a backup to a HassFleet that is not set up yet.

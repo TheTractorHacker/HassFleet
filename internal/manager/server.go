@@ -17,8 +17,8 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/BlameTheDNS/HassFleet/internal/enroll"
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/enroll"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
 )
 
 //go:embed web

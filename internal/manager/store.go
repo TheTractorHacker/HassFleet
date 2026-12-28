@@ -22,7 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/BlameTheDNS/HassFleet/internal/enroll"
+	"github.com/TheTractorHacker/HassFleet/internal/enroll"
 )
 
 // Instance is one Home Assistant the manager looks after.

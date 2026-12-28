@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BlameTheDNS/HassFleet/internal/connector"
-	"github.com/BlameTheDNS/HassFleet/internal/enroll"
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
-	"github.com/BlameTheDNS/HassFleet/internal/hatest"
-	"github.com/BlameTheDNS/HassFleet/internal/proto"
+	"github.com/TheTractorHacker/HassFleet/internal/connector"
+	"github.com/TheTractorHacker/HassFleet/internal/enroll"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/hatest"
+	"github.com/TheTractorHacker/HassFleet/internal/proto"
 )
 
 func newTestManager(t *testing.T) *Manager {

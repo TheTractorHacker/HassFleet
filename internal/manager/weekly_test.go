@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
-	"github.com/BlameTheDNS/HassFleet/internal/hatest"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/hatest"
 )
 
 func TestLastSlot(t *testing.T) {

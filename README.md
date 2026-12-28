@@ -24,7 +24,7 @@ Pick one.
 ```yaml
 services:
   hassfleet:
-    image: ghcr.io/blamethedns/hassfleet:latest
+    image: ghcr.io/thetractorhacker/hassfleet:latest
     restart: unless-stopped
     ports:
       - "8080:8080"   # dashboard (keep on your LAN or behind a reverse proxy)
@@ -37,7 +37,7 @@ services:
 
 **As an app on one main Home Assistant**: add this repository to the app
 store (Settings › Apps › App store › ⋮ › Repositories, add
-`https://github.com/BlameTheDNS/HassFleet`) and install **HassFleet**.
+`https://github.com/TheTractorHacker/HassFleet`) and install **HassFleet**.
 
 Open the dashboard and follow the guided setup: create the admin account, set
 up two-factor sign-in, set the address connectors use, and add your first

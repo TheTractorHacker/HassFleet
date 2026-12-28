@@ -22,9 +22,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/BlameTheDNS/HassFleet/internal/connector"
-	"github.com/BlameTheDNS/HassFleet/internal/enroll"
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/connector"
+	"github.com/TheTractorHacker/HassFleet/internal/enroll"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
 )
 
 var version = "dev"
