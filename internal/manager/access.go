@@ -486,7 +486,7 @@ func (m *Manager) apiCreateInvite(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) apiDeleteInvite(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	found := false
-	_ = m.store.Update(func(d *Data) error {
+	err := m.store.Update(func(d *Data) error {
 		for i, iv := range d.Invites {
 			if iv.ID == id {
 				d.Invites = append(d.Invites[:i], d.Invites[i+1:]...)
@@ -498,6 +498,10 @@ func (m *Manager) apiDeleteInvite(w http.ResponseWriter, r *http.Request) {
 	})
 	if !found {
 		writeErr(w, http.StatusNotFound, "unknown invite")
+		return
+	}
+	if err != nil {
+		writeNotSaved(w, err)
 		return
 	}
 	m.audit(r, "info", "", "Invite link withdrawn")

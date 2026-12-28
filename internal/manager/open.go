@@ -758,10 +758,13 @@ func (m *Manager) apiOpenDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	changed := false
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		changed, d.OpenDomain = d.OpenDomain != domain, domain
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	if changed {
 		m.closeOpen(func(*openSession) bool { return true })
 		if domain == "" {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -51,6 +52,12 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// writeNotSaved answers a change that could not be written to disk.
+func writeNotSaved(w http.ResponseWriter, err error) {
+	log.Printf("not saved: %v", err)
+	writeErr(w, http.StatusInternalServerError, "HassFleet could not save this, so nothing changed. Check that its data folder is writable and has free space")
 }
 
 // ---- HTTP server --------------------------------------------------------
@@ -296,18 +303,24 @@ func (m *Manager) apiSetupAddress(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		d.PublicAddress = addr
 		if d.SetupStep < 2 {
 			d.SetupStep = 2
 		}
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (m *Manager) apiSetupFinish(w http.ResponseWriter, r *http.Request) {
-	_ = m.store.Update(func(d *Data) error { d.SetupDone, d.SetupStep = true, 3; return nil })
+	if err := m.store.Update(func(d *Data) error { d.SetupDone, d.SetupStep = true, 3; return nil }); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	m.audit(r, "info", "", "Setup finished")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -374,10 +387,13 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("keep between 1 and %d backup copies per instance", maxKeepCopies))
 		return
 	}
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		d.PublicAddress, d.PollSeconds, d.BackupDays, d.KeepCopies = addr, req.PollSeconds, req.BackupDays, req.KeepCopies
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	m.pruneCopies(req.KeepCopies)
 	m.audit(r, "info", "", fmt.Sprintf("Settings changed: connector address %s, check every %ds, backup warning after %d days, keep %d backup copies", addr, req.PollSeconds, req.BackupDays, req.KeepCopies))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

@@ -27,4 +27,5 @@ year.
 Backup copies of other instances (when you switch them on) are kept in
 `backups` in the same folder, so they are also part of this Home Assistant's
 own backups. Keep the number of copies low (Settings › Backups) if that
-makes its backups too large.
+makes its backups too large. HassFleet leaves 1 GB of the disk free: a copy
+that would use that is not made.

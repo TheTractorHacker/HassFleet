@@ -268,6 +268,9 @@ func (m *Manager) restore(b *selfBackup) error {
 	var events []Event
 	_ = json.Unmarshal(b.Files[fileEvents], &events)
 
+	// No event is saved in between, over the activity log that is restored.
+	m.eventsMu.Lock()
+	defer m.eventsMu.Unlock()
 	// The settings are written last: until then a restart finds a HassFleet
 	// that is not set up, and the restore can be done again.
 	err = m.store.replace(d, b.Files[fileKey], func() error {

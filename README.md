@@ -174,6 +174,10 @@ backup and keeps the newest 3 (Settings › Backups). Copies are stored in
 rights can download them. An encrypted backup stays encrypted: HassFleet
 cannot open it, so keep the instance's backup key.
 
+A copy stops when more arrives than the backup's size. HassFleet also leaves
+1 GB of its disk free: a copy that would use that is not made, and the
+activity log says so.
+
 For instances with a connector, the instance's owner must allow it first:
 turn on **Allow backup copies** in the HassFleet Connector app's
 configuration, or give the Docker connector `HASSFLEET_BACKUP_COPIES=true`.
@@ -222,7 +226,18 @@ moves more easily than an IP address.
   part of the connection key). A connection key works once and expires after
   7 days; the connector then uses its own token, which you can revoke by
   removing the instance.
-- Direct-mode tokens are stored encrypted.
+- Direct-mode tokens are stored encrypted. HassFleet reads at most 32 MB of
+  one answer from Home Assistant.
+- A connector throws away its token only when HassFleet says it is revoked
+  (the instance was removed, or the token no longer matches). On any other
+  refusal, and when HassFleet cannot save an enrollment (a full disk), it
+  keeps trying.
+- On the connector port, what has not signed in yet is limited: 16 KB per
+  connection, 32 connections at once per address and 256 in all. Refused
+  connectors are listed in Activity once per address per hour (at most 20
+  addresses); the HassFleet log has every one.
+- A change that cannot be saved is reported as failed and does not take
+  effect.
 - Put the dashboard behind HTTPS (for example Zoraxy) if you open it from
   outside your home. The dashboard port does not need to be exposed for
   connectors.
@@ -238,7 +253,12 @@ Signing in:
   Repeated failed sign-ins are slowed down per address and per account.
 - Changing the password, recovery codes, authenticator or passkeys, and
   downloading HassFleet's own backup, asks for the password and a code again.
-- Activity shows who did what, and from which address.
+- Activity shows who did what, and from which address. It keeps the last 2000
+  actions of signed-in people, 500 other events and, apart from those, 100
+  from people who were not signed in (failed sign-ins, refused connectors), so
+  nobody outside can push out the rest. The page shows the newest 200. If
+  `events.json` cannot be read at start, it is kept as
+  `events.json.damaged-<time>`.
 
 ## Development
 

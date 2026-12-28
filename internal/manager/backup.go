@@ -131,6 +131,54 @@ func (m *Manager) keepCopies() int {
 	return n
 }
 
+// A copy leaves copyReserve free, so that HassFleet can still save its own
+// data. Variables so tests can stand in for a full disk.
+var (
+	freeSpace             = diskSpace
+	copyReserve     int64 = 1 << 30
+	spaceCheckEvery int64 = 16 << 20
+)
+
+// roomFor tells whether n more bytes still leave the reserve free. When the
+// free space cannot be read, the copy goes ahead.
+func roomFor(dir string, n int64) error {
+	free, _, err := freeSpace(dir)
+	if err != nil || free-copyReserve >= n {
+		return nil
+	}
+	return fmt.Errorf("not enough room: %s is free where HassFleet keeps its data, and %s of that stays free", sizeText(free), sizeText(copyReserve))
+}
+
+// copyWriter writes a copy of a backup and stops when more arrives than the
+// backup's size, or when the disk gets too full.
+type copyWriter struct {
+	w       io.Writer
+	dir     string
+	size    int64 // of the backup, 0 when not known
+	n       int64 // written
+	checked int64 // there was room up to here
+}
+
+func (c *copyWriter) Write(p []byte) (int, error) {
+	end := c.n + int64(len(p))
+	if c.size > 0 && end > c.size {
+		return 0, fmt.Errorf("more arrived than the %s this backup is said to be", sizeText(c.size))
+	}
+	if end > c.checked {
+		next := max(int64(len(p)), spaceCheckEvery)
+		if c.size > 0 {
+			next = min(next, c.size-c.n)
+		}
+		if err := roomFor(c.dir, next); err != nil {
+			return 0, err
+		}
+		c.checked = c.n + next
+	}
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
 // copyBackup downloads a backup into HassFleet, checks it and reports the
 // result, then removes the oldest copies beyond the number to keep. It
 // returns an error when there is no copy.
@@ -145,6 +193,11 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	if b.Size > 0 {
+		if err := roomFor(dir, b.Size); err != nil {
+			return err
+		}
+	}
 	part := filepath.Join(dir, b.ID+".tar.part")
 	f, err := os.OpenFile(part, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -153,13 +206,15 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	ctx, cancel := context.WithTimeout(context.Background(), copyWait)
 	defer cancel()
 	var n int64
+	// What is sent is up to the other end, so it is not taken on trust.
+	to := &copyWriter{w: f, dir: dir, size: b.Size}
 	if in.Mode == "direct" {
 		var c *ha.Client
 		if c, err = m.directClient(in); err == nil {
-			n, err = c.DownloadBackup(ctx, b.ID, b.Agent, f)
+			n, err = c.DownloadBackup(ctx, b.ID, b.Agent, to)
 		}
 	} else {
-		n, err = m.download(in, proto.Request{Op: proto.OpBackupDownload, BackupID: b.ID, Agent: b.Agent}, f)
+		n, err = m.download(in, proto.Request{Op: proto.OpBackupDownload, BackupID: b.ID, Agent: b.Agent}, to)
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -545,13 +600,16 @@ func (m *Manager) apiCopyBackups(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		if p := d.instance(in.ID); p != nil {
 			p.CopyBackups = req.On
 			in = *p
 		}
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	if req.On {
 		m.audit(r, "info", in.Name, "Backup copies switched on")
 		m.mu.Lock()

@@ -12,10 +12,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -26,6 +28,10 @@ const (
 	featureInstall = 1
 	featureBackup  = 8
 )
+
+// maxResponse is the most read of one answer. A direct instance's address
+// can point at any server. A variable so tests can shorten it.
+var maxResponse int64 = 32 << 20
 
 // Client is a small Home Assistant API client.
 type Client struct {
@@ -222,7 +228,12 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	lr := &io.LimitedReader{R: resp.Body, N: maxResponse + 1}
+	err = json.NewDecoder(lr).Decode(out)
+	if lr.N <= 0 {
+		return fmt.Errorf("%s %s: the answer is too large", method, url)
+	}
+	return err
 }
 
 type stateObj struct {
@@ -553,6 +564,7 @@ func (c *Client) dialWS(ctx context.Context) (*wsConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	conn.SetReadLimit(maxResponse)
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetReadDeadline(dl)
 	} else {
@@ -743,7 +755,8 @@ func ValidRestart(kind string) bool {
 // Restart restarts Home Assistant or reboots the machine. Home Assistant
 // checks its configuration before a restart and refuses when it is not
 // valid; before a reboot HassFleet asks for that check itself. When Home
-// Assistant goes down while answering, the restart is under way.
+// Assistant goes down while answering, the restart is under way. When the
+// request could not be sent at all, that is an error.
 func (c *Client) Restart(ctx context.Context, kind string) error {
 	var path string
 	body := map[string]any{}
@@ -771,7 +784,13 @@ func (c *Client) Restart(ctx context.Context, kind string) error {
 	default:
 		return errors.New("unknown kind of restart")
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL+path, jsonBody(body))
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
+		if i.Err == nil {
+			sent.Store(true)
+		}
+	}}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), "POST", c.BaseURL+path, jsonBody(body))
 	if err != nil {
 		return err
 	}
@@ -779,7 +798,10 @@ func (c *Client) Restart(ctx context.Context, kind string) error {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil // the connection dropped: Home Assistant is going down
+		if sent.Load() {
+			return nil // the connection dropped: Home Assistant is going down
+		}
+		return fmt.Errorf("the restart could not be sent to Home Assistant: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 300 || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable {

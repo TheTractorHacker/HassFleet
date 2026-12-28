@@ -53,3 +53,7 @@ It is off until you switch it on, and HassFleet cannot do that for you.
 
 Paste a new connection key (HassFleet: instance menu › **New connection key**)
 and restart the app.
+
+While HassFleet cannot be reached or cannot save, the connector keeps trying
+with what it has. It stops with a message in its log when the connection key
+is refused, or after HassFleet says its token is revoked.

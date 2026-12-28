@@ -165,13 +165,43 @@ func (s *Store) View(fn func(d *Data)) {
 	fn(&s.d)
 }
 
-// Update runs fn with the data locked and saves when fn returns nil.
+// Update runs fn with the data locked and saves when fn returns nil. When
+// saving fails the data is put back as it was, so that nothing is in effect
+// that would be gone after a restart.
 func (s *Store) Update(fn func(d *Data) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before, err := json.Marshal(&s.d)
+	if err != nil {
+		return err
+	}
+	if err := fn(&s.d); err != nil {
+		return err
+	}
+	if err := s.save(); err != nil {
+		var old Data
+		if uerr := json.Unmarshal(before, &old); uerr != nil {
+			return errors.Join(err, uerr)
+		}
+		s.d = old
+		return err
+	}
+	return nil
+}
+
+// UpdateKeep is Update for using something up, such as a one-time code: the
+// change stays in memory when it cannot be saved, so it is not used twice.
+func (s *Store) UpdateKeep(fn func(d *Data) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := fn(&s.d); err != nil {
 		return err
 	}
+	return s.save()
+}
+
+// save writes the data. Call with s.mu held.
+func (s *Store) save() error {
 	raw, err := json.MarshalIndent(&s.d, "", "  ")
 	if err != nil {
 		return err

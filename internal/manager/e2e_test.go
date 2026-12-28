@@ -30,7 +30,12 @@ func newTestManager(t *testing.T) *Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() {
+		ln.Close()
+		// Connectors may still be going: no event may be written while the
+		// data folder is removed.
+		m.eventsMu.Lock()
+	})
 	go m.serveControlOn(ln)
 	_ = m.store.Update(func(d *Data) error { d.PublicAddress = ln.Addr().String(); return nil })
 	return m

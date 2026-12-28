@@ -539,7 +539,7 @@ func useRecovery(u *User, code string) bool {
 // checkSecondFactor verifies a TOTP or recovery code for user id and saves
 // the change (used step or spent recovery code).
 func (m *Manager) checkSecondFactor(userID, code string) (recovery bool, left int, ok bool) {
-	_ = m.store.Update(func(d *Data) error {
+	_ = m.store.UpdateKeep(func(d *Data) error {
 		u := d.userByID(userID)
 		if u == nil || u.TOTPSecret == "" {
 			return errors.New("no user")
@@ -665,7 +665,7 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
 		m.sessions.fail(lockKeysIP(ip), lockKeysUser(req.Username))
-		m.addEvent(Event{Level: "warning", Text: fmt.Sprintf("Failed login for %q", trimTo(req.Username, 40)), IP: ip, Kind: kindSecurity})
+		m.addEvent(Event{Level: "warning", Text: fmt.Sprintf("Failed login for %q", trimTo(req.Username, 40)), IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "wrong username or password")
 		return
 	}
@@ -714,7 +714,7 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 			m.sessions.drop(tok)
 			clearSessionCookies(w, r)
 		}
-		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, IP: ip, Kind: kindSecurity})
+		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "that code is not right")
 		return
 	}
@@ -811,14 +811,17 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	sealed := m.store.seal(string(ss.totpPending))
 	codes, hashes := newRecoveryCodes()
 	var name string
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		u := d.userByID(ss.userID)
 		if u == nil {
 			return errors.New("no user")
 		}
 		u.TOTPSecret, u.TOTPLastStep, u.RecoveryHashes, name = sealed, st, hashes, u.Username
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	newTok := m.sessions.rotate(tok, stateFull)
 	setSessionCookie(w, r, newTok)
 	if ss.state == stateFull {
@@ -843,12 +846,15 @@ func (m *Manager) apiRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 	}
 	codes, hashes := newRecoveryCodes()
 	u := currentUser(r)
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		if x := d.userByID(u.ID); x != nil {
 			x.RecoveryHashes = hashes
 		}
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	m.audit(r, "info", "", "New recovery codes made (old ones no longer work)")
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 }
@@ -900,12 +906,15 @@ func (m *Manager) apiPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		if x := d.userByID(u.ID); x != nil {
 			x.PasswordHash = string(nh)
 		}
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	m.dropUser(u.ID, u.Token)
 	m.audit(r, "info", "", "Password changed (other sessions logged out)")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1008,14 +1017,17 @@ func (m *Manager) apiPasskeyRegisterFinish(w http.ResponseWriter, r *http.Reques
 		name = "Passkey"
 	}
 	name = trimTo(name, 60)
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		x := d.userByID(u.ID)
 		if x == nil {
 			return errors.New("no user")
 		}
 		x.Passkeys = append(x.Passkeys, Passkey{ID: base64.RawURLEncoding.EncodeToString(cred.ID), Name: name, RPID: rpid, Credential: *cred, Created: time.Now().UTC()})
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	m.audit(r, "info", "", fmt.Sprintf("Passkey %q added for %s", name, rpid))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1032,7 +1044,7 @@ func (m *Manager) apiPasskeyDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	u, id := currentUser(r), r.PathValue("id")
 	var name string
-	_ = m.store.Update(func(d *Data) error {
+	err := m.store.Update(func(d *Data) error {
 		x := d.userByID(u.ID)
 		if x == nil {
 			return errors.New("no user")
@@ -1048,6 +1060,10 @@ func (m *Manager) apiPasskeyDelete(w http.ResponseWriter, r *http.Request) {
 	})
 	if name == "" {
 		writeErr(w, http.StatusNotFound, "unknown passkey")
+		return
+	}
+	if err != nil {
+		writeNotSaved(w, err)
 		return
 	}
 	m.audit(r, "info", "", fmt.Sprintf("Passkey %q removed", name))
@@ -1114,7 +1130,7 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 	cred, err := wa.FinishDiscoverableLogin(handler, *pl.data, r)
 	if err != nil || cred == nil {
 		m.sessions.fail(lockKeysIP(ip))
-		m.addEvent(Event{Level: "warning", Text: "Failed passkey sign-in", IP: ip, Kind: kindSecurity})
+		m.addEvent(Event{Level: "warning", Text: "Failed passkey sign-in", IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "the passkey was not accepted")
 		return
 	}
@@ -1125,7 +1141,7 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 	}
 	now := time.Now().UTC()
 	id := base64.RawURLEncoding.EncodeToString(cred.ID)
-	_ = m.store.Update(func(d *Data) error {
+	_ = m.store.UpdateKeep(func(d *Data) error {
 		if u := d.userByID(userID); u != nil {
 			for i := range u.Passkeys {
 				if u.Passkeys[i].ID == id {
