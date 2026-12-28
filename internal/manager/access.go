@@ -562,9 +562,6 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if req.Role == "admin" {
 			acc = nil
 		}
-		if u.Role == "admin" && req.Role != "admin" {
-			d.voidNotifyCode()
-		}
 		u.Role, u.Access = req.Role, acc
 		d.pruneInvites(time.Now()) // links of someone who is no longer an admin
 		return nil
@@ -592,9 +589,6 @@ func (m *Manager) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
 			return errors.New("HassFleet needs at least one admin")
 		}
 		name = u.Username
-		if u.Role == "admin" {
-			d.voidNotifyCode()
-		}
 		for i, o := range d.Users {
 			if o == u {
 				d.Users = append(d.Users[:i], d.Users[i+1:]...)

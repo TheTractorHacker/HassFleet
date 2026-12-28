@@ -35,6 +35,7 @@ type Instance struct {
 	TokenHash   string    `json:"token_hash,omitempty"`
 	CodeHash    string    `json:"code_hash,omitempty"`
 	CodeExpires time.Time `json:"code_expires,omitempty"`
+	CodeBy      string    `json:"code_by,omitempty"`   // the user who made that code
 	URL         string    `json:"url,omitempty"`       // direct mode
 	EncToken    string    `json:"enc_token,omitempty"` // direct mode, AES-GCM
 	Group       string    `json:"group,omitempty"`     // Group.ID
