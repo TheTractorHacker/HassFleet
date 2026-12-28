@@ -1,7 +1,7 @@
 /* HassFleet dashboard. Plain JavaScript, no build step. */
 "use strict";
 
-const REPO_URL = "https://github.com/TheTractorHacker/HassFleet";
+const REPO_URL = "https://github.com/TheTractorHacker/hassfleet-addons";
 const ADD_REPO_LINK = "https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=" + encodeURIComponent(REPO_URL);
 
 // Material Design Icons (the set Home Assistant uses).
@@ -1050,7 +1050,7 @@ function startWizard(opts) {
       <ol class="steps">
         <li><div>Add the HassFleet app repository to that Home Assistant.
           <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px"><a class="btn outlined" href="${ADD_REPO_LINK}" target="_blank" rel="noopener">${ic("open", "xs")}Add to my Home Assistant</a></div>
-          <div class="muted" style="margin-top:6px;font-size:12px">Or by hand: Settings › Apps › App store › ⋮ › Repositories, add <span class="mono">${esc(REPO_URL)}</span></div></div></li>
+          <div class="muted" style="margin-top:6px;font-size:12px">Or by hand: Settings › Apps › Install app › ⋮ › Repositories, add <span class="mono">${esc(REPO_URL)}</span></div></div></li>
         <li><div>Install <b>HassFleet Connector</b> from the app store.</div></li>
         <li><div>Open the app's <b>Configuration</b> tab, paste this connection key, save, and start the app.${keyBox}
           <div class="muted" style="margin-top:6px;font-size:12px">The key works once and expires in 7 days.</div></div></li>

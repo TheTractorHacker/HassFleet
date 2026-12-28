@@ -15,9 +15,17 @@ HassFleet shows the instance as connected within a few seconds.
 
 The connector only answers a fixed set of requests:
 
-- read the Home Assistant version, pending updates, Repairs, backup list,
-  devices that do not respond, low batteries, the processor and memory use,
-  and the warnings and errors in the system log
+- read the Home Assistant, OS and Supervisor versions, the type of
+  installation and machine, the location name and time zone, the host name, and
+  the number of integrations and entities
+- read the addresses of this Home Assistant: external, local (also its network
+  IP address) and Home Assistant Cloud
+- read pending updates, Repairs, integrations that failed to start, the backup
+  list, devices that do not respond, low batteries (all by name, with their
+  page), disk, processor and memory use, and the warnings and errors in the
+  system log
+- read the name of the Home Assistant user it acts as, and the names of the
+  `notify` services, which often include the names of phones
 - install updates you selected in HassFleet, with a backup first if you chose that
 - look for new versions, and skip a version
 - restart Home Assistant (also in safe mode) or reboot the machine

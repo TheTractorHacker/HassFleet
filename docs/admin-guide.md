@@ -28,7 +28,8 @@ addresses and numbers will differ.
 11. [Settings](#settings)
 12. [Security](#security)
 13. [Reverse proxy and trusted proxies](#reverse-proxy-and-trusted-proxies)
-14. [Troubleshooting](#troubleshooting)
+14. [Cloudflare](#cloudflare)
+15. [Troubleshooting](#troubleshooting)
 
 ## What was tried and what was not
 
@@ -45,7 +46,7 @@ Tried on 2026-12-28 with HassFleet 0.13.0 and Home Assistant Container
 **Not tried.** These are described from the program's code and its README, so
 they may not work as written:
 
-- The Home Assistant app connector (and it cannot be installed now, see below).
+- The Home Assistant app connector.
 - Home Assistant OS and Supervised.
 - Sending notifications.
 - Opening Home Assistant through HassFleet.
@@ -76,8 +77,7 @@ can see:
 - Warnings and errors from the Home Assistant log. Log lines can contain names
   of devices, people and network addresses.
 - Devices that do not respond and low batteries, by name.
-- Disk, memory and processor use, only with the Home Assistant app connector
-  (which cannot be installed today, see below).
+- Disk, memory and processor use, only with the Home Assistant app connector.
 - The backups there are, the list of copies in HassFleet, and when the
   instance was online.
 
@@ -95,8 +95,8 @@ backup is encrypted in Home Assistant.
 
 **The two ways of connecting are very different.**
 
-- **Docker connector (preferred for other people's homes).** Their access
-  token stays on their machine. The connector accepts a fixed list of requests
+- **Connector, app or Docker (preferred for other people's homes).** No access
+  token leaves their machine. The connector accepts a fixed list of requests
   (status, updates, restart, backup, log, notify messages). Backup copies and
   opening through HassFleet work only if **they** switch them on in the
   connector. Without opening, HassFleet has no way to control their devices or
@@ -110,6 +110,7 @@ backup is encrypted in Home Assistant.
 
 **How they can end it.**
 
+- Connector app: they stop and uninstall it under **Settings › Apps**.
 - Docker connector: they stop and remove the connector container.
 - Direct connection: they delete the long-lived access token in Home Assistant
   (their profile › **Security**).
@@ -162,17 +163,32 @@ After setup: go to **Fleet** and choose **Add instance**.
 
 | Choice on screen | Use it for | Available now? |
 |---|---|---|
-| **Home Assistant app** | Home Assistant OS, Supervised | **No** |
-| **Docker container** | Home Assistant Container | Yes, after you build the image |
+| **Home Assistant app** | Home Assistant OS, Supervised | Yes (not tried on those) |
+| **Docker container** | Home Assistant Container | Yes |
 | **Direct connection** | Any Home Assistant that HassFleet can reach | Yes |
 
-**The Home Assistant app way does not work today**, although the screen marks
-it **Recommended** and selects it for you. No HassFleet images are published
-and the repository is private, so Home Assistant cannot install the app. For
-Home Assistant OS or Supervised, use **Direct connection** (not tried on those
-installations).
+The app and the Docker image are public. HassFleet itself and its source are
+not.
 
-### Create a token (needed for both ways)
+### Connector app (not tried)
+
+1. Choose **Add instance**, enter a **Name**, choose **Home Assistant app**,
+   then **Next**, and check the address the connector connects to.
+2. On that Home Assistant, use **Add to my Home Assistant**, or add
+   `https://github.com/TheTractorHacker/hassfleet-addons` under **Settings ›
+   Apps › Install app › ⋮ › Repositories**.
+3. Install **HassFleet Connector**, paste the connection key in its
+   **Configuration** tab, save and start it. No token is needed.
+4. Wait until the window says the instance is connected, choose **Continue**,
+   then **Finish**. Keep the window open until then: **Cancel**, the X or the
+   Esc key (during first-run setup: **Back**) removes the new instance and the
+   key stops working.
+
+The key works once and expires after 7 days. For a new one: ⋮ menu › **New
+connection key**, paste it in the app's **Configuration** tab and restart the
+app.
+
+### Create a token (Docker connector and direct connection)
 
 1. In the Home Assistant you want to add, log in as an **administrator**.
 2. Open your profile › **Security** › **Long-lived access tokens**.
@@ -206,30 +222,6 @@ changes.
 
 ### Docker connector
 
-**First get the connector image onto the machine where that Home Assistant
-runs.** Do this before you open **Add instance**. The image is not published,
-so use one of these:
-
-- **Build it on that machine.** You need Docker, git and access to the private
-  GitHub repository:
-
-  ```sh
-  git clone https://github.com/TheTractorHacker/HassFleet.git
-  cd HassFleet
-  docker build --target connector --build-arg VERSION=0.13.0 -t hassfleet-connector .
-  ```
-
-- **Build it on the HassFleet computer and send it over.** This only works if
-  both machines have the same kind of processor (`uname -m` shows the same
-  answer on both). `USER@HOST` is your login on the other machine:
-
-  ```sh
-  docker build --target connector --build-arg VERSION=0.13.0 -t hassfleet-connector /home/dockhub/HassFleet
-  docker save hassfleet-connector | ssh USER@HOST docker load
-  ```
-
-**Then connect it.**
-
 1. In HassFleet, choose **Add instance**, enter a **Name**, choose **Docker
    container**, then **Next**.
 2. Check the line **The connector connects to …**. It must be an address that
@@ -241,26 +233,18 @@ so use one of these:
 
    ![The connection address and the Compose text for the Docker connector](images/add-docker.png)
 
-4. **Replace the image line.** The screen shows
-   `ghcr.io/thetractorhacker/hassfleet-connector:latest`, which does not
-   exist. It must read:
-
-   ```yaml
-       image: hassfleet-connector
-   ```
-
-5. Fill in `HA_URL` with the address of Home Assistant (use the machine's IP
+4. Fill in `HA_URL` with the address of Home Assistant (use the machine's IP
    address; `localhost` would mean the connector container itself) and
    `HA_TOKEN` with the token.
-6. Optional: to allow backup copies, add this under `environment:`, indented
+5. Optional: to allow backup copies, add this under `environment:`, indented
    like the other lines:
 
    ```yaml
          HASSFLEET_BACKUP_COPIES: "true"
    ```
 
-7. In the folder with that file, run `docker compose up -d`.
-8. Wait until the window says the instance is connected, choose **Continue**,
+6. In the folder with that file, run `docker compose up -d`.
+7. Wait until the window says the instance is connected, choose **Continue**,
    then **Finish**.
 
 **Keep the Add instance window open until the instance has connected.** If you
@@ -375,7 +359,8 @@ time. Every instance that can make a backup is already ticked.
 
 ### Keep copies of every new backup
 
-1. For a Docker connector, the connector needs
+1. A connector has to allow it. App: switch on **Allow backup copies** in its
+   **Configuration** tab and restart it. Docker:
    `HASSFLEET_BACKUP_COPIES: "true"` (see above), followed by
    `docker compose up -d`. A direct connection needs nothing.
 2. On the instance page, in the **Backups** card, switch on **Copy every new
@@ -577,7 +562,9 @@ HassFleet. It works only with a connector and needs:
    dashboard. Enter the domain under **Domain for instances**, choose **Save**,
    then **Test**. The dashboard itself needs a name outside that domain, for
    example `hassfleet.example.com`.
-2. The owner's permission in the connector: `HASSFLEET_ALLOW_OPENING: "true"`.
+2. The owner's permission in the connector: **Allow opening from HassFleet** in
+   the app's **Configuration** tab, or `HASSFLEET_ALLOW_OPENING: "true"` for
+   Docker.
 3. The switch in the **Open through HassFleet** card on the instance page.
 
 What people do there, including their Home Assistant login, passes through
@@ -631,6 +618,27 @@ Without this setting, everyone shares one sign-in limit: one person's wrong
 passwords can lock the others out. List only the proxy, because a listed
 address can claim to be anyone.
 
+## Cloudflare
+
+Not tried. You can keep DNS at Cloudflare and use your own reverse proxy:
+
+- **Connector address:** a **DNS only** record (grey cloud) and a router
+  forward of TCP 7443 to this machine. Cloudflare's proxy does not carry port
+  7443, and it presents its own certificate, which connectors refuse. A Tunnel
+  does not work either: the connector cannot run `cloudflared`.
+- **Dashboard:** DNS only too, with your own proxy holding the certificate.
+  That is the simple choice.
+- **Proxied dashboard (orange cloud), if you want it:** Cloudflare then sees
+  what people send, passwords included. Uploads over 100 MB fail. The free
+  certificate does not cover `*.ha.example.com`, so opening instances through
+  HassFleet needs a paid certificate. Add Cloudflare's
+  [address ranges](https://www.cloudflare.com/ips/) to
+  `HASSFLEET_TRUSTED_PROXIES` next to your proxy's, or everyone who signs in
+  shows a Cloudflare address.
+
+Because the connector address gives away your public address anyway, proxying
+the dashboard hides little.
+
 ## Troubleshooting
 
 The HassFleet log is the first place to look: `docker logs hassfleet`.
@@ -646,11 +654,11 @@ The HassFleet log is the first place to look: `docker logs hassfleet`.
 | Direct connection: **Could not connect:** or **could not reach Home Assistant** | An admin sees the reason after **Could not connect:**; the log has it too. Check the URL from the HassFleet computer. A self-signed HTTPS certificate is not accepted. |
 | Direct connection: the address redirects | Use the address your browser ends up on, often `https://`. |
 | Token refused as not an administrator | Create the token while logged in as an administrator. |
-| Docker: image not found or pull denied | Build or load the image and use `image: hassfleet-connector`. |
-| Instance stays **Waiting for connector** | Run `docker compose logs` on that machine. Check the key is complete, the address is right and port 7443 is reachable. |
-| Connector says **connection key rejected** | Make a new one: ⋮ › **New connection key**. Put it in `HASSFLEET_KEY` and run `docker compose up -d`. |
-| Instance **Offline** | Check the machine and its network. For a connector, check its container is running. |
-| Copy fails: **copying backups is switched off** | Set `HASSFLEET_BACKUP_COPIES: "true"` on the connector and run `docker compose up -d`. |
+| Docker: image not found or pull denied | Use `image: ghcr.io/thetractorhacker/hassfleet-connector:latest` and check the machine can reach `ghcr.io`. |
+| Instance stays **Waiting for connector** | Read the app's **Log** tab, or run `docker compose logs` on that machine. Check the key is complete, the address is right and port 7443 is reachable. |
+| Connector says **connection key rejected** | Make a new one: ⋮ › **New connection key**. App: paste it in **Configuration** and restart. Docker: put it in `HASSFLEET_KEY` and run `docker compose up -d`. |
+| Instance **Offline** | Check the machine and its network. For a connector, check its app or container is running. |
+| Copy fails: **copying backups is switched off** | App: switch on **Allow backup copies** and restart it. Docker: set `HASSFLEET_BACKUP_COPIES: "true"` and run `docker compose up -d`. |
 | Copy fails: **not enough room** | Free disk space, or keep fewer copies. |
 | Backup fails: no place to store backups | Set up backups in Home Assistant (Settings › System › Backups). |
 | **Update selected** or **Restart…** is greyed out | The instance is offline, updating, restarting or busy with a backup. **Update selected** is also greyed out when nothing is ticked. |
