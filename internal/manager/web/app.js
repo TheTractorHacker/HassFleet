@@ -338,6 +338,7 @@ function sizeText(n) {
 // backupDialog asks what to back up. With one instance it backs up that one;
 // with more it asks which, and backs them up one after another.
 function backupDialog(list) {
+  if (!list.length) return toast("None of the instances can make backups from here.");
   const one = list.length === 1;
   const ok = (i) => canBackupNow(i);
   const anyCopies = list.some((i) => i.copies_allowed);

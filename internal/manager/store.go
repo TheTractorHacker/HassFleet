@@ -66,6 +66,7 @@ type Data struct {
 	SelfBackupAt  *time.Time      `json:"self_backup_at,omitempty"` // when HassFleet's own backup was last downloaded
 	Notify        *NotifySettings `json:"notify,omitempty"`
 	Instances     []*Instance     `json:"instances"`
+	RetiredNames  []string        `json:"retired_names,omitempty"` // open names of removed instances
 	Groups        []*Group        `json:"groups,omitempty"`
 	Invites       []*Invite       `json:"invites,omitempty"`
 }

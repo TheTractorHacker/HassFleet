@@ -429,8 +429,15 @@ func secureRequest(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
+// sessionToken returns the token the browser sent. Over HTTPS only the __Host-
+// cookie counts: pages on other names of the domain, such as an instance's, can
+// set the plain one.
 func sessionToken(r *http.Request) string {
-	for _, name := range []string{cookieSecure, cookiePlain} {
+	names := []string{cookieSecure, cookiePlain}
+	if secureRequest(r) {
+		names = names[:1]
+	}
+	for _, name := range names {
 		if c, err := r.Cookie(name); err == nil && c.Value != "" {
 			return c.Value
 		}
@@ -443,8 +450,11 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 	if secureRequest(r) {
 		name = cookieSecure
 	}
+	// The browser keeps the cookie longer than the session lasts: an instance
+	// opened late in a session outlives it, and the next sign-in has to know
+	// which session it replaces.
 	http.SetCookie(w, &http.Cookie{Name: name, Value: token, Path: "/", HttpOnly: true,
-		Secure: name == cookieSecure, SameSite: http.SameSiteStrictMode, MaxAge: int(absTimeout / time.Second)})
+		Secure: name == cookieSecure, SameSite: http.SameSiteStrictMode, MaxAge: int(2 * absTimeout / time.Second)})
 }
 
 func clearSessionCookies(w http.ResponseWriter, r *http.Request) {
@@ -816,10 +826,11 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 	if !hasTOTP {
 		state, next = stateEnroll, "enroll"
 	}
+	tok := m.sessions.create(id, state, ip)
 	if old := sessionToken(r); old != "" {
-		m.sessions.drop(old)
+		m.replaceSession(old, tok, id)
 	}
-	setSessionCookie(w, r, m.sessions.create(id, state, ip))
+	setSessionCookie(w, r, tok)
 	if state == stateEnroll {
 		m.addEvent(Event{Level: "info", Text: "Password accepted; two-factor setup required", User: name, IP: ip})
 	}
@@ -854,7 +865,7 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 		fails := 0
 		m.sessions.with(tok, func(s *session) { s.mfaFails++; fails = s.mfaFails })
 		if fails >= 5 {
-			m.sessions.drop(tok)
+			m.endSession(tok)
 			clearSessionCookies(w, r)
 		}
 		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, IP: ip, Kind: kindSecurity, Unauth: true})
@@ -862,7 +873,9 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	release()
-	setSessionCookie(w, r, m.sessions.rotate(tok, stateFull))
+	next := m.sessions.rotate(tok, stateFull)
+	m.replaceSession(tok, next, ss.userID)
+	setSessionCookie(w, r, next)
 	m.signedIn(ss.userID)
 	text := "Logged in"
 	if recovery {
@@ -877,6 +890,11 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) apiLogout(w http.ResponseWriter, r *http.Request) {
+	// Instance pages are on the same site, so their forms send the cookie too.
+	if r.Header.Get("X-HassFleet") != "1" {
+		writeErr(w, http.StatusForbidden, "missing request header")
+		return
+	}
 	if t := sessionToken(r); t != "" {
 		if ss := m.sessions.get(t, false); ss != nil && ss.state == stateFull {
 			var name string
@@ -887,8 +905,7 @@ func (m *Manager) apiLogout(w http.ResponseWriter, r *http.Request) {
 			})
 			m.addEvent(Event{Level: "info", Text: "Logged out", User: name, IP: clientIP(r)})
 		}
-		m.sessions.drop(t)
-		m.closeOpen(func(s *openSession) bool { return s.parent == t })
+		m.endSession(t)
 	}
 	clearSessionCookies(w, r)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -970,7 +987,7 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}); err != nil {
 		if errors.Is(err, errEnrolled) {
-			m.sessions.drop(tok)
+			m.endSession(tok)
 			clearSessionCookies(w, r)
 			writeErr(w, http.StatusUnauthorized, err.Error())
 			return
@@ -984,6 +1001,7 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		m.dropUser(ss.userID, newTok)
 		m.addEvent(Event{Level: "info", Text: "Authenticator app replaced", User: name, IP: clientIP(r), Kind: kindSecurity})
 	} else {
+		m.replaceSession(tok, newTok, ss.userID)
 		m.signedIn(ss.userID)
 		m.addEvent(Event{Level: "info", Text: "Two-factor sign-in set up", User: name, IP: clientIP(r)})
 	}
@@ -1308,10 +1326,11 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		}
 		return nil
 	})
+	next := m.sessions.create(userID, stateFull, ip)
 	if old := sessionToken(r); old != "" {
-		m.sessions.drop(old)
+		m.replaceSession(old, next, userID)
 	}
-	setSessionCookie(w, r, m.sessions.create(userID, stateFull, ip))
+	setSessionCookie(w, r, next)
 	m.signedIn(userID)
 	m.addEvent(Event{Level: "info", Text: "Logged in with a passkey", User: name, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

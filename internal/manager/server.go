@@ -775,6 +775,9 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 		for i, in := range d.Instances {
 			if in.ID == id {
 				name = in.Name
+				if in.OpenName != "" {
+					d.RetiredNames = append(d.RetiredNames, in.OpenName)
+				}
 				d.Instances = append(d.Instances[:i], d.Instances[i+1:]...)
 				return nil
 			}

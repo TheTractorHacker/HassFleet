@@ -107,7 +107,7 @@ func TestPasskeys(t *testing.T) {
 	u := newUser("admin", string(hash), "admin")
 	u.TOTPSecret = m.store.seal(string(secret))
 	_ = m.store.Update(func(d *Data) error { d.Users = append(d.Users, u); return nil })
-	cookie := cookiePlain + "=" + m.sessions.create(u.ID, stateFull, "127.0.0.1")
+	cookie := cookieSecure + "=" + m.sessions.create(u.ID, stateFull, "127.0.0.1")
 	step := time.Now().Unix() / 30
 
 	const rp, origin = "hf.example.test", "https://hf.example.test"
@@ -158,14 +158,14 @@ func TestPasskeys(t *testing.T) {
 		t.Fatalf("register finish: %d %v", r.StatusCode, out)
 	}
 
-	login := func(host, orig string, flags byte) (*http.Response, []byte) {
+	login := func(host, orig string, flags byte, cookie ...string) (*http.Response, []byte) {
 		r, begin := call("POST", "/api/login/passkey/begin", host, true, nil, "")
 		if r.StatusCode != 200 {
 			t.Fatalf("login begin: %d %v", r.StatusCode, begin)
 		}
 		ch := begin["options"].(map[string]any)["publicKey"].(map[string]any)["challenge"].(string)
 		body := key.assert(t, rp, orig, ch, flags)
-		resp, _ := call("POST", "/api/login/passkey/finish?token="+begin["token"].(string), host, true, body, "")
+		resp, _ := call("POST", "/api/login/passkey/finish?token="+begin["token"].(string), host, true, body, strings.Join(cookie, ""))
 		return resp, body
 	}
 
@@ -177,8 +177,12 @@ func TestPasskeys(t *testing.T) {
 	if r, _ := login(rp, origin, 0x01); r.StatusCode != 401 {
 		t.Fatalf("assertion without user verification accepted: %d", r.StatusCode)
 	}
-	// The real thing works and gives a full session.
-	r, body := login(rp, origin, 0x05)
+	// The real thing works and gives a full session. An instance opened from
+	// the session it replaces now belongs to the new one.
+	before := cookieSecure + "=" + m.sessions.create(u.ID, stateFull, "127.0.0.1")
+	opened := &openSession{user: u.ID, parent: strings.TrimPrefix(before, cookieSecure+"="), end: func() {}}
+	m.opener.byKey["x"] = opened
+	r, body := login(rp, origin, 0x05, before)
 	if r.StatusCode != 200 {
 		t.Fatalf("passkey login: %d", r.StatusCode)
 	}
@@ -191,6 +195,12 @@ func TestPasskeys(t *testing.T) {
 	if !strings.HasPrefix(session, cookieSecure+"=") {
 		t.Fatalf("session over https must use the __Host- cookie: %q", session)
 	}
+	m.opener.mu.Lock()
+	if opened.parent != strings.TrimPrefix(session, cookieSecure+"=") {
+		t.Error("the opened instance was not handed to the new session")
+	}
+	delete(m.opener.byKey, "x")
+	m.opener.mu.Unlock()
 	if r, _ := call("GET", "/api/instances", rp, true, nil, session); r.StatusCode != 200 {
 		t.Fatalf("session after passkey login: %d", r.StatusCode)
 	}

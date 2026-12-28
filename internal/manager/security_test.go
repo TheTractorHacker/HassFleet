@@ -473,3 +473,54 @@ func TestDirectConnectionCannotLookAround(t *testing.T) {
 		}
 	}
 }
+
+// Instance pages can set the plain cookie for the whole domain, so over HTTPS
+// it does not sign anyone in.
+func TestPlainCookieIsIgnoredOverHTTPS(t *testing.T) {
+	m := newTestManager(t)
+	h := m.Handler()
+	token := m.sessions.create(addUser(t, m, "admin", "admin", true).ID, stateFull, "192.0.2.1")
+	for _, x := range []struct {
+		cookie, proto string
+		want          int
+	}{
+		{cookiePlain, "http", 200},
+		{cookiePlain, "https", 401},
+		{cookieSecure, "https", 200},
+	} {
+		w := from(h, "192.0.2.1", "GET", "/api/instances", "", "Cookie", x.cookie+"="+token, "X-Forwarded-Proto", x.proto)
+		if w.Code != x.want {
+			t.Errorf("%s over %s: %d, want %d", x.cookie, x.proto, w.Code, x.want)
+		}
+	}
+}
+
+// A form on an instance's page can post to the dashboard, but cannot send the
+// request header.
+func TestLogoutNeedsTheRequestHeader(t *testing.T) {
+	m := newTestManager(t)
+	h := m.Handler()
+	token := m.sessions.create(addUser(t, m, "admin", "admin", true).ID, stateFull, "192.0.2.1")
+	for _, cookie := range []string{cookiePlain + "=" + token, ""} {
+		r := httptest.NewRequest("POST", "/api/logout", nil)
+		r.Header.Set("Cookie", cookie)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 403 || len(w.Result().Cookies()) != 0 || m.sessions.get(token, false) == nil {
+			t.Fatalf("logout without the header (cookie %q): %d %v", cookie, w.Code, w.Result().Cookies())
+		}
+	}
+}
+
+// The backup dialog reads the first instance of its list, which is empty when
+// no instance can make backups. There is no JavaScript test runner, so this
+// looks at the source.
+func TestBackupDialogWithNoInstances(t *testing.T) {
+	js, err := fs.ReadFile(webFS, "web/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(js), "function backupDialog(list) {\n  if (!list.length) return toast(") {
+		t.Fatal("backupDialog does not stop on an empty list")
+	}
+}

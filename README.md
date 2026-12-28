@@ -169,8 +169,14 @@ things.
    page.
 
 An open instance closes when you log out of HassFleet, when you lose the
-rights to manage it, after 30 minutes without use and after 12 hours. The
-card shows who has it open, and **Close all** disconnects everyone.
+rights to manage it, after 30 minutes without use and after 12 hours. When you
+sign in to HassFleet again in the same browser it stays open, and logging out
+still closes it; when someone else signs in there it closes. The card shows who
+has it open, and **Close all** disconnects everyone.
+
+The name of a removed instance is not used again, because the browser keeps
+that Home Assistant's login at its address: add `Julian` anew and it opens at
+`julian-2`.
 
 Good to know:
 
@@ -243,8 +249,10 @@ moves more easily than an IP address.
   What people do there does go through HassFleet, their Home Assistant login
   included, so allow it only for a HassFleet you trust.
 - Every instance opens on its own address with its own cookie. It cannot see
-  HassFleet's cookies, and pages of one instance cannot send requests to
-  another.
+  HassFleet's cookies or clear them (`Clear-Site-Data` is removed from its
+  answers), and pages of one instance cannot send requests to another. Over
+  HTTPS the dashboard accepts only its `__Host-` session cookie, which a page
+  on another name cannot set.
 - Connectors pin the manager's self-signed certificate (its fingerprint is
   part of the connection key). A connection key works once and expires after
   7 days; the connector then uses its own token, which you can revoke by

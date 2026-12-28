@@ -339,6 +339,7 @@ func NewFake() *Fake {
 		w.Header().Add("Set-Cookie", "ha=1; Path=/; Domain=example.com; HttpOnly")
 		w.Header().Add("Set-Cookie", "__Host-hassfleet=evil; Path=/; Secure")
 		w.Header().Add("Set-Cookie", "hassfleet_open=evil; Path=/")
+		w.Header().Set("Clear-Site-Data", `"cookies"`)
 		_ = json.NewEncoder(w).Encode(map[string]any{"method": r.Method, "host": r.Host, "query": r.URL.RawQuery, "path": r.URL.EscapedPath(), "headers": r.Header, "size": n})
 	})
 	mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {

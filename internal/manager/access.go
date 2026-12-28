@@ -779,7 +779,11 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 		m.dropUser(u.ID, "")
 		text = fmt.Sprintf("New password set with a reset link from %s; two-factor and passkeys cleared", by)
 	}
-	setSessionCookie(w, r, m.sessions.create(u.ID, stateEnroll, ip))
+	next := m.sessions.create(u.ID, stateEnroll, ip)
+	if old := sessionToken(r); old != "" {
+		m.replaceSession(old, next, u.ID)
+	}
+	setSessionCookie(w, r, next)
 	m.addEvent(Event{Level: "info", Text: text, User: u.Username, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]string{"next": "enroll"})
 }
