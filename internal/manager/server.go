@@ -259,7 +259,12 @@ func (m *Manager) apiSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.setupCode = ""
-	setSessionCookie(w, r, m.sessions.create(u.ID, stateEnroll, ip))
+	token, ok := m.newSession(u.ID, stateEnroll, ip, samePassword(string(hash)))
+	if !ok {
+		writeErr(w, http.StatusConflict, "the account was changed meanwhile; log in")
+		return
+	}
+	setSessionCookie(w, r, token)
 	m.addEvent(Event{Level: "info", Text: "Admin account created", User: u.Username, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]string{"next": "enroll"})
 }
@@ -580,14 +585,35 @@ func (m *Manager) stillMay(userID, id string, level int) (in Instance, ok bool) 
 	return in, ok
 }
 
+var errNotAllowed = errors.New("you may not make this change")
+
+// mayReconnect says why a user may not give a direct instance a new token or,
+// when moved, a new address.
+func mayReconnect(d *Data, userID string, in *Instance, moved bool) error {
+	u := d.userByID(userID)
+	switch {
+	case u == nil || in == nil || d.level(u, in) < lvlManage:
+		return errNotAllowed
+	case !moved:
+		return nil
+	case !mayAddTo(d, u, in.Group):
+		return fmt.Errorf("%w: only someone who may add instances here can change the address", errNotAllowed)
+	case u.Role != "admin" && d.Notify != nil && d.Notify.HAInstance == in.ID:
+		// Whoever chooses the address would receive the notifications.
+		return fmt.Errorf("%w: notifications are sent through this instance, so only an admin can change its address", errNotAllowed)
+	}
+	return nil
+}
+
+func mayAddTo(d *Data, u *User, group string) bool {
+	return u != nil && (u.Role == "admin" || (group != "" && d.group(group) != nil && d.groupLevel(u, group) >= lvlManage))
+}
+
 // mayAdd tells whether the caller may add instances to a group, and so choose
 // the address of a direct connection there.
 func (m *Manager) mayAdd(r *http.Request, group string) bool {
 	allowed := false
-	m.store.View(func(d *Data) {
-		me := d.userByID(currentUser(r).ID)
-		allowed = me != nil && (me.Role == "admin" || (group != "" && d.group(group) != nil && d.groupLevel(me, group) >= lvlManage))
-	})
+	m.store.View(func(d *Data) { allowed = mayAddTo(d, d.userByID(currentUser(r).ID), group) })
 	return allowed
 }
 
@@ -642,6 +668,9 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 	err := m.store.Update(func(d *Data) error {
 		if in.Group != "" && d.group(in.Group) == nil {
 			return errors.New("unknown group")
+		}
+		if !mayAddTo(d, d.userByID(currentUser(r).ID), in.Group) {
+			return errors.New("you may only add instances to a group you manage")
 		}
 		for _, other := range d.Instances {
 			if strings.EqualFold(other.Name, in.Name) {
@@ -910,8 +939,9 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	moved := address != in.URL && c.BaseURL != in.URL
-	if moved && !m.mayAdd(r, in.Group) {
-		writeErr(w, http.StatusForbidden, "only someone who may add instances here can change the address")
+	m.store.View(func(d *Data) { err = mayReconnect(d, currentUser(r).ID, d.instance(in.ID), moved) })
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -938,6 +968,10 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		if x.URL != in.URL {
 			return errMoved
 		}
+		// Checking took a while; the rights may be gone.
+		if err := mayReconnect(d, currentUser(r).ID, x, moved); err != nil {
+			return err
+		}
 		x.EncToken = m.store.seal(tok)
 		if moved {
 			x.URL = c.BaseURL
@@ -947,6 +981,8 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusBadRequest
 		if errors.Is(err, errMoved) {
 			status = http.StatusConflict
+		} else if errors.Is(err, errNotAllowed) {
+			status = http.StatusForbidden
 		}
 		writeErr(w, status, err.Error())
 		return

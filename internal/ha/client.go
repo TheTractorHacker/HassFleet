@@ -526,15 +526,16 @@ func kindOrder(k string) int {
 }
 
 type wsConn struct {
-	c  *websocket.Conn
-	id int
+	c      *websocket.Conn
+	id     int
+	client *Client
 }
 
 func (w *wsConn) call(msg map[string]any, out any) error {
 	w.id++
 	msg["id"] = w.id
 	if err := w.c.WriteJSON(msg); err != nil {
-		return err
+		return w.client.hide(err)
 	}
 	for {
 		var resp struct {
@@ -548,21 +549,21 @@ func (w *wsConn) call(msg map[string]any, out any) error {
 			} `json:"error"`
 		}
 		if err := w.c.ReadJSON(&resp); err != nil {
-			return err
+			return w.client.hide(err)
 		}
 		if resp.ID != w.id || resp.Type != "result" {
 			continue
 		}
 		if !resp.Success {
 			if resp.Error != nil {
-				return fmt.Errorf("%s: %s", resp.Error.Code, resp.Error.Message)
+				return w.client.refused(resp.Error.Code, resp.Error.Message)
 			}
 			return errors.New("command failed")
 		}
 		if out == nil {
 			return nil
 		}
-		return json.Unmarshal(resp.Result, out)
+		return w.client.hide(json.Unmarshal(resp.Result, out))
 	}
 }
 
@@ -593,7 +594,7 @@ func (c *Client) dialWS(ctx context.Context) (*wsConn, error) {
 		conn.Close()
 		return nil, errors.New("websocket authentication failed")
 	}
-	return &wsConn{c: conn}, nil
+	return &wsConn{c: conn, client: c}, nil
 }
 
 func (c *Client) wsDetails(ctx context.Context, st *Status, states []stateObj) error {

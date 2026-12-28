@@ -339,7 +339,7 @@ func TestOpenEnds(t *testing.T) {
 	_ = f.m.store.Update(func(d *Data) error { d.Users = append(d.Users, user); return nil })
 	start := func() (*browser, *websocket.Conn, apiClient) {
 		t.Helper()
-		tok := f.m.sessions.create(user.ID, stateFull, "")
+		tok := testSession(f.m, user.ID, stateFull, "")
 		api := apiClient{t, f.api.url, cookiePlain + "=" + tok}
 		code, out := api.send("POST", "/api/instances/"+f.id+"/open", "")
 		if code != 200 {

@@ -107,7 +107,7 @@ func TestPasskeys(t *testing.T) {
 	u := newUser("admin", string(hash), "admin")
 	u.TOTPSecret = m.store.seal(string(secret))
 	_ = m.store.Update(func(d *Data) error { d.Users = append(d.Users, u); return nil })
-	cookie := cookieSecure + "=" + m.sessions.create(u.ID, stateFull, "127.0.0.1")
+	cookie := cookieSecure + "=" + testSession(m, u.ID, stateFull, "127.0.0.1")
 	step := time.Now().Unix() / 30
 
 	const rp, origin = "hf.example.test", "https://hf.example.test"
@@ -185,7 +185,7 @@ func TestPasskeys(t *testing.T) {
 	}
 	// The real thing works and gives a full session. An instance opened from
 	// the session it replaces now belongs to the new one.
-	before := cookieSecure + "=" + m.sessions.create(u.ID, stateFull, "127.0.0.1")
+	before := cookieSecure + "=" + testSession(m, u.ID, stateFull, "127.0.0.1")
 	opened := &openSession{user: u.ID, parent: strings.TrimPrefix(before, cookieSecure+"="), end: func() {}}
 	m.opener.byKey["x"] = opened
 	r, body := login(rp, origin, 0x05, before)

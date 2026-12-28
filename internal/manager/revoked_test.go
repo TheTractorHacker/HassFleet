@@ -132,9 +132,8 @@ func TestRevokedSessionCannotSetAnAuthenticator(t *testing.T) {
 			_ = m.store.Update(func(d *Data) error { d.userByID(id).PasswordHash += "x"; return nil })
 		}, http.StatusConflict},
 	} {
-		token := m.sessions.create(id, stateFull, "198.51.100.1")
-		hash := m.passwordHash(id)
-		m.sessions.with(token, func(s *session) { s.totpPending, s.begunUnder = secret, hash })
+		token := testSession(m, id, stateFull, "198.51.100.1")
+		m.sessions.with(token, func(s *session) { s.totpPending = secret })
 		code := totpAt(secret, time.Now().Unix()/30)
 		body := &onRead{f: func() { x.revoke(token) }, r: strings.NewReader(`{"code":"` + code + `"}`)}
 		r := httptest.NewRequest("POST", "/api/2fa/confirm", body)
@@ -148,5 +147,54 @@ func TestRevokedSessionCannotSetAnAuthenticator(t *testing.T) {
 		if secretNow() != before {
 			t.Fatalf("%s: the authenticator was saved", x.name)
 		}
+	}
+}
+
+// A sign-in that was being checked while the password was reset gets no
+// session, and one that slipped in before the reset cannot change anything.
+func TestSignInDoesNotOutliveAReset(t *testing.T) {
+	m := newTestManager(t)
+	id := addUser(t, m, "admin", "admin", true).ID
+	var old string
+	m.store.View(func(d *Data) { old = d.userByID(id).PasswordHash })
+	before := testSession(m, id, stateFull, "")
+	// As a reset does it: the store first, the sessions after.
+	_ = m.store.Update(func(d *Data) error { d.userByID(id).PasswordHash += "x"; return nil })
+	if _, ok := m.newSession(id, stateFull, "", samePassword(old)); ok {
+		t.Fatal("signed in with the old password")
+	}
+	var err error
+	m.store.View(func(d *Data) { err = m.stillValid(before, d.userByID(id)) })
+	if err != errPasswordChanged {
+		t.Fatalf("the older session may still change how to sign in: %v", err)
+	}
+}
+
+func TestOnlyAnAdminMovesTheNotificationInstance(t *testing.T) {
+	d := &Data{}
+	g := &Group{ID: "g", Name: "Family"}
+	d.Groups = []*Group{g}
+	admin := newUser("admin", "h", "admin")
+	manager := newUser("manager", "h", "user")
+	manager.Access = []Grant{{Group: "g", Level: "manage"}}
+	d.Users = []*User{admin, manager}
+	in := &Instance{ID: "i", Group: "g", Mode: "direct"}
+	d.Instances = []*Instance{in}
+	if err := mayReconnect(d, manager.ID, in, true); err != nil {
+		t.Fatalf("an ordinary instance: %v", err)
+	}
+	d.Notify = &NotifySettings{HAInstance: "i"}
+	if mayReconnect(d, manager.ID, in, true) == nil {
+		t.Fatal("a group manager may redirect the notifications")
+	}
+	if err := mayReconnect(d, manager.ID, in, false); err != nil {
+		t.Fatalf("replacing the token: %v", err)
+	}
+	if err := mayReconnect(d, admin.ID, in, true); err != nil {
+		t.Fatalf("admin: %v", err)
+	}
+	manager.Access = nil
+	if mayReconnect(d, manager.ID, in, false) == nil {
+		t.Fatal("allowed without rights")
 	}
 }

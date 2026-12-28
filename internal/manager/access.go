@@ -779,7 +779,11 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 		m.dropUser(u.ID, "")
 		text = fmt.Sprintf("New password set with a reset link from %s; two-factor and passkeys cleared", by)
 	}
-	next := m.sessions.create(u.ID, stateEnroll, ip)
+	next, ok := m.newSession(u.ID, stateEnroll, ip, samePassword(string(hash)))
+	if !ok {
+		writeErr(w, http.StatusConflict, "the account was changed meanwhile; log in")
+		return
+	}
 	if old := sessionToken(r); old != "" {
 		m.replaceSession(old, next, u.ID)
 	}

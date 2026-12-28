@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -62,6 +63,21 @@ func (c *Client) said(method, url string, status int, body string) string {
 	}
 	log.Printf("%s %q answered %d: %q", method, url, status, clip(body, 512))
 	return ""
+}
+
+var errorCode = regexp.MustCompile(`^[a-z_]{1,40}$`)
+
+// refused is a command that Home Assistant answered with an error. For a direct
+// connection only a plain error code is passed on.
+func (c *Client) refused(code, message string) error {
+	if !c.direct {
+		return fmt.Errorf("%s: %s", code, message)
+	}
+	log.Printf("direct connection to %q refused a command: %q %q", c.BaseURL, clip(code, 100), clip(message, 512))
+	if !errorCode.MatchString(code) {
+		return errors.New("command failed")
+	}
+	return errors.New(code)
 }
 
 // unreachable is a failure to talk to a direct connection. How it failed

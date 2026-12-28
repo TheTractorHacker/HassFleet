@@ -309,7 +309,7 @@ func signedIn(t *testing.T, m *Manager) string {
 	t.Helper()
 	u := newUser("admin", "x", "admin")
 	_ = m.store.Update(func(d *Data) error { d.Users = append(d.Users, u); return nil })
-	return cookiePlain + "=" + m.sessions.create(u.ID, stateFull, "127.0.0.1")
+	return cookiePlain + "=" + testSession(m, u.ID, stateFull, "127.0.0.1")
 }
 
 func TestDirectInstance(t *testing.T) {

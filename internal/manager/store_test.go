@@ -90,6 +90,8 @@ func TestUnsavedChangesAreNotReportedAsDone(t *testing.T) {
 		return u
 	}
 	before := user()
+	// Signed in with the password set above.
+	api.cookie = cookieOf(m, &before, stateFull)
 	defer breakSaving(t, m)()
 
 	step := func(code string) string { return `"password":"` + pw + `","code":"` + code + `"` }

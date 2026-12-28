@@ -281,7 +281,9 @@ func (m *Manager) waitBackup(in Instance) bool {
 	deadline := time.Now().Add(restartBackupWait)
 	for first := true; ; first = false {
 		m.mu.Lock()
-		busy := m.getLive(in.ID).backingUp()
+		// What an offline instance last said about a backup says nothing now.
+		l := m.getLive(in.ID)
+		busy := l.backingUp() && l.isOnline(in.Mode)
 		m.mu.Unlock()
 		if !busy {
 			return true

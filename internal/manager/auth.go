@@ -139,7 +139,7 @@ type session struct {
 
 	totpPending []byte                // secret being set up
 	waPending   *webauthn.SessionData // passkey registration in progress
-	begunUnder  string                // the password hash when either began
+	pwHash      string                // the password it was signed in with: see stillValid
 }
 
 // passkeyLogin is the challenge of a passkey sign-in. Anyone may ask for one,
@@ -231,31 +231,54 @@ func (s *sessions) get(t string, touch bool) *session {
 
 var (
 	errSessionEnded    = errors.New("your sign-in ended; log in again")
-	errPasswordChanged = errors.New("the password was changed meanwhile; start again")
+	errPasswordChanged = errors.New("the password was changed meanwhile; log in again")
 )
 
-// passwordHash is what a new way to sign in is set up under: see stillValid.
-func (m *Manager) passwordHash(userID string) (hash string) {
+// newSession signs a user in, unless still says that what was verified no
+// longer holds. A reset changes the store before it ends the user's sessions:
+// creating the session while the store is locked means it is either refused
+// here or ended by the reset.
+func (m *Manager) newSession(userID, state, ip string, still func(u *User) bool) (token string, ok bool) {
 	m.store.View(func(d *Data) {
-		if u := d.userByID(userID); u != nil {
-			hash = u.PasswordHash
+		u := d.userByID(userID)
+		if u == nil || !still(u) {
+			return
 		}
+		token, ok = m.sessions.create(userID, state, ip), true
+		m.sessions.with(token, func(s *session) { s.pwHash = u.PasswordHash })
 	})
-	return hash
+	return token, ok
 }
 
-// stillValid is checked inside the update that adds a way to sign in: the
-// session that asked for it must still be there, and the password the same as
-// when it began, since a reset changes the store before it ends the sessions.
+// samePassword is for newSession after checking or setting a password.
+func samePassword(hash string) func(u *User) bool {
+	return func(u *User) bool { return u.PasswordHash == hash }
+}
+
+// stillValid is checked inside every update that changes how a user signs in:
+// the session that asked for it must still be there, and the password the one
+// it was signed in with.
 func (m *Manager) stillValid(token string, u *User) error {
-	var begunUnder string
-	if !m.sessions.with(token, func(s *session) { begunUnder = s.begunUnder }) {
+	var signedInWith string
+	if !m.sessions.with(token, func(s *session) { signedInWith = s.pwHash }) {
 		return errSessionEnded
 	}
-	if u.PasswordHash != begunUnder {
+	if u.PasswordHash != signedInWith {
 		return errPasswordChanged
 	}
 	return nil
+}
+
+// writeCredentialError answers a change to how a user signs in that was not made.
+func writeCredentialError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errSessionEnded):
+		writeErr(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, errPasswordChanged):
+		writeErr(w, http.StatusConflict, err.Error())
+	default:
+		writeNotSaved(w, err)
+	}
 }
 
 // with runs fn on the session under the lock.
@@ -281,7 +304,7 @@ func (s *sessions) rotate(old, state string) string {
 	}
 	t := randomToken(32)
 	now := time.Now()
-	ns := &session{userID: ss.userID, state: state, ip: ss.ip, created: now, seen: now}
+	ns := &session{userID: ss.userID, state: state, ip: ss.ip, created: now, seen: now, pwHash: ss.pwHash}
 	s.byToken[t] = ns
 	return t
 }
@@ -871,7 +894,11 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 	if !hasTOTP {
 		state, next = stateEnroll, "enroll"
 	}
-	tok := m.sessions.create(id, state, ip)
+	tok, ok := m.newSession(id, state, ip, samePassword(hash))
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "wrong username or password")
+		return
+	}
 	if old := sessionToken(r); old != "" {
 		m.replaceSession(old, tok, id)
 	}
@@ -977,8 +1004,6 @@ func (m *Manager) apiTOTPBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "please log in")
 		return
 	}
-	// Read before the password is checked, so that a change in between shows.
-	begunUnder := m.passwordHash(ss.userID)
 	if ss.state == stateFull {
 		var req struct{ Password, Code string }
 		if err := readJSON(r, &req); err != nil {
@@ -998,7 +1023,7 @@ func (m *Manager) apiTOTPBegin(w http.ResponseWriter, r *http.Request) {
 	}
 	secret := make([]byte, 20)
 	_, _ = rand.Read(secret)
-	m.sessions.with(tok, func(s *session) { s.totpPending, s.begunUnder = secret, begunUnder })
+	m.sessions.with(tok, func(s *session) { s.totpPending = secret })
 	var name string
 	m.store.View(func(d *Data) {
 		if u := d.userByID(ss.userID); u != nil {
@@ -1105,12 +1130,17 @@ func (m *Manager) apiRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 	codes, hashes := newRecoveryCodes()
 	u := currentUser(r)
 	if err := m.store.Update(func(d *Data) error {
-		if x := d.userByID(u.ID); x != nil {
-			x.RecoveryHashes = hashes
+		x := d.userByID(u.ID)
+		if x == nil {
+			return errSessionEnded
 		}
+		if err := m.stillValid(u.Token, x); err != nil {
+			return err
+		}
+		x.RecoveryHashes = hashes
 		return nil
 	}); err != nil {
-		writeNotSaved(w, err)
+		writeCredentialError(w, err)
 		return
 	}
 	m.audit(r, "info", "", "New recovery codes made (old ones no longer work)")
@@ -1165,14 +1195,21 @@ func (m *Manager) apiPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	u := currentUser(r)
 	if err := m.store.Update(func(d *Data) error {
-		if x := d.userByID(u.ID); x != nil {
-			x.PasswordHash = string(nh)
+		x := d.userByID(u.ID)
+		if x == nil {
+			return errSessionEnded
 		}
+		if err := m.stillValid(u.Token, x); err != nil {
+			return err
+		}
+		x.PasswordHash = string(nh)
 		return nil
 	}); err != nil {
-		writeNotSaved(w, err)
+		writeCredentialError(w, err)
 		return
 	}
+	// This session goes on; anything it had half set up does not.
+	m.sessions.with(u.Token, func(s *session) { s.pwHash, s.totpPending, s.waPending = string(nh), nil, nil })
 	m.dropUser(u.ID, u.Token)
 	m.audit(r, "info", "", "Password changed (other sessions logged out)")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1209,7 +1246,6 @@ func (m *Manager) apiPasskeyRegisterBegin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	u := currentUser(r)
-	begunUnder := m.passwordHash(u.ID)
 	if err := m.stepUp(r, req.Password, req.Code); err != nil {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
@@ -1241,7 +1277,7 @@ func (m *Manager) apiPasskeyRegisterBegin(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	m.sessions.with(u.Token, func(s *session) { s.waPending, s.begunUnder = data, begunUnder })
+	m.sessions.with(u.Token, func(s *session) { s.waPending = data })
 	writeJSON(w, http.StatusOK, opts)
 }
 
@@ -1287,14 +1323,7 @@ func (m *Manager) apiPasskeyRegisterFinish(w http.ResponseWriter, r *http.Reques
 		x.Passkeys = append(x.Passkeys, Passkey{ID: base64.RawURLEncoding.EncodeToString(cred.ID), Name: name, RPID: rpid, Credential: *cred, Created: time.Now().UTC()})
 		return nil
 	}); err != nil {
-		switch {
-		case errors.Is(err, errSessionEnded):
-			writeErr(w, http.StatusUnauthorized, err.Error())
-		case errors.Is(err, errPasswordChanged):
-			writeErr(w, http.StatusConflict, err.Error())
-		default:
-			writeNotSaved(w, err)
-		}
+		writeCredentialError(w, err)
 		return
 	}
 	m.audit(r, "info", "", fmt.Sprintf("Passkey %q added for %s", name, rpid))
@@ -1434,7 +1463,14 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		}
 		return nil
 	})
-	next := m.sessions.create(userID, stateFull, ip)
+	// The passkey must still be theirs: a reset removes it.
+	next, ok := m.newSession(userID, stateFull, ip, func(u *User) bool {
+		return slices.ContainsFunc(u.Passkeys, func(p Passkey) bool { return p.ID == id })
+	})
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "the passkey was not accepted")
+		return
+	}
 	if old := sessionToken(r); old != "" {
 		m.replaceSession(old, next, userID)
 	}

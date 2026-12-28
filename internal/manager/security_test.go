@@ -52,8 +52,17 @@ func addUser(t *testing.T, m *Manager, name, role string, enrolled bool) *User {
 	return u
 }
 
+// testSession signs a user in as the handlers do.
+func testSession(m *Manager, userID, state, ip string) string {
+	token, ok := m.newSession(userID, state, ip, func(*User) bool { return true })
+	if !ok {
+		panic("no such user: " + userID)
+	}
+	return token
+}
+
 func cookieOf(m *Manager, u *User, state string) string {
-	return cookiePlain + "=" + m.sessions.create(u.ID, state, "192.0.2.1")
+	return cookiePlain + "=" + testSession(m, u.ID, state, "192.0.2.1")
 }
 
 func login(h http.Handler, addr, user, password string) int {
@@ -627,7 +636,7 @@ func TestDirectAddressCanBeChanged(t *testing.T) {
 func TestPlainCookieIsIgnoredOverHTTPS(t *testing.T) {
 	m := newTestManager(t)
 	h := m.Handler()
-	token := m.sessions.create(addUser(t, m, "admin", "admin", true).ID, stateFull, "192.0.2.1")
+	token := testSession(m, addUser(t, m, "admin", "admin", true).ID, stateFull, "192.0.2.1")
 	for _, x := range []struct {
 		cookie, proto string
 		want          int
@@ -648,7 +657,7 @@ func TestPlainCookieIsIgnoredOverHTTPS(t *testing.T) {
 func TestLogoutNeedsTheRequestHeader(t *testing.T) {
 	m := newTestManager(t)
 	h := m.Handler()
-	token := m.sessions.create(addUser(t, m, "admin", "admin", true).ID, stateFull, "192.0.2.1")
+	token := testSession(m, addUser(t, m, "admin", "admin", true).ID, stateFull, "192.0.2.1")
 	for _, cookie := range []string{cookiePlain + "=" + token, ""} {
 		r := httptest.NewRequest("POST", "/api/logout", nil)
 		r.Header.Set("Cookie", cookie)
