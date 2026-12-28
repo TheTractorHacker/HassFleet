@@ -2,6 +2,17 @@
 // a test checks that the current version has one.
 const RELEASES = [
   {
+    version: "0.13.0",
+    notes: [
+      "Security fixes: tighter limits on signing in and on the connector port, invite links end with the admin who made them, and instances opened through HassFleet close more reliably.",
+      "A connector no longer throws away its token and stops when the manager has trouble, such as a full disk.",
+      "New alerts when backups stop, or when Home Assistant's own backup fails.",
+      "Behind a reverse proxy? Set the trusted proxies (HASSFLEET_TRUSTED_PROXIES, or the app option), or everyone shares one sign-in limit.",
+      "Invites and restarts, direct connections and backup copies have small changes; the changelog lists them.",
+      "Update the connectors to 0.13.0 too.",
+    ],
+  },
+  {
     version: "0.12.0",
     notes: [
       "Open Home Assistant through HassFleet: open an instance right from here, also when you cannot reach it from outside. It goes over the connector, and you still log in to Home Assistant itself. You see who has it open, and Close all disconnects everyone.",

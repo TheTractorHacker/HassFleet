@@ -129,7 +129,7 @@ type Status struct {
 	Host              *HostInfo `json:"host,omitempty"`
 
 	// Integrations that failed to set up. Nil from older connectors.
-	FailedEntries []FailedEntry `json:"failed_entries,omitempty"`
+	FailedEntries []FailedEntry `json:"failed_entries,omitzero"`
 
 	// LogsRead is set when the system log was read for repairs, so an empty
 	// Logs list means "nothing logged" rather than "an older connector".

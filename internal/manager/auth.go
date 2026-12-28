@@ -878,12 +878,23 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 			m.endSession(tok)
 			clearSessionCookies(w, r)
 		}
-		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, IP: ip, Kind: kindSecurity, Unauth: true})
+		// Who gets this far knows the password, so the first wrong code per
+		// account and hour is kept with the audit trail, where strangers cannot
+		// push it out; repeats cannot fill that up either.
+		repeated := !m.wrongCodes.list(ss.userID, time.Now())
+		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, IP: ip, Kind: kindSecurity, Unauth: repeated})
 		writeErr(w, http.StatusUnauthorized, "that code is not right")
 		return
 	}
 	release()
 	next := m.sessions.rotate(tok, stateFull)
+	if next == "" {
+		// Ended while the code was checked.
+		m.endSession(tok)
+		clearSessionCookies(w, r)
+		writeErr(w, http.StatusUnauthorized, "your sign-in expired; start again")
+		return
+	}
 	m.replaceSession(tok, next, ss.userID)
 	setSessionCookie(w, r, next)
 	m.signedIn(ss.userID)
@@ -1006,6 +1017,18 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newTok := m.sessions.rotate(tok, stateFull)
+	if newTok == "" {
+		// Ended while the authenticator was saved. It is saved, so the user
+		// can sign in with it, but this session does not go on.
+		m.endSession(tok)
+		if ss.state == stateFull {
+			m.dropUser(ss.userID, "")
+		}
+		m.addEvent(Event{Level: "info", Text: "Authenticator app set up by a sign-in that had ended", User: name, IP: clientIP(r), Kind: kindSecurity})
+		clearSessionCookies(w, r)
+		writeErr(w, http.StatusUnauthorized, "your sign-in ended; log in again with the new authenticator")
+		return
+	}
 	setSessionCookie(w, r, newTok)
 	if ss.state == stateFull {
 		m.dropUser(ss.userID, newTok)

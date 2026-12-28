@@ -406,7 +406,7 @@ func (s *openSession) over(now time.Time) bool {
 // except those of keep.
 func (m *Manager) dropUser(userID, keep string) {
 	m.sessions.dropUser(userID, keep)
-	m.closeOpen(func(s *openSession) bool { return s.user == userID && s.parent != keep })
+	m.closeOpen(func(s *openSession) bool { return s.user == userID && (keep == "" || s.parent != keep) })
 }
 
 // endSession ends a dashboard session and the instances opened from it.
@@ -423,7 +423,7 @@ func (m *Manager) replaceSession(old, next, userID string) {
 	o := m.opener
 	o.mu.Lock()
 	for _, s := range o.byKey {
-		if s.parent == old && s.user == userID {
+		if next != "" && s.parent == old && s.user == userID {
 			s.parent = next
 		}
 	}

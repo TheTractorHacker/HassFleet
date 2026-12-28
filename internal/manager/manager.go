@@ -242,6 +242,8 @@ type Manager struct {
 	eventsMu  sync.Mutex   // held while events.json is written; taken before mu
 	strangers pendingConns // connections to the control port not signed in yet
 	refusals  refusalLog   // which refused connectors were listed lately
+	// wrongCodes: whose wrong two-factor codes are in the audit trail already.
+	wrongCodes refusalLog
 
 	sessions  *sessions
 	notifier  notifier
