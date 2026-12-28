@@ -530,6 +530,12 @@ func admit(d *Data, h proto.Hello) (proto.Welcome, string) {
 		if subtle.ConstantTimeCompare([]byte(hashToken(h.Code)), []byte(in.CodeHash)) != 1 {
 			return refuse("wrong connection key", "")
 		}
+		// Like an invite link, a key works only while whoever made it may
+		// still connect this instance: rights, and which instance sends the
+		// notifications, can change before it is used.
+		if mayRepoint(d, d.userByID(in.CodeBy), in) != nil {
+			return refuse("whoever made this connection key may no longer connect this instance; make a new one", "")
+		}
 		w.Token = randomToken(32)
 		in.TokenHash, in.CodeHash, in.Enrolled = hashToken(w.Token), "", true
 		if h.Mode == "app" || h.Mode == "docker" {

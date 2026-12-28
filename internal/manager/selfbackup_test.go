@@ -126,7 +126,7 @@ func TestSelfBackupAndRestore(t *testing.T) {
 	}
 	setup := n.setupCode
 	status, out := postRestore(t, napi, setup, "long enough", file)
-	if status != 200 || out["instances"] != 2.0 || out["connectors"] != 1.0 || out["people"] != 1.0 {
+	if status != 200 || out["instances"] != 2.0 || out["connectors"] != 1.0 || out["people"] != 2.0 { // the admin and who made the key
 		t.Fatalf("restore: %d %v", status, out)
 	}
 	if status, _ := postRestore(t, napi, setup, "long enough", file); status != 401 {

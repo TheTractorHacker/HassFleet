@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/proto"
 )
 
 // onRead calls f when the body is first read, which is after a handler has
@@ -224,67 +225,38 @@ func TestOnlyAnAdminRekeysTheNotificationInstance(t *testing.T) {
 	}
 }
 
-// A key made before an instance was chosen for notifications must not let its
-// maker take that place afterwards.
-func TestChoosingTheNotificationInstanceEndsOthersKeys(t *testing.T) {
-	m := newTestManager(t)
-	_ = m.store.Update(func(d *Data) error {
-		d.PublicAddress = "fleet.example.com:7443"
-		d.Instances = append(d.Instances, &Instance{ID: "theirs", Name: "Theirs", Mode: "app"},
-			&Instance{ID: "ours", Name: "Ours", Mode: "app"})
-		return nil
-	})
-	api := newAPI(t, m)
-	u := addUser(t, m, "manager", "user", true)
-	_ = m.store.Update(func(d *Data) error {
-		d.userByID(u.ID).Access = []Grant{{Instance: "theirs", Level: "manage"}}
-		return nil
-	})
-	theirs := apiClient{t, api.url, cookieOf(m, u, stateFull)}
-	if code, out := theirs.send("POST", "/api/instances/theirs/key", ""); code != 200 {
-		t.Fatalf("manager: %d %v", code, out)
+// A connection key works only while whoever made it may still connect the
+// instance, whatever changed since.
+func TestKeyNeedsItsMakersRightsWhenUsed(t *testing.T) {
+	d := &Data{}
+	admin := newUser("admin", "h", "admin")
+	manager := newUser("manager", "h", "user")
+	manager.Access = []Grant{{Instance: "i", Level: "manage"}}
+	d.Users = []*User{admin, manager}
+	in := &Instance{ID: "i", Mode: "app"}
+	d.Instances = []*Instance{in}
+	accepted := func(maker string) bool {
+		in.CodeHash, in.CodeExpires, in.CodeBy = hashToken("code"), time.Now().Add(time.Hour), maker
+		w, _ := admit(d, proto.Hello{InstanceID: "i", Code: "code"})
+		return w.OK
 	}
-	if code, out := api.send("POST", "/api/instances/ours/key", ""); code != 200 {
-		t.Fatalf("admin: %d %v", code, out)
+	if !accepted(manager.ID) || !accepted(admin.ID) {
+		t.Fatal("a good key was refused")
 	}
-	open := func(id string) (is bool) {
-		m.store.View(func(d *Data) { is = d.instance(id).CodeHash != "" })
-		return is
+	d.Notify = &NotifySettings{HAInstance: "i"}
+	if accepted(manager.ID) {
+		t.Fatal("a group manager took the place of the notification instance")
 	}
-	choose := func(id string) {
-		body := `{"offline_minutes":5,"mail_security":"none","mail_port":25,"ha_enabled":true,"ha_instance":"` + id + `","ha_service":"mobile_app_phone"}`
-		if code, out := api.send("PUT", "/api/notify", body); code != 200 {
-			t.Fatalf("choose %s: %d %v", id, code, out)
-		}
+	if !accepted(admin.ID) {
+		t.Fatal("admin refused")
 	}
-	for _, id := range []string{"theirs", "ours"} {
-		choose(id)
-		if open(id) {
-			t.Fatalf("%s: the key is still open", id)
-		}
+	d.Notify = nil
+	manager.Access = []Grant{{Instance: "i", Level: "view"}}
+	if accepted(manager.ID) {
+		t.Fatal("accepted after the right was taken away")
 	}
-
-	// An admin's key for the chosen instance ends with their admin role.
-	second := addUser(t, m, "second", "admin", true)
-	other := apiClient{t, api.url, cookieOf(m, second, stateFull)}
-	for _, end := range []struct{ method, body string }{
-		{"PATCH", `{"role":"user"}`},
-		{"DELETE", ""},
-	} {
-		_ = m.store.Update(func(d *Data) error { d.userByID(second.ID).Role = "admin"; return nil })
-		if code, out := other.send("POST", "/api/instances/ours/key", ""); code != 200 || !open("ours") {
-			t.Fatalf("second admin: %d %v", code, out)
-		}
-		// Saving the settings again keeps it.
-		choose("ours")
-		if !open("ours") {
-			t.Fatal("the key ended without a change")
-		}
-		if code, out := api.send(end.method, "/api/users/"+second.ID, end.body); code != 200 {
-			t.Fatalf("%s: %d %v", end.method, code, out)
-		}
-		if open("ours") {
-			t.Fatalf("%s: the key outlives the admin", end.method)
-		}
+	d.Users = []*User{manager}
+	if accepted(admin.ID) || accepted("") {
+		t.Fatal("accepted from someone who is gone")
 	}
 }

@@ -46,9 +46,13 @@ func addInstance(t *testing.T, m *Manager, name string) (string, string) {
 	in := &Instance{ID: randomToken(9), Name: name, Mode: "app", Created: time.Now()}
 	var key string
 	err := m.store.Update(func(d *Data) error {
-		var err error
-		key, err = m.newCode(d, in)
+		// Someone who manages this instance makes its key.
+		maker := newUser("maker-"+in.ID, "x", "user")
+		maker.Access = []Grant{{Instance: in.ID, Level: "manage"}}
+		d.Users = append(d.Users, maker)
 		d.Instances = append(d.Instances, in)
+		var err error
+		key, err = m.newCode(d, in, maker.ID)
 		return err
 	})
 	if err != nil {
@@ -308,7 +312,7 @@ func TestTOTP(t *testing.T) {
 func signedIn(t *testing.T, m *Manager) string {
 	t.Helper()
 	u := newUser("admin", "x", "admin")
-	_ = m.store.Update(func(d *Data) error { d.Users = append(d.Users, u); return nil })
+	_ = m.store.Update(func(d *Data) error { d.Users = append([]*User{u}, d.Users...); return nil })
 	return cookiePlain + "=" + testSession(m, u.ID, stateFull, "127.0.0.1")
 }
 
