@@ -64,6 +64,8 @@ type Invite struct {
 	Created   time.Time `json:"created"`
 	Expires   time.Time `json:"expires"`
 	By        string    `json:"by"`
+	// ByID is who made the link; it works while that user is an admin.
+	ByID string `json:"by_id,omitempty"`
 }
 
 const inviteTTL = 48 * time.Hour
@@ -121,10 +123,17 @@ func (d *Data) admins() int {
 	return n
 }
 
+// inviteLive tells whether a link still works: it has not expired, and whoever
+// made it is still an admin. Removing or demoting someone ends their links.
+func (d *Data) inviteLive(iv *Invite, now time.Time) bool {
+	by := d.userByID(iv.ByID)
+	return now.Before(iv.Expires) && by != nil && by.Role == "admin"
+}
+
 func (d *Data) pruneInvites(now time.Time) {
 	keep := d.Invites[:0]
 	for _, iv := range d.Invites {
-		if now.Before(iv.Expires) {
+		if d.inviteLive(iv, now) {
 			keep = append(keep, iv)
 		}
 	}
@@ -458,7 +467,7 @@ func (m *Manager) apiCreateInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := randomToken(24)
-	iv := &Invite{ID: randomToken(9), TokenHash: hashToken(token), Role: req.Role, Created: time.Now().UTC(), By: currentUser(r).Name}
+	iv := &Invite{ID: randomToken(9), TokenHash: hashToken(token), Role: req.Role, Created: time.Now().UTC(), By: currentUser(r).Name, ByID: currentUser(r).ID}
 	iv.Expires = iv.Created.Add(inviteTTL)
 	err := m.store.Update(func(d *Data) error {
 		if req.Role == "user" {
@@ -554,6 +563,7 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 			acc = nil
 		}
 		u.Role, u.Access = req.Role, acc
+		d.pruneInvites(time.Now()) // links of someone who is no longer an admin
 		return nil
 	})
 	if err != nil {
@@ -592,6 +602,7 @@ func (m *Manager) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		d.Invites = keep
+		d.pruneInvites(time.Now()) // and the links this user made
 		return nil
 	})
 	if err != nil {
@@ -635,7 +646,7 @@ func (m *Manager) apiResetUser(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		now := time.Now().UTC()
-		d.Invites = append(keep, &Invite{ID: randomToken(9), TokenHash: hashToken(token), UserID: id, Created: now, Expires: now.Add(inviteTTL), By: currentUser(r).Name})
+		d.Invites = append(keep, &Invite{ID: randomToken(9), TokenHash: hashToken(token), UserID: id, Created: now, Expires: now.Add(inviteTTL), By: currentUser(r).Name, ByID: currentUser(r).ID})
 		return nil
 	})
 	if err != nil {
@@ -655,7 +666,7 @@ func (m *Manager) findInvite(d *Data, token string) *Invite {
 	h := hashToken(token)
 	now := time.Now()
 	for _, iv := range d.Invites {
-		if subtle.ConstantTimeCompare([]byte(iv.TokenHash), []byte(h)) == 1 && now.Before(iv.Expires) {
+		if subtle.ConstantTimeCompare([]byte(iv.TokenHash), []byte(h)) == 1 && d.inviteLive(iv, now) {
 			return iv
 		}
 	}
@@ -673,7 +684,7 @@ func (m *Manager) apiInviteCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, "") {
+	if m.tooManyAttempts(ip) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
@@ -705,7 +716,7 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, "") {
+	if m.tooManyAttempts(ip) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}

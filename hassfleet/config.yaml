@@ -17,3 +17,8 @@ ports:
 ports_description:
   8080/tcp: Dashboard
   7443/tcp: Connector port (the only port that needs to be reachable from other sites)
+options:
+  trusted_proxies: []
+schema:
+  trusted_proxies:
+    - str

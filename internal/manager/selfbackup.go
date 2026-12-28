@@ -197,7 +197,7 @@ func (m *Manager) apiSetupRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, "") {
+	if m.tooManyAttempts(ip) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}

@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +49,15 @@ const (
 	absTimeout     = 12 * time.Hour
 	pendingTimeout = 10 * time.Minute
 	bcryptCost     = 12
+
+	// Sign-in limits, see reserve.
+	attemptWindow     = 15 * time.Minute
+	maxAttempts       = 10 // failed tries per address and per account
+	maxAttemptsBoth   = 5  // of those for one account, from one address
+	maxUsername       = 40
+	maxHalfSignedIn   = 10 // sessions per account that still miss a second factor
+	maxPasskeyBegun   = 1000
+	maxPasskeyBegunIP = 20
 
 	stateFull   = "full"   // signed in
 	stateMFA    = "mfa"    // password checked, second factor missing
@@ -133,6 +143,7 @@ type session struct {
 type passkeyLogin struct {
 	data    *webauthn.SessionData
 	rpid    string
+	ip      string
 	expires time.Time
 }
 
@@ -141,6 +152,7 @@ type sessions struct {
 	byToken  map[string]*session
 	failures map[string][]time.Time
 	pkLogins map[string]*passkeyLogin
+	swept    time.Time // when expired failures were last removed
 }
 
 func newSessions() *sessions {
@@ -151,9 +163,37 @@ func (s *sessions) create(userID, state, ip string) string {
 	t := randomToken(32)
 	now := time.Now()
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state != stateFull {
+		s.makeRoom(userID, now)
+	}
 	s.byToken[t] = &session{userID: userID, state: state, ip: ip, created: now, seen: now}
-	s.mu.Unlock()
 	return t
+}
+
+// makeRoom removes expired half signed-in sessions, and the oldest ones of
+// userID when a new one would be too many: a right password makes one each
+// time. Call with s.mu held.
+func (s *sessions) makeRoom(userID string, now time.Time) {
+	for {
+		n, oldest := 0, ""
+		for t, ss := range s.byToken {
+			switch {
+			case ss.state == stateFull:
+			case now.Sub(ss.created) > pendingTimeout:
+				delete(s.byToken, t)
+			case ss.userID == userID:
+				n++
+				if oldest == "" || ss.created.Before(s.byToken[oldest].created) {
+					oldest = t
+				}
+			}
+		}
+		if n < maxHalfSignedIn {
+			return
+		}
+		delete(s.byToken, oldest)
+	}
 }
 
 // get returns the live session for a token. touch marks user activity.
@@ -232,13 +272,12 @@ func (s *sessions) count(userID string) int {
 	return n
 }
 
-// locked reports whether key had max failures within window.
-func (s *sessions) locked(key string, max int, window time.Duration) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// recent drops the failures of key that are older than the window and counts
+// the rest. Call with s.mu held.
+func (s *sessions) recent(key string) int {
 	var keep []time.Time
 	for _, t := range s.failures[key] {
-		if time.Since(t) < window {
+		if time.Since(t) < attemptWindow {
 			keep = append(keep, t)
 		}
 	}
@@ -247,27 +286,104 @@ func (s *sessions) locked(key string, max int, window time.Duration) bool {
 	} else {
 		s.failures[key] = keep
 	}
-	return len(keep) >= max
+	return len(keep)
+}
+
+// sweep removes expired failures of every key, at most once a minute: most
+// keys are never asked about again. Call with s.mu held.
+func (s *sessions) sweep(now time.Time) {
+	if now.Sub(s.swept) < time.Minute {
+		return
+	}
+	s.swept = now
+	for k := range s.failures {
+		s.recent(k)
+	}
+}
+
+// locked reports whether key had max failures within the window.
+func (s *sessions) locked(key string, max int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recent(key) >= max
 }
 
 func (s *sessions) fail(keys ...string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.sweep(now)
 	for _, k := range keys {
-		s.failures[k] = append(s.failures[k], time.Now())
+		s.failures[k] = append(s.failures[k], now)
 	}
-	s.mu.Unlock()
 }
 
-func (s *sessions) putPasskeyLogin(data *webauthn.SessionData, rpid string) string {
-	t := randomToken(24)
+type limit struct {
+	key string
+	max int
+}
+
+// reserve admits one try at a password or code, unless one of the limits is
+// used up. The try counts as failed from now on, so that tries made at the
+// same time cannot all get through; release takes it back when it was right.
+func (s *sessions) reserve(limits ...limit) (release func(), ok bool) {
 	s.mu.Lock()
-	for k, v := range s.pkLogins {
-		if time.Now().After(v.expires) {
-			delete(s.pkLogins, k)
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.sweep(now)
+	for _, l := range limits {
+		if s.recent(l.key) >= l.max {
+			return nil, false
 		}
 	}
-	s.pkLogins[t] = &passkeyLogin{data: data, rpid: rpid, expires: time.Now().Add(5 * time.Minute)}
-	s.mu.Unlock()
+	for _, l := range limits {
+		s.failures[l.key] = append(s.failures[l.key], now)
+	}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, l := range limits {
+			if i := slices.IndexFunc(s.failures[l.key], now.Equal); i >= 0 {
+				s.failures[l.key] = slices.Delete(s.failures[l.key], i, i+1)
+			}
+			if len(s.failures[l.key]) == 0 {
+				delete(s.failures, l.key)
+			}
+		}
+	}, true
+}
+
+// putPasskeyLogin keeps the challenge of a passkey sign-in. Anyone may ask
+// for one, so their number is limited: the oldest of the same address makes
+// room, or the oldest of all.
+func (s *sessions) putPasskeyLogin(data *webauthn.SessionData, rpid, ip string) string {
+	t := randomToken(24)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	n, oldest, oldestOwn := 0, "", ""
+	for k, v := range s.pkLogins {
+		if now.After(v.expires) {
+			delete(s.pkLogins, k)
+			continue
+		}
+		if oldest == "" || v.expires.Before(s.pkLogins[oldest].expires) {
+			oldest = k
+		}
+		if v.ip == ip {
+			n++
+			if oldestOwn == "" || v.expires.Before(s.pkLogins[oldestOwn].expires) {
+				oldestOwn = k
+			}
+		}
+	}
+	switch {
+	case n >= maxPasskeyBegunIP:
+		delete(s.pkLogins, oldestOwn)
+	case len(s.pkLogins) >= maxPasskeyBegun:
+		delete(s.pkLogins, oldest)
+	}
+	s.pkLogins[t] = &passkeyLogin{data: data, rpid: rpid, ip: ip, expires: now.Add(5 * time.Minute)}
 	return t
 }
 
@@ -282,15 +398,29 @@ func (s *sessions) takePasskeyLogin(t string) *passkeyLogin {
 	return pl
 }
 
-func lockKeysIP(ip string) string     { return "ip:" + ip }
-func lockKeysUser(name string) string { return "user:" + strings.ToLower(name) }
+func lockKeysIP(ip string) string { return "ip:" + ip }
 
-// tooManyAttempts: 10 failures per IP or per username in 15 minutes.
-func (m *Manager) tooManyAttempts(ip, username string) bool {
-	if m.sessions.locked(lockKeysIP(ip), 10, 15*time.Minute) {
-		return true
+// accountKey names an account in the sign-in limit: by its ID, so that every
+// spelling that reaches the account shares one count, and by the name when
+// there is no such account.
+func accountKey(userID, name string) string {
+	if userID != "" {
+		return "user:" + userID
 	}
-	return username != "" && m.sessions.locked(lockKeysUser(username), 10, 15*time.Minute)
+	return "name:" + strings.ToLower(name)
+}
+
+// tooManyAttempts: 10 failures per address in 15 minutes.
+func (m *Manager) tooManyAttempts(ip string) bool {
+	return m.sessions.locked(lockKeysIP(ip), maxAttempts)
+}
+
+// signInAttempt admits one try at signing in to an account: 10 per address
+// and per account in 15 minutes, and 5 for one account from one address, so
+// that a single address cannot use up all tries of an account.
+func (m *Manager) signInAttempt(ip, account string) (release func(), ok bool) {
+	return m.sessions.reserve(limit{lockKeysIP(ip), maxAttempts}, limit{account, maxAttempts},
+		limit{account + " from " + ip, maxAttemptsBoth})
 }
 
 // ---- request helpers -----------------------------------------------------------
@@ -569,8 +699,15 @@ func (m *Manager) checkSecondFactor(userID, code string) (recovery bool, left in
 func (m *Manager) stepUp(r *http.Request, password, code string) error {
 	u := currentUser(r)
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, u.Name) {
+	// Counted apart from signing in: wrong passwords on the login page must
+	// not keep someone who is signed in from making changes.
+	release, ok := m.sessions.reserve(limit{"stepup:" + u.ID, maxAttempts})
+	if !ok {
 		return errors.New("too many attempts; wait a few minutes")
+	}
+	wrong := func() error {
+		m.addEvent(Event{Level: "warning", Text: "Wrong password or code for a sensitive change", User: u.Name, IP: ip, Kind: kindSecurity})
+		return errors.New("password or code is wrong")
 	}
 	var hash string
 	m.store.View(func(d *Data) {
@@ -579,13 +716,12 @@ func (m *Manager) stepUp(r *http.Request, password, code string) error {
 		}
 	})
 	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
-		m.sessions.fail(lockKeysIP(ip), lockKeysUser(u.Name))
-		return errors.New("password or code is wrong")
+		return wrong()
 	}
 	if _, _, ok := m.checkSecondFactor(u.ID, code); !ok {
-		m.sessions.fail(lockKeysIP(ip), lockKeysUser(u.Name))
-		return errors.New("password or code is wrong")
+		return wrong()
 	}
+	release()
 	return nil
 }
 
@@ -648,27 +784,34 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, req.Username) {
-		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
-		return
-	}
+	req.Username = strings.TrimSpace(req.Username)
 	var id, hash, name string
 	var hasTOTP bool
 	m.store.View(func(d *Data) {
-		if u := d.userByName(strings.TrimSpace(req.Username)); u != nil {
+		if u := d.userByName(req.Username); u != nil {
 			id, hash, name, hasTOTP = u.ID, u.PasswordHash, u.Username, u.TOTPSecret != ""
 		}
 	})
+	// No account has a longer name; nothing is kept of what someone sends.
+	if id == "" && len(req.Username) > maxUsername {
+		writeErr(w, http.StatusUnauthorized, "wrong username or password")
+		return
+	}
+	release, ok := m.signInAttempt(ip, accountKey(id, req.Username))
+	if !ok {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
+		return
+	}
 	if hash == "" {
 		// Same work as a real check, so timing does not reveal usernames.
 		_ = bcrypt.CompareHashAndPassword(m.dummyHash, []byte(req.Password))
 	}
 	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
-		m.sessions.fail(lockKeysIP(ip), lockKeysUser(req.Username))
 		m.addEvent(Event{Level: "warning", Text: fmt.Sprintf("Failed login for %q", trimTo(req.Username, 40)), IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "wrong username or password")
 		return
 	}
+	release()
 	state, next := stateMFA, "mfa"
 	if !hasTOTP {
 		state, next = stateEnroll, "enroll"
@@ -701,13 +844,13 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 			name = u.Username
 		}
 	})
-	if m.tooManyAttempts(ip, name) {
+	release, ok := m.signInAttempt(ip, accountKey(ss.userID, name))
+	if !ok {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
 	recovery, left, good := m.checkSecondFactor(ss.userID, req.Code)
 	if !good {
-		m.sessions.fail(lockKeysIP(ip), lockKeysUser(name))
 		fails := 0
 		m.sessions.with(tok, func(s *session) { s.mfaFails++; fails = s.mfaFails })
 		if fails >= 5 {
@@ -718,6 +861,7 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "that code is not right")
 		return
 	}
+	release()
 	setSessionCookie(w, r, m.sessions.rotate(tok, stateFull))
 	m.signedIn(ss.userID)
 	text := "Logged in"
@@ -790,6 +934,8 @@ func (m *Manager) apiTOTPBegin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"secret": b32.EncodeToString(secret), "uri": uri, "qr": qrDataURI(uri)})
 }
 
+var errEnrolled = errors.New("two-factor sign-in was already set up for this account; log in again")
+
 // apiTOTPConfirm checks the first code from the new authenticator, saves it,
 // and returns fresh recovery codes.
 func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
@@ -816,9 +962,19 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		if u == nil {
 			return errors.New("no user")
 		}
+		// A sign-in from before there was an authenticator may not replace it.
+		if ss.state == stateEnroll && u.TOTPSecret != "" {
+			return errEnrolled
+		}
 		u.TOTPSecret, u.TOTPLastStep, u.RecoveryHashes, name = sealed, st, hashes, u.Username
 		return nil
 	}); err != nil {
+		if errors.Is(err, errEnrolled) {
+			m.sessions.drop(tok)
+			clearSessionCookies(w, r)
+			writeErr(w, http.StatusUnauthorized, err.Error())
+			return
+		}
 		writeNotSaved(w, err)
 		return
 	}
@@ -1075,7 +1231,7 @@ func (m *Manager) apiPasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "missing request header")
 		return
 	}
-	if m.tooManyAttempts(clientIP(r), "") {
+	if m.tooManyAttempts(clientIP(r)) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
@@ -1089,7 +1245,7 @@ func (m *Manager) apiPasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"token": m.sessions.putPasskeyLogin(data, rpid), "options": opts})
+	writeJSON(w, http.StatusOK, map[string]any{"token": m.sessions.putPasskeyLogin(data, rpid, clientIP(r)), "options": opts})
 }
 
 func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {

@@ -31,6 +31,7 @@ services:
       - "7443:7443"   # connectors dial in here
     environment:
       - TZ=Europe/Amsterdam   # your time zone, for the days in Trends
+      # - HASSFLEET_TRUSTED_PROXIES=192.168.1.5   # your reverse proxy, see below
     volumes:
       - ./hassfleet:/data
 ```
@@ -47,6 +48,20 @@ Creating the account needs the **setup code** that HassFleet prints in its log
 at start (the app's **Log** tab, or `docker logs hassfleet`), so nobody else on
 the network can claim a fresh install first.
 
+### Behind a reverse proxy
+
+Behind a reverse proxy every request comes from the proxy's address, so
+everyone shares one sign-in limit (one person's wrong passwords lock the
+others out) and the activity log shows the proxy. Tell HassFleet which
+addresses are your proxy's: `HASSFLEET_TRUSTED_PROXIES`, or **Trusted reverse
+proxies** (`trusted_proxies`) in the app's configuration. It takes IP
+addresses and networks, separated by commas, such as
+`192.168.1.5, 172.18.0.5`. To find the address, sign in through the proxy and
+look at your sign-in in Activity. HassFleet then takes each person's address from
+the proxy's `X-Forwarded-For` header. It is empty by default, and the header
+is ignored from any other address. List the proxy only, not your whole
+network: a listed address can claim to be anyone.
+
 ## Add an instance
 
 Click **Add instance**. The guide offers three ways:
@@ -59,12 +74,19 @@ Click **Add instance**. The guide offers three ways:
 
 The guide waits and checks every two seconds until the instance is online.
 
+The URL of a direct connection has no `?` or `#` part and no user name, and
+HassFleet does not follow redirects, so use the address the browser ends up
+on (`https://…` when `http://` sends you there). Only an admin is told why a
+connection failed; anyone else who manages a group sees that it did, and the
+HassFleet log says more.
+
 ## People and groups
 
 Admins invite people under **Settings › People** with a one-time link (valid
 48 hours).
 The invited person picks a username and password and sets up two-factor
-sign-in.
+sign-in. A link works only while the admin who made it is an admin: removing
+that admin or taking the role away ends their open links.
 
 Put instances in **groups** (for example *Family* or *Customers*) from the
 instance's ⋮ menu, and give each user a level per group or per instance:
@@ -92,7 +114,8 @@ closely are sent as one message.
   example `notify.mobile_app_<phone>` for the Companion app. The connector
   only lists and calls `notify` services; it needs connector 0.5.0 or later.
 - **E-mail:** through your own SMTP server, with STARTTLS or TLS. The
-  password is stored encrypted.
+  password is stored encrypted, and is asked for again when you change the
+  mail server.
 
 The **weekly summary** (off by default) tells you once a week, at the day and
 time you choose, what needs you: an instance that is offline, a disk that is
@@ -250,7 +273,9 @@ Signing in:
   password and code. Browsers only allow passkeys over HTTPS, so add them when
   you open HassFleet through its HTTPS address, for example via a reverse proxy.
 - Sessions end after 30 minutes without activity and after 12 hours at most.
-  Repeated failed sign-ins are slowed down per address and per account.
+  In 15 minutes an address and an account each get 10 failed sign-ins, and one
+  address 5 of them for one account. Confirming a sensitive change has its own
+  count of 10 per account, so failed sign-ins do not block it.
 - Changing the password, recovery codes, authenticator or passkeys, and
   downloading HassFleet's own backup, asks for the password and a code again.
 - Activity shows who did what, and from which address. It keeps the last 2000

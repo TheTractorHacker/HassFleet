@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,6 +35,9 @@ type Config struct {
 	HTTPAddr    string // dashboard, e.g. :8080
 	ControlAddr string // connectors, e.g. :7443
 	Version     string
+	// TrustedProxies lists reverse proxies whose X-Forwarded-For is believed:
+	// addresses and networks, separated by commas. Empty: none.
+	TrustedProxies string
 }
 
 // live is what the manager knows right now about one instance.
@@ -209,6 +213,7 @@ type identity struct {
 // Manager ties everything together.
 type Manager struct {
 	cfg      Config
+	proxies  []netip.Prefix // see proxy.go
 	store    *Store
 	identity atomic.Pointer[identity]
 	history  *history
@@ -235,6 +240,10 @@ type Manager struct {
 
 // New opens the data directory and prepares the manager.
 func New(cfg Config) (*Manager, error) {
+	proxies, err := parseProxies(cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -246,10 +255,13 @@ func New(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{cfg: cfg, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(),
+	m := &Manager{cfg: cfg, proxies: proxies, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(),
 		history: openHistory(filepath.Join(cfg.DataDir, fileHistory))}
 	m.opener = m.newOpener()
 	m.identity.Store(&identity{cert, fp})
+	if len(proxies) > 0 {
+		log.Printf("trusting X-Forwarded-For from %v", proxies)
+	}
 	m.loadEvents()
 	m.loadCopies()
 	m.dummyHash, _ = bcrypt.GenerateFromPassword([]byte(randomToken(16)), bcryptCost)
@@ -556,7 +568,7 @@ func (m *Manager) directClient(in Instance) (*ha.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ha.New(in.URL, tok), nil
+	return ha.NewDirect(in.URL, tok)
 }
 
 // ---- polling ------------------------------------------------------------

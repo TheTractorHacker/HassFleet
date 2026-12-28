@@ -72,6 +72,7 @@ async function api(method, path, body, poll = false) {
   if (!res.ok) {
     if (res.status === 401 && S.me && S.me.logged_in && !path.startsWith("/api/login")) {
       S.me.logged_in = false;
+      closeDialog(); // also stops what a dialog keeps asking for
       render();
     }
     const msg = (data && data.error) || `Request failed (${res.status})`;
@@ -1095,7 +1096,7 @@ function startWizard(opts) {
     stopWizardTimer();
     const tick = async () => {
       try {
-        const inst = await api("GET", `/api/instances/${W.id}`);
+        const inst = await api("GET", `/api/instances/${W.id}`, undefined, true);
         // For a new key on an existing instance, wait for a fresh connection.
         if (opts.reconnect && inst.since && new Date(inst.since).getTime() < W.startedAt) inst.online = false;
         W.inst = inst;

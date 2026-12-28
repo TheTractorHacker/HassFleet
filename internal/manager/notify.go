@@ -549,6 +549,13 @@ func (m *Manager) apiPutNotify(w http.ResponseWriter, r *http.Request) {
 			return errors.New("unknown instance")
 		}
 		n := d.notify()
+		// The stored password goes to the server it was entered for only.
+		if v.MailPassword == "" && n.MailPassword != "" && !strings.EqualFold(n.MailHost, v.MailHost) {
+			if strings.TrimSpace(v.MailUser) != "" {
+				return errors.New("enter the mail password again: the saved one is only used for the mail server it was entered for")
+			}
+			v.MailPassword = "-" // no sign-in there, so no password to keep
+		}
 		n.Kinds = map[string]bool{}
 		for _, k := range notifyKinds {
 			n.Kinds[k] = v.Kinds[k]

@@ -8,6 +8,13 @@ the guided setup.
   directly. For instances at other sites, forward TCP 7443 to this machine
   (or use Tailscale). The dashboard port does not need to be exposed.
 
+If you put a reverse proxy in front of the dashboard, fill in its address
+under **Trusted reverse proxies** (`trusted_proxies`) in this app's
+configuration, for example `192.168.1.5`. To find the address, sign in
+through the proxy and look at your sign-in in Activity. Without the option
+everyone seems to come from the proxy, shares one sign-in limit and shows the proxy's address in
+the activity log. Leave it empty when there is no proxy.
+
 Data (accounts, instances, the certificate connectors trust) is kept in this
 app's data folder and included in Home Assistant backups. You can also
 download HassFleet's own backup under Settings › Backups, encrypted with a

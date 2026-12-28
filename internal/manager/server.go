@@ -157,7 +157,7 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("POST /api/instances/{id}/refresh", m.guard(m.apiRefresh))
 	mux.HandleFunc("POST /api/instances/{id}/install", m.guard(m.apiInstall))
 
-	return m.byHost(securityHeaders(mux))
+	return m.clientAddress(m.byHost(securityHeaders(mux)))
 }
 
 // securityHeaders adds browser protections to every response.
@@ -222,7 +222,7 @@ func (m *Manager) apiSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, "") {
+	if m.tooManyAttempts(ip) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
@@ -303,8 +303,9 @@ func (m *Manager) apiSetupAddress(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	changed := false
 	if err := m.store.Update(func(d *Data) error {
-		d.PublicAddress = addr
+		changed, d.PublicAddress = d.PublicAddress != addr, addr
 		if d.SetupStep < 2 {
 			d.SetupStep = 2
 		}
@@ -312,6 +313,9 @@ func (m *Manager) apiSetupAddress(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		writeNotSaved(w, err)
 		return
+	}
+	if changed {
+		m.audit(r, "info", "", "Connector address set to "+addr)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -591,12 +595,17 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 	switch req.Mode {
 	case "app", "docker":
 	case "direct":
-		c := ha.New(req.URL, strings.TrimSpace(req.Token))
+		c, err := ha.NewDirect(req.URL, strings.TrimSpace(req.Token))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-		_, err := c.Check(ctx)
+		_, err = c.Check(ctx)
 		cancel()
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "could not connect: "+err.Error())
+			m.audit(r, "warning", "", fmt.Sprintf("Could not add %q as a direct connection to %s", req.Name, trimTo(c.BaseURL, 200)))
+			m.writeNoConnection(w, r, c.BaseURL, err)
 			return
 		}
 		if err := needAdminToken(r.Context(), c); err != nil {
@@ -810,6 +819,18 @@ func (m *Manager) apiRefresh(w http.ResponseWriter, r *http.Request) {
 	}{m.view(in, days, m.levelOf(r, id)), note})
 }
 
+// writeNoConnection answers a direct connection that did not work. What the
+// server there said is never passed on, and only an admin is told how it
+// failed: others could use that to look around the manager's network.
+func (m *Manager) writeNoConnection(w http.ResponseWriter, r *http.Request, address string, err error) {
+	log.Printf("direct connection to %q failed: %q", address, err.Error())
+	why := "no Home Assistant answered there with this token. Check the token and the address, and use the address it ends up on (such as https://). The HassFleet log says more"
+	if m.isAdmin(r) {
+		why = ha.Reason(err)
+	}
+	writeErr(w, http.StatusBadRequest, "could not connect: "+why)
+}
+
 // errNotAdminToken is the answer to a token of a user who is not an
 // administrator.
 var errNotAdminToken = errors.New("this token belongs to a Home Assistant user who is not an administrator. Log in to Home Assistant as an administrator, create the token there and paste that one: without that, Home Assistant does not show HassFleet the repairs and the logs")
@@ -848,12 +869,17 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "paste a long-lived access token")
 		return
 	}
-	c := ha.New(in.URL, tok)
+	c, err := ha.NewDirect(in.URL, tok)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	_, err := c.Check(ctx)
+	_, err = c.Check(ctx)
 	cancel()
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "could not connect with this token: "+err.Error())
+		m.audit(r, "warning", in.Name, "A new access token did not work")
+		m.writeNoConnection(w, r, c.BaseURL, err)
 		return
 	}
 	if err := needAdminToken(r.Context(), c); err != nil {

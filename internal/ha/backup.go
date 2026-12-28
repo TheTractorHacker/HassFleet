@@ -258,7 +258,8 @@ func (c *Client) DownloadBackup(ctx context.Context, id, agent string, w io.Writ
 		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
-	resp, err := (&http.Client{}).Do(req)
+	// No time limit for a large backup, but the same rule for redirects.
+	resp, err := (&http.Client{CheckRedirect: c.http.CheckRedirect}).Do(req)
 	if err != nil {
 		return 0, err
 	}
