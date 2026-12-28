@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -48,6 +49,27 @@ type Fake struct {
 	trusted   bool // trusted_networks holds the address of whoever asks
 	// The state of update entities that was set by a test.
 	updStates map[string]string
+	haState   string // what /api/config reports; "" leaves it out
+}
+
+// SetState makes /api/config report a state, such as "RUNNING" or "STARTING".
+// In any other than RUNNING, updates and batteries are not loaded yet and only
+// the oldest backup is listed, with backups blocked.
+func (s *Fake) SetState(state string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.haState = state
+}
+
+func (s *Fake) state() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.haState
+}
+
+func (s *Fake) starting() bool {
+	state := s.state()
+	return state != "" && state != "RUNNING"
 }
 
 // SetTrusted makes the fake offer a login without a password, the way
@@ -308,7 +330,11 @@ func (s *Fake) states() []map[string]any {
 		// Home Assistant cannot install this one; it is done on the NAS.
 		upd("update.synology_drive_server_update", "Synology Drive Server", "4.0.3-27892", "4.0.4-27894", true, 0, ""),
 	}
+	starting := s.haState != "" && s.haState != "RUNNING"
 	return slices.DeleteFunc(all, func(e map[string]any) bool {
+		if id := e["entity_id"].(string); starting && (strings.HasPrefix(id, "update.") || strings.HasSuffix(id, "_battery")) {
+			return true
+		}
 		state, set := s.updStates[e["entity_id"].(string)]
 		if set {
 			e["state"] = state
@@ -377,11 +403,15 @@ func NewFake() *Fake {
 		_, _ = w.Write([]byte("b"))
 	})
 	mux.HandleFunc("GET /api/config", auth(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		cfg := map[string]any{
 			"version": "2026.11.3", "location_name": "Thuis", "time_zone": "Europe/Amsterdam",
 			"external_url": "https://thuis.example.nl", "internal_url": nil,
 			"components": []string{"template", "sensor.template", "mqtt", "zha", "backup"},
-		})
+		}
+		if state := s.state(); state != "" {
+			cfg["state"] = state
+		}
+		_ = json.NewEncoder(w).Encode(cfg)
 	}))
 	mux.HandleFunc("GET /api/backup/download/{id}", auth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
@@ -573,6 +603,9 @@ func NewFake() *Fake {
 				for _, b := range list {
 					backups = append(backups, map[string]any{"backup_id": b.id, "name": b.name, "date": b.date, "with_automatic_settings": b.auto,
 						"agents": map[string]any{"hassio.local": map[string]any{"protected": b.protected(), "size": len(backupContent(b.id, damaged))}}})
+				}
+				if s.starting() {
+					state, backups = "blocked", backups[:min(1, len(backups))]
 				}
 				info := map[string]any{"backups": backups, "state": state}
 				if failed != "" {

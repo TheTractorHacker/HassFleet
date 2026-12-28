@@ -160,7 +160,7 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 		}
 
 		st := v.Status
-		if st == nil {
+		if st == nil || st.NotRunning {
 			row.Updates = "–"
 			s.Rows = append(s.Rows, row)
 			continue

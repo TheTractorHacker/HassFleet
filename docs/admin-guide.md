@@ -1,0 +1,657 @@
+# HassFleet admin guide
+
+This guide is for the person who runs HassFleet. HassFleet shows many Home
+Assistants on one screen, with their updates, repairs and backups.
+
+Words used here:
+
+- **Instance**: one Home Assistant that HassFleet looks after.
+- **Connector**: a small program that runs next to an instance and connects
+  out to HassFleet.
+- **Admin**: a HassFleet account that can do everything.
+
+The pictures come from a test run with made-up demo data. Your names,
+addresses and numbers will differ.
+
+## Contents
+
+1. [What was tried and what was not](#what-was-tried-and-what-was-not)
+2. [Before you connect someone else's Home Assistant](#before-you-connect-someone-elses-home-assistant)
+3. [First-run setup](#first-run-setup)
+4. [Adding instances](#adding-instances)
+5. [The Fleet page and updates](#the-fleet-page-and-updates)
+6. [Restarts](#restarts)
+7. [Backups and backup copies](#backups-and-backup-copies)
+8. [HassFleet's own backup and restore](#hassfleets-own-backup-and-restore)
+9. [People, groups and rights](#people-groups-and-rights)
+10. [Notifications](#notifications)
+11. [Settings](#settings)
+12. [Security](#security)
+13. [Reverse proxy and trusted proxies](#reverse-proxy-and-trusted-proxies)
+14. [Troubleshooting](#troubleshooting)
+
+## What was tried and what was not
+
+Tried on 2026-12-28 with HassFleet 0.13.0 and Home Assistant Container
+2026.12.3:
+
+- First-run setup.
+- Direct connection and Docker connector.
+- Updates with a backup first, and **Back up now…**.
+- Backup copies to HassFleet.
+- Restarting Home Assistant.
+- Inviting a person, and that person's setup.
+
+**Not tried.** These are described from the program's code and its README, so
+they may not work as written:
+
+- The Home Assistant app connector (and it cannot be installed now, see below).
+- Home Assistant OS and Supervised.
+- Sending notifications.
+- Opening Home Assistant through HassFleet.
+- Passkeys.
+- A reverse proxy.
+- Restoring HassFleet's own backup.
+- Restart in safe mode and rebooting the machine.
+- Downloading a backup copy, and downloading HassFleet's own backup.
+
+Anything else in this guide that is not in the first list was also taken from
+the code, not tried.
+
+## Before you connect someone else's Home Assistant
+
+Ask the owner first, and tell them what follows.
+
+**What HassFleet can see.** Anyone you give at least **View** on the instance
+can see:
+
+- The Home Assistant version, type of installation, location name and time
+  zone.
+- The host name of the connector, and the machine type (app connector only).
+- The addresses Home Assistant reports about itself, the network address the
+  connector connects from (or the URL of a direct connection), and the name of
+  the Home Assistant user whose token is used.
+- How many integrations and entities there are.
+- Available updates, repairs and integrations that failed to set up.
+- Warnings and errors from the Home Assistant log. Log lines can contain names
+  of devices, people and network addresses.
+- Devices that do not respond and low batteries, by name.
+- Disk, memory and processor use, only with the Home Assistant app connector
+  (which cannot be installed today, see below).
+- The backups there are, the list of copies in HassFleet, and when the
+  instance was online.
+
+**What can be done from HassFleet.**
+
+| Who | Can do |
+|---|---|
+| **Update** level or higher | Install or skip updates, make a backup (and keep that one copy in HassFleet, if copies are allowed), restart Home Assistant, and reboot the machine (Home Assistant OS and Supervised) |
+| **Manage** level or admin | Also switch on automatic backup copies and download copies, open Home Assistant through HassFleet (if the owner allowed it), change how the instance is connected, rename and remove it |
+| Admin only | Send HassFleet's notifications through one of the instance's notify services, for example to the owner's phone |
+
+**A backup holds everything** of that Home Assistant, including passwords.
+Keep copies only if the owner agrees. A copy is encrypted only when their
+backup is encrypted in Home Assistant.
+
+**The two ways of connecting are very different.**
+
+- **Docker connector (preferred for other people's homes).** Their access
+  token stays on their machine. The connector accepts a fixed list of requests
+  (status, updates, restart, backup, log, notify messages). Backup copies and
+  opening through HassFleet work only if **they** switch them on in the
+  connector. Without opening, HassFleet has no way to control their devices or
+  change their configuration. With it, whoever opens their Home Assistant and
+  logs in there can do what that login allows.
+- **Direct connection.** HassFleet stores an administrator token of their
+  Home Assistant. That token gives full access to their Home Assistant, more
+  than the dashboard offers. It is stored encrypted, but the key is in the
+  same data folder, so whoever can read that folder can use the token. Backup
+  copies need no permission on their side.
+
+**How they can end it.**
+
+- Docker connector: they stop and remove the connector container.
+- Direct connection: they delete the long-lived access token in Home Assistant
+  (their profile › **Security**).
+- You: choose **Remove** in the instance's ⋮ menu. This also deletes its backup
+  copies and history. Lines about it stay in **Activity**.
+
+When only they end it, the copies and history HassFleet already has stay until
+you choose **Remove**.
+
+## First-run setup
+
+You need an authenticator app on your phone (for example Google
+Authenticator, Microsoft Authenticator, 1Password, Bitwarden or Aegis) and
+access to the computer HassFleet runs on.
+
+1. On that computer, run `docker logs hassfleet` and find the line
+   `First-run setup code:`. A new code is made at every start until the first
+   account exists, so use the last one.
+2. In a browser, open your HassFleet address, for example
+   `http://10.1.0.8:8080`.
+3. Fill in **Setup code**, **Username**, **Password** (at least 10 characters)
+   and **Repeat password**. Choose **Create account**.
+
+   ![The welcome screen with fields for setup code, username and password](images/setup-welcome.png)
+
+4. On **Secure your account**, scan the QR code with your authenticator app,
+   enter the 6-digit **Code** and choose **Verify**.
+5. On **Save your recovery codes**, choose **Copy** or **Download** and keep
+   the codes in a password manager. Tick **I have saved these codes** and
+   choose **Continue**.
+6. On **Where can connectors reach HassFleet?**, enter the address of the
+   HassFleet computer as other machines see it, for example `10.1.0.8:7443`.
+   Do not use `localhost` or `127.0.0.1`. Choose **Next**.
+
+   ![The connector address step; this demo shows 127.0.0.1 and the warning that goes with it](images/setup-address.png)
+
+7. On **Add your first instance**, follow [Adding instances](#adding-instances),
+   or choose **Skip for now**.
+8. Choose **Open dashboard**.
+
+A **What's new** window may appear. Choose **Close**.
+
+## Adding instances
+
+After setup: go to **Fleet** and choose **Add instance**.
+
+### Choose the way to connect
+
+![The three ways to connect; Home Assistant app is preselected](images/setup-add-instance.png)
+
+| Choice on screen | Use it for | Available now? |
+|---|---|---|
+| **Home Assistant app** | Home Assistant OS, Supervised | **No** |
+| **Docker container** | Home Assistant Container | Yes, after you build the image |
+| **Direct connection** | Any Home Assistant that HassFleet can reach | Yes |
+
+**The Home Assistant app way does not work today**, although the screen marks
+it **Recommended** and selects it for you. No HassFleet images are published
+and the repository is private, so Home Assistant cannot install the app. For
+Home Assistant OS or Supervised, use **Direct connection** (not tried on those
+installations).
+
+### Create a token (needed for both ways)
+
+1. In the Home Assistant you want to add, log in as an **administrator**.
+2. Open your profile › **Security** › **Long-lived access tokens**.
+3. Create a token and copy it. Home Assistant shows it only once.
+
+### Direct connection
+
+HassFleet connects to the instance, so the instance's address must be
+reachable from the HassFleet computer (on your network, or a Nabu Casa
+address).
+
+1. Enter a **Name**, choose **Direct connection**, then **Next**.
+2. In **Home Assistant URL**, enter for example `http://192.168.1.10:8123`.
+   Use the address your browser ends up on. HassFleet does not follow
+   redirects, and `?`, `#` and user names are not accepted.
+3. Paste the token in **Long-lived access token**.
+4. Choose **Connect**.
+
+![The direct connection form with fields for the URL and the token](images/add-direct.png)
+
+When it works you see the version, type of installation, and the number of
+updates and repairs. Choose **Next** (during first-run setup) or **Finish**.
+
+![A demo instance shown as connected, with version, installation, updates and repairs](images/add-connected.png)
+
+With an `http://` address the token travels unencrypted over the network.
+
+To change the address or token later, open the instance's ⋮ menu and choose
+**Address and token**. You need to paste a token even when only the address
+changes.
+
+### Docker connector
+
+**First get the connector image onto the machine where that Home Assistant
+runs.** Do this before you open **Add instance**. The image is not published,
+so use one of these:
+
+- **Build it on that machine.** You need Docker, git and access to the private
+  GitHub repository:
+
+  ```sh
+  git clone https://github.com/TheTractorHacker/HassFleet.git
+  cd HassFleet
+  docker build --target connector --build-arg VERSION=0.13.0 -t hassfleet-connector .
+  ```
+
+- **Build it on the HassFleet computer and send it over.** This only works if
+  both machines have the same kind of processor (`uname -m` shows the same
+  answer on both). `USER@HOST` is your login on the other machine:
+
+  ```sh
+  docker build --target connector --build-arg VERSION=0.13.0 -t hassfleet-connector /home/dockhub/HassFleet
+  docker save hassfleet-connector | ssh USER@HOST docker load
+  ```
+
+**Then connect it.**
+
+1. In HassFleet, choose **Add instance**, enter a **Name**, choose **Docker
+   container**, then **Next**.
+2. Check the line **The connector connects to …**. It must be an address that
+   machine can reach. If not, choose **Change**, correct it and choose
+   **Save**. This makes a new key and changes the address under **Settings ›
+   Connectors**; only an admin can do it.
+3. Copy the Compose text shown on screen into a file named
+   `docker-compose.yml` on the other machine.
+
+   ![The connection address and the Compose text for the Docker connector](images/add-docker.png)
+
+4. **Replace the image line.** The screen shows
+   `ghcr.io/thetractorhacker/hassfleet-connector:latest`, which does not
+   exist. It must read:
+
+   ```yaml
+       image: hassfleet-connector
+   ```
+
+5. Fill in `HA_URL` with the address of Home Assistant (use the machine's IP
+   address; `localhost` would mean the connector container itself) and
+   `HA_TOKEN` with the token.
+6. Optional: to allow backup copies, add this under `environment:`, indented
+   like the other lines:
+
+   ```yaml
+         HASSFLEET_BACKUP_COPIES: "true"
+   ```
+
+7. In the folder with that file, run `docker compose up -d`.
+8. Wait until the window says the instance is connected, choose **Continue**,
+   then **Finish**.
+
+**Keep the Add instance window open until the instance has connected.** If you
+choose **Cancel**, the X or the Esc key earlier (during first-run setup:
+**Back**), HassFleet removes the new instance and the key stops working.
+
+The key works once and expires after 7 days. The connector then keeps its own
+login in the `hassfleet-connector` folder next to the Compose file. Do not
+delete that folder. If you do, make a new key: ⋮ menu › **New connection key**,
+put it in `HASSFLEET_KEY`, and run `docker compose up -d` again.
+
+## The Fleet page and updates
+
+![The Fleet page with two demo instances and the cards of the selected one](images/fleet.png)
+
+Each row is one instance: **Status**, **Version**, **Updates**, **Repairs**,
+**Health**, **Last backup** and **Connection**. Choose a row once to see its
+cards below. Choose it twice, or use ⋮ › **Details**, to open its own page.
+
+The buttons at the top right back up instances, restart instances, check all
+instances now, and change between light and dark.
+
+![The menu behind the three dots of one instance](images/instance-menu.png)
+
+HassFleet checks instances every two minutes unless you change that under
+**Settings › Connectors**. **Check now** asks Home
+Assistant to look for new versions; they can take a minute to appear.
+
+### Install updates
+
+1. Select the instance, or open **Updates** in the side menu.
+2. Untick what you do not want.
+3. Leave **Back up first** on. A backup is made first where the update
+   supports it.
+4. Choose **Update selected**, then **Update**.
+
+Updates to Home Assistant itself or its operating system restart it.
+
+Items under **Install on the device itself** cannot be installed by Home
+Assistant. **Skip this** (or **Skip these**) hides them until a newer version
+comes out.
+
+On Home Assistant Container, you update Home Assistant itself by pulling a new
+image on that machine, not from HassFleet.
+
+The result appears in **Activity**. If HassFleet hears nothing for 24 minutes,
+it says so; check the instance.
+
+### Other information
+
+**Repairs** lists open repairs; choose one to see what Home Assistant logged.
+The instance page also shows **Health**, **Trends** (7 days, 30 days, 1 year),
+**Log**, **System**, **Connection** and **Activity**. Disk and memory numbers
+come only from the Home Assistant app connector on Home Assistant OS and
+Supervised, so you will not see them with a direct or Docker connection.
+
+## Restarts
+
+1. Open the instance and choose **Restart…**.
+2. Choose **Restart Home Assistant**, **Restart in safe mode** (without custom
+   integrations and themes) or **Reboot the machine** (only Home Assistant OS
+   and Supervised).
+3. Confirm with **Restart**, **Restart in safe mode** or **Reboot**.
+
+Home Assistant checks its configuration first. Automations stop while it
+restarts. In the test run it was back after 63 seconds. HassFleet waits and
+reports in **Activity**. It gives up after 5 minutes (10 for a reboot) and
+says so there.
+
+While Home Assistant is starting or stopping, the instance shows **Not running
+yet**. HassFleet does not compare anything with what it reads then, so a restart
+does not send false alerts about updates, backups or batteries, and it reports
+the restart as done only when Home Assistant is running. If it answers but is
+still not running after 5 minutes (10 for a reboot), you get **Answers, but
+still not running**. A very slow start, such as a long database upgrade, can
+cause that. Connector instances need the connector from the same build.
+
+To restart several, use the restart button at the top of **Fleet** and choose
+the kind. **Every instance that can restart is already ticked**, so untick the
+ones you want to leave alone. Then choose the button at the bottom, for example
+**Restart 2 one by one**. If one does not come back, HassFleet stops there.
+
+![The choice between a normal restart and safe mode for several instances](images/restart.png)
+
+A restart button is greyed out while the instance is offline, updating,
+already restarting or busy with a backup. A restart cuts off a backup copy that
+HassFleet is making; the window warns you.
+
+## Backups and backup copies
+
+A **backup** is made by Home Assistant and stored where Home Assistant stores
+it. A **copy** is a second file that HassFleet keeps, so you still have it when
+the instance's disk fails.
+
+Making backups needs Home Assistant 2025.1 or newer.
+
+### Back up now
+
+1. Open the instance and choose **Back up now…**.
+2. Choose one:
+   - **Like the automatic backups**: same contents, places and encryption key
+     as set in Home Assistant. If it fails, set up automatic backups in Home
+     Assistant first.
+   - **Home Assistant only**: settings and history, without apps and media.
+3. Optional: tick **Also keep a copy in HassFleet**.
+4. Choose **Back up**.
+
+![The backup window with the two kinds of backup](images/backup-now.png)
+
+The backup button at the top of **Fleet** does several instances, one at a
+time. Every instance that can make a backup is already ticked.
+
+### Keep copies of every new backup
+
+1. For a Docker connector, the connector needs
+   `HASSFLEET_BACKUP_COPIES: "true"` (see above), followed by
+   `docker compose up -d`. A direct connection needs nothing.
+2. On the instance page, in the **Backups** card, switch on **Copy every new
+   backup to HassFleet**.
+3. Read the confirmation and choose **Keep copies**.
+
+HassFleet starts with the newest backup.
+
+![An instance page; the Backups card on the right has the copy switch and the download button](images/instance.png)
+
+- To get a copy, choose the download button next to it (needs **Manage**).
+- HassFleet has no button to put a backup back into Home Assistant. You
+  download the copy and restore it with Home Assistant's own tools. That was
+  not tried.
+- **Keep the encryption key** of each instance. HassFleet cannot open an
+  encrypted backup.
+- HassFleet checks each copy when it is made and again every week, and shows
+  **Damaged** if something is wrong. It cannot look inside encrypted parts, so
+  try a restore now and then.
+
+### How much space copies use
+
+Set **Copies to keep per instance** under **Settings › Backups** (3 by
+default) and choose **Save**. The newest automatic copy is always kept, so
+there can be one more. Lowering the number deletes the oldest copies right
+away, after you confirm.
+
+There is no button to delete a single copy. Switching copies off keeps the
+copies you have. Removing the instance deletes them.
+
+HassFleet leaves 1 GB of its disk free and refuses a copy that would use it.
+
+![The Backups settings: number of copies, space used, free space and HassFleet's own backup](images/settings-backups.png)
+
+## HassFleet's own backup and restore
+
+This is a different thing: a backup of HassFleet itself (instances, people,
+settings, activity, history and keys). Backup copies of your instances are
+**not** in it. Make a new one after you add instances or people.
+
+### Download
+
+1. Go to **Settings › Backups**.
+2. Under **HassFleet's own backup**, enter **Password for the backup** (at
+   least 10 characters) and **Repeat password**.
+3. Choose **Download**.
+4. Confirm with your **Password** and a **Code from your authenticator app**,
+   and choose **Download**.
+
+The file name ends in `.hfbackup`. Keep the file and its password somewhere
+other than the HassFleet computer. Without the password nobody can open it.
+
+### Restore (not tried)
+
+1. Switch the old HassFleet off.
+2. Start a new, empty HassFleet of the same version or newer.
+3. On the welcome screen choose **Restore a backup**.
+4. Enter the **Setup code** from the log, choose the **Backup file**, enter
+   the **Password of the backup** and choose **Restore**.
+5. Choose **Log in** and use your old account.
+
+Connectors dial the address that was in their connection key. If that address
+now leads to the new computer, they come back by themselves. If it does not,
+give each connector a new key.
+
+## People, groups and rights
+
+### Rights
+
+| Level | Can |
+|---|---|
+| **View** | See status, updates, repairs, the log and activity |
+| **Update** | Also install and skip updates, check now, make backups (with a copy in HassFleet if copies are allowed), and restart or reboot |
+| **Manage** | Also rename, replace the token, make connection keys, remove, switch on and download backup copies, and open through HassFleet. Given on a whole group, it also lets the person add instances to that group |
+| **Admin** | Everything, including people, groups and settings |
+
+Changing the URL of a direct connection also needs the right to add instances
+to its group. If HassFleet sends its notifications through an instance, only an
+admin can connect that instance somewhere else.
+
+Note that the invite window describes **Update** only as installing updates and
+checking. It also allows restarting and backing up.
+
+People see only the instances they have a level for.
+
+### Groups
+
+1. Go to **Settings › People**, choose **Add group**, enter a name such as
+   *Family* and choose **Save**.
+2. On **Fleet**, open an instance's ⋮ menu, choose **Move to group**, pick the
+   group and choose **Move**.
+
+### Invite a person
+
+1. Go to **Settings › People** and choose **Invite person**.
+
+   ![The People settings with the Invite person and Add group buttons](images/settings-people.png)
+
+2. Choose **User** or **Admin**. For a user, choose a level per group or per
+   instance.
+
+   ![The invite window with the choice between User and Admin and a level per instance](images/invite.png)
+
+3. Choose **Make invite link**. For an admin, also enter your password and a
+   code.
+4. Copy the link and send it to the person through a channel you trust.
+   Anyone who has the link can use it. It works once, for 48 hours.
+
+The link starts with the address you were using. A link with `10.1.0.8` only
+works on your local network.
+
+The person then:
+
+1. Opens the link, fills in **Username**, **Password** and **Repeat
+   password**, and chooses **Continue**.
+
+   ![The Join HassFleet screen for an invited person](images/invite-accept.png)
+
+2. Scans the QR code with an authenticator app, enters the code and chooses
+   **Verify**.
+
+   ![The screen for setting up the authenticator app, with a demo QR code](images/two-factor.png)
+
+3. Saves the recovery codes, ticks **I have saved these codes** and chooses
+   **Continue**.
+
+At first sign-in they see **What's new**; after **Close** they see only their
+instances.
+
+![A member's Fleet page, showing only the one instance they were given](images/member-fleet.png)
+
+### Change or remove a person
+
+- **Rights** next to the name changes their level.
+- ⋮ › **Reset sign-in** makes a link to set a new password and authenticator.
+  Use it for a forgotten password or lost phone.
+- ⋮ › **Remove** logs them out and deletes the account.
+- **Withdraw** under **Open invite links** cancels a link.
+
+**Have a second admin, or keep your password very safe.** Only another admin
+can reset a password. There is no reset from the command line.
+
+## Notifications
+
+Go to **Settings › Notifications**. Sending was **not tried**, so use **Send
+test**.
+
+![The notification settings: what to report, Home Assistant, e-mail and weekly summary](images/settings-notifications.png)
+
+1. Under **Notify me when**, tick what you want to hear about. All are on at
+   first except **New updates are available**.
+2. **Offline for at least (minutes)** is 5 by default.
+3. Turn on one or both:
+   - **Send through Home Assistant**: choose an **Instance** and a **Notify
+     service** (for example `notify.mobile_app_…` for your phone).
+   - **Send by e-mail**: fill in **Mail server**, **Port**, **Encryption**,
+     **Username**, **Password**, **From** and **To**.
+4. Choose **Send test** and check that the message arrives.
+5. Optional: tick **Send a summary every week** and pick **Day** and **Time**.
+6. Choose **Save**.
+
+If HassFleet itself is off, you get no messages. E-mail does not arrive while
+HassFleet cannot reach your mail server, and messages through Home Assistant do
+not arrive while it cannot reach that instance.
+
+## Settings
+
+![The Settings page](images/settings.png)
+
+| Section | What is there |
+|---|---|
+| **People** | Invitations, rights, groups |
+| **Notifications** | See above |
+| **Connectors** | Connector address, check interval, backup warning, opening Home Assistant |
+| **Backups** | Backup copies and HassFleet's own backup |
+| **Appearance** | Light, dark or follow your system (saved in this browser) |
+| **Security** | Your own sign-in |
+| **About** | Version and release notes |
+
+Only admins see **People**, **Notifications**, **Connectors** and **Backups**.
+
+### Connectors
+
+![The Connectors settings](images/settings-connectors.png)
+
+- **Domain or IP address for connectors**: used in **new** connection keys.
+  Existing connectors keep the address they were given. If the old address
+  stops working, give them a new key.
+- **Check every (seconds)**: 120 by default, from 30 to 3600.
+- **Warn when the last backup is older than (days)**: 7 by default.
+
+### Open Home Assistant through HassFleet (not tried)
+
+This lets people with **Manage** open an instance's own Home Assistant through
+HassFleet. It works only with a connector and needs:
+
+1. A domain such as `ha.example.com`, a DNS record for `*.ha.example.com`, and
+   a reverse proxy with a wildcard certificate that sends those names to the
+   dashboard. Enter the domain under **Domain for instances**, choose **Save**,
+   then **Test**. The dashboard itself needs a name outside that domain, for
+   example `hassfleet.example.com`.
+2. The owner's permission in the connector: `HASSFLEET_ALLOW_OPENING: "true"`.
+3. The switch in the **Open through HassFleet** card on the instance page.
+
+What people do there, including their Home Assistant login, passes through
+HassFleet. See
+[the README](../README.md#open-home-assistant-through-hassfleet) for the
+details and cautions.
+
+## Security
+
+![The Security settings](images/settings-security.png)
+
+- Every account needs a password and an authenticator app.
+- You get 10 recovery codes; each works once. **New recovery codes** replaces
+  them.
+- **Replace authenticator** moves you to a new phone or app.
+- **Change password** logs out your other sessions.
+- **Log out other sessions** appears when you are signed in more than once.
+- You are logged out after 30 minutes without activity, and after 12 hours at
+  most.
+- After too many wrong passwords or codes, wait 15 minutes.
+- **Activity** shows who did what and from which address.
+
+### Passkeys (not tried)
+
+A passkey (fingerprint, face, device PIN or security key) can replace password
+and code. It needs HassFleet to be opened over **HTTPS with a name**, not an IP
+address. Then choose **Add passkey** under **Settings › Security**.
+
+### Keep it safe
+
+- Do not forward port 8080 to the internet without HTTPS in front of it.
+  Without HTTPS, passwords travel unencrypted.
+- The data folder holds the keys and tokens. Protect it and any copy of it.
+
+## Reverse proxy and trusted proxies
+
+Not tried. A reverse proxy gives you HTTPS and a name.
+
+1. Point the proxy at the dashboard, port 8080. It should pass
+   `X-Forwarded-For` and `X-Forwarded-Proto`.
+2. Do **not** let it handle port 7443. Connectors only accept HassFleet's own
+   certificate. For instances elsewhere, forward TCP 7443 unchanged.
+3. Tell HassFleet the proxy's IP address: set the environment variable
+   `HASSFLEET_TRUSTED_PROXIES` (more than one: separate with commas) and
+   recreate the container.
+4. Sign in through the proxy and look at your address in **Activity**. It
+   should be your own device, not the proxy. If it shows the proxy, the address
+   in the variable is wrong; use the one Activity shows.
+
+Without this setting, everyone shares one sign-in limit: one person's wrong
+passwords can lock the others out. List only the proxy, because a listed
+address can claim to be anyone.
+
+## Troubleshooting
+
+The HassFleet log is the first place to look: `docker logs hassfleet`.
+
+| Problem | What to do |
+|---|---|
+| **the setup code is not right** | Use the newest code in the log. It changes at every restart. |
+| Code from the authenticator is refused | Check that the clocks of your phone and the server are right. Wait for the next code. |
+| Lost your phone | Use **Use a recovery code**, or ask an admin for **Reset sign-in**. |
+| Too many attempts | Wait 15 minutes. |
+| **Not running yet** stays on an instance | Home Assistant answers but has not finished starting, or is stopping. If it lasts, check that Home Assistant itself. No alert is sent for it, except after a restart from HassFleet. |
+| Logged out unexpectedly | 30 minutes without activity, 12 hours, or HassFleet restarted. |
+| Direct connection: **Could not connect:** or **could not reach Home Assistant** | An admin sees the reason after **Could not connect:**; the log has it too. Check the URL from the HassFleet computer. A self-signed HTTPS certificate is not accepted. |
+| Direct connection: the address redirects | Use the address your browser ends up on, often `https://`. |
+| Token refused as not an administrator | Create the token while logged in as an administrator. |
+| Docker: image not found or pull denied | Build or load the image and use `image: hassfleet-connector`. |
+| Instance stays **Waiting for connector** | Run `docker compose logs` on that machine. Check the key is complete, the address is right and port 7443 is reachable. |
+| Connector says **connection key rejected** | Make a new one: ⋮ › **New connection key**. Put it in `HASSFLEET_KEY` and run `docker compose up -d`. |
+| Instance **Offline** | Check the machine and its network. For a connector, check its container is running. |
+| Copy fails: **copying backups is switched off** | Set `HASSFLEET_BACKUP_COPIES: "true"` on the connector and run `docker compose up -d`. |
+| Copy fails: **not enough room** | Free disk space, or keep fewer copies. |
+| Backup fails: no place to store backups | Set up backups in Home Assistant (Settings › System › Backups). |
+| **Update selected** or **Restart…** is greyed out | The instance is offline, updating, restarting or busy with a backup. **Update selected** is also greyed out when nothing is ticked. |
+| **Press Ctrl+C to copy the selected text** | The browser did not allow copying; press Ctrl+C. |

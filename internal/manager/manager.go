@@ -51,6 +51,10 @@ type live struct {
 	status    *ha.Status
 	lastOK    time.Time
 	lastError string
+	// Home Assistant answers but is not running. status then keeps the last
+	// complete one; only while there is none yet does it hold an incomplete
+	// one (NotRunning), to show.
+	notRunning bool
 
 	// A running update: when it started, and per update entity the version
 	// installed at that moment, to tell when it is done.
@@ -642,7 +646,7 @@ func (m *Manager) refresh(id string) {
 	backupDays := 7
 	m.store.View(func(d *Data) { backupDays = d.BackupDays })
 	now := time.Now().In(m.zone())
-	if err == nil && st != nil {
+	if err == nil && st != nil && !st.NotRunning {
 		m.history.addStatus(id, now, st)
 	}
 	var events []Event
@@ -652,8 +656,21 @@ func (m *Manager) refresh(id string) {
 		if in.Mode == "direct" || l.sess != nil {
 			l.lastError = err.Error()
 		}
+	} else if st != nil && st.NotRunning {
+		// Reached, but much of it is not loaded: nothing is compared with
+		// this status and it does not replace a complete one.
+		l.notRunning = true
+		if l.status == nil || l.status.NotRunning {
+			l.status = st
+		}
+		l.lastOK, l.lastError = time.Now().UTC(), ""
 	} else if st != nil {
-		broke, fixed := failedChanges(l.status, st)
+		old := l.status
+		if old != nil && old.NotRunning {
+			old = nil // only shown so far; this one is the baseline
+		}
+		l.notRunning = false
+		broke, fixed := failedChanges(old, st)
 		for _, e := range broke {
 			text := fmt.Sprintf("Integration %s failed to set up (%s)", e.Title, strings.ReplaceAll(e.State, "_", " "))
 			if e.Reason != "" {
@@ -664,7 +681,7 @@ func (m *Manager) refresh(id string) {
 		for _, e := range fixed {
 			events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: fmt.Sprintf("Integration %s works again", e.Title), Kind: kindIntegration})
 		}
-		if news := newUpdates(l.status, st); len(news) > 0 {
+		if news := newUpdates(old, st); len(news) > 0 {
 			events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "New updates: " + strings.Join(news, ", "), Kind: kindUpdates})
 		}
 		if was, now, known := backupChange(l.backupStatus, st, backupDays, l.backupRead, time.Now()); known && was != now {
@@ -684,7 +701,7 @@ func (m *Manager) refresh(id string) {
 		if st.Backup.Available {
 			l.backupStatus, l.backupRead = st, time.Now()
 		}
-		events = append(events, healthChanges(l.status, st, in.Name, id)...)
+		events = append(events, healthChanges(old, st, in.Name, id)...)
 		l.status, l.lastOK, l.lastError = st, time.Now().UTC(), ""
 		m.autoCopy(in, l)
 		if done, ok, failed := l.updateProgress(st, time.Now()); done {
@@ -699,7 +716,7 @@ func (m *Manager) refresh(id string) {
 		}
 	}
 	autoCheck := false
-	if st != nil && connectorBehind(in.Mode, l.connectorVersion, m.cfg.Version, st) && time.Since(l.autoChecked) > autoCheckEvery {
+	if st != nil && !st.NotRunning && connectorBehind(in.Mode, l.connectorVersion, m.cfg.Version, st) && time.Since(l.autoChecked) > autoCheckEvery {
 		l.autoChecked, autoCheck = time.Now(), true
 	}
 	m.mu.Unlock()
@@ -717,6 +734,9 @@ func canInstall(in Instance, l *live) string {
 	switch {
 	case !l.restartAt.IsZero() || l.restartQueued:
 		return in.Name + " is restarting"
+	case l.notRunning:
+		// The updates shown are from before, and may not be loaded yet.
+		return in.Name + " is not running yet; try again when Home Assistant has started"
 	case l.backingUp():
 		return in.Name + " is busy with a backup or restore"
 	}
@@ -724,9 +744,10 @@ func canInstall(in Instance, l *live) string {
 }
 
 // backingUp tells whether a backup waits or runs, or Home Assistant itself
-// is busy with a backup or restore. Call with m.mu held.
+// is busy with a backup or restore. While it is not running nothing says so,
+// and it can be restarted. Call with m.mu held.
 func (l *live) backingUp() bool {
-	return !l.backupAt.IsZero() || l.backupQueued || l.status != nil && l.status.Backup.Busy
+	return !l.backupAt.IsZero() || l.backupQueued || !l.notRunning && l.status != nil && l.status.Backup.Busy
 }
 
 // install starts updates on an instance and refreshes a few times after.

@@ -431,7 +431,7 @@ func sizeText(n int64) string {
 // autoCopy copies the newest backup of an instance that keeps copies, once.
 // Call with m.mu held; it starts the copy in the background.
 func (m *Manager) autoCopy(in Instance, l *live) {
-	if !in.CopyBackups || l.status == nil || l.copying != "" || !l.backupAt.IsZero() || l.status.Backup.Busy {
+	if !in.CopyBackups || l.status == nil || l.notRunning || l.copying != "" || !l.backupAt.IsZero() || l.status.Backup.Busy {
 		return
 	}
 	var newest *ha.BackupEntry
@@ -490,6 +490,8 @@ func canBackup(in Instance, l *live, kind string) string {
 	switch {
 	case !l.isOnline(in.Mode) || l.status == nil:
 		return in.Name + " is offline"
+	case l.notRunning:
+		return in.Name + " is not running yet; try again when Home Assistant has started"
 	case !l.status.Backup.Available:
 		return in.Name + " cannot make backups from HassFleet (Home Assistant 2025.1 or newer is needed)"
 	case !l.backupAt.IsZero() || l.backupQueued || l.status.Backup.Busy:

@@ -2,6 +2,8 @@ package ha_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/TheTractorHacker/HassFleet/internal/ha"
@@ -67,6 +69,43 @@ func TestStatus(t *testing.T) {
 	}
 	if st.Integrations != 4 || st.Entities == 0 {
 		t.Fatalf("integrations = %d (want 4), entities = %d", st.Integrations, st.Entities)
+	}
+}
+
+// A status read while Home Assistant is not running is marked as such. One
+// without a state, as older versions answer, counts as running.
+func TestStatusNotRunning(t *testing.T) {
+	srv := hatest.New(t)
+	c := ha.New(srv.URL, hatest.Token)
+	for state, want := range map[string]bool{"": false, "RUNNING": false, "NOT_RUNNING": true, "STARTING": true, "STOPPING": true, "FINAL_WRITE": true} {
+		srv.SetState(state)
+		st, err := c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.NotRunning != want {
+			t.Errorf("state %q: not running = %v, want %v", state, st.NotRunning, want)
+		}
+	}
+}
+
+// One that begins to stop while the status is read is not running either.
+func TestStatusStopsWhileRead(t *testing.T) {
+	fake := hatest.NewFake()
+	fake.SetState("RUNNING")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/states" {
+			fake.SetState("STOPPING")
+		}
+		fake.Handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	st, err := ha.New(srv.URL, hatest.Token).Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.NotRunning {
+		t.Fatalf("counts as running with %d updates", len(st.Updates))
 	}
 }
 
