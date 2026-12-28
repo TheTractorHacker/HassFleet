@@ -565,6 +565,17 @@ func (m *Manager) newCode(d *Data, in *Instance) (string, error) {
 	return enroll.Key{Address: d.PublicAddress, Fingerprint: m.identity.Load().fingerprint, InstanceID: in.ID, Code: code}.Encode(), nil
 }
 
+// mayAdd tells whether the caller may add instances to a group, and so choose
+// the address of a direct connection there.
+func (m *Manager) mayAdd(r *http.Request, group string) bool {
+	allowed := false
+	m.store.View(func(d *Data) {
+		me := d.userByID(currentUser(r).ID)
+		allowed = me != nil && (me.Role == "admin" || (group != "" && d.group(group) != nil && d.groupLevel(me, group) >= lvlManage))
+	})
+	return allowed
+}
+
 func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name  string `json:"name"`
@@ -582,12 +593,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "give the instance a name (up to 60 characters)")
 		return
 	}
-	allowed := false
-	m.store.View(func(d *Data) {
-		me := d.userByID(currentUser(r).ID)
-		allowed = me != nil && (me.Role == "admin" || (req.Group != "" && d.group(req.Group) != nil && d.groupLevel(me, req.Group) >= lvlManage))
-	})
-	if !allowed {
+	if !m.mayAdd(r, req.Group) {
 		writeErr(w, http.StatusForbidden, "you may only add instances to a group you manage")
 		return
 	}
@@ -849,11 +855,13 @@ func needAdminToken(ctx context.Context, c *ha.Client) error {
 	return nil
 }
 
-// apiInstanceToken replaces the access token of a direct instance, after
-// checking that it works and belongs to an administrator.
+// apiInstanceToken replaces the access token of a direct instance, and with
+// url its address too, after checking that the token works there and belongs
+// to an administrator. The stored token is never sent to a new address.
 func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
+		URL   string `json:"url"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -872,16 +880,29 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "paste a long-lived access token")
 		return
 	}
-	c, err := ha.NewDirect(in.URL, tok)
+	address := strings.TrimSpace(req.URL)
+	if address == "" {
+		address = in.URL
+	}
+	c, err := ha.NewDirect(address, tok)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	moved := address != in.URL && c.BaseURL != in.URL
+	if moved && !m.mayAdd(r, in.Group) {
+		writeErr(w, http.StatusForbidden, "only someone who may add instances here can change the address")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	_, err = c.Check(ctx)
 	cancel()
 	if err != nil {
-		m.audit(r, "warning", in.Name, "A new access token did not work")
+		what := "A new access token did not work"
+		if moved {
+			what = "A new address did not work: " + trimTo(c.BaseURL, 200)
+		}
+		m.audit(r, "warning", in.Name, what)
 		m.writeNoConnection(w, r, c.BaseURL, err)
 		return
 	}
@@ -895,12 +916,18 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 			return errors.New("unknown instance")
 		}
 		x.EncToken = m.store.seal(tok)
+		if moved {
+			x.URL = c.BaseURL
+		}
 		return nil
 	}); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	m.audit(r, "info", in.Name, "Access token replaced")
+	if moved {
+		m.audit(r, "info", in.Name, "Address changed to "+trimTo(c.BaseURL, 200))
+	}
 	m.refresh(in.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

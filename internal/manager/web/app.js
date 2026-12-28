@@ -213,13 +213,14 @@ async function addressDialog(i) {
     } catch (err) { toast(err.message); }
   });
 }
-// tokenDialog replaces the access token of a direct instance.
+// tokenDialog replaces the access token of a direct instance, and its address.
 async function tokenDialog(i) {
-  const d = openDialog("Access token", `
+  const d = openDialog("Address and token", `
     <p class="muted" style="margin-top:0">HassFleet connects to ${esc(i.name)} with a long-lived access token. Use one of an <b>administrator</b>: Home Assistant only shows repairs and logs to an administrator.</p>
     <ol class="steps"><li><div>Log in to that Home Assistant as an administrator.</div></li>
       <li><div>Open your profile › <b>Security</b> › <b>Long-lived access tokens</b> and create a token.</div></li>
       <li><div>Paste it below. HassFleet checks it before saving it, and you can delete the old token in Home Assistant afterwards.</div></li></ol>
+    <div class="field"><label for="tu">Address</label><input id="tu" type="url" value="${esc(i.url || "")}" spellcheck="false" autocomplete="off"><span class="hint">Change it when Home Assistant moved or the address redirects. A change needs a token too.</span></div>
     <div class="field"><label for="tk">New long-lived access token</label><textarea id="tk" spellcheck="false" autocomplete="off"></textarea><span class="hint">Stored encrypted.</span></div>`,
     `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1">Save</button>`);
   $("#tk").focus();
@@ -229,8 +230,9 @@ async function tokenDialog(i) {
     if (b.dataset.r !== "1") return closeDialog();
     b.disabled = true; b.textContent = "Checking…";
     try {
-      await api("PUT", `/api/instances/${i.id}/token`, { token: $("#tk").value.trim() });
-      closeDialog(); toast("Token saved. HassFleet now connects with it."); refreshAll();
+      const url = $("#tu").value.trim();
+      await api("PUT", `/api/instances/${i.id}/token`, { token: $("#tk").value.trim(), url: url === i.url ? "" : url });
+      closeDialog(); toast("Saved. HassFleet now connects with it."); refreshAll();
     } catch (err) { toast(err.message); b.disabled = false; b.textContent = "Save"; }
   });
 }
@@ -2739,7 +2741,7 @@ document.addEventListener("click", async (e) => {
         if (name !== null) { await api("PATCH", `/api/instances/${id}`, { name }).catch((err) => toast(err.message)); refreshAll(); }
       } });
       if (can(inst, "manage")) items.push({ icon: "link", label: "Home Assistant address", run: () => addressDialog(inst) });
-      if (inst.mode === "direct" && can(inst, "manage")) items.push({ icon: "key", label: "Access token", run: () => tokenDialog(inst) });
+      if (inst.mode === "direct" && can(inst, "manage")) items.push({ icon: "key", label: "Address and token", run: () => tokenDialog(inst) });
       if (isAdmin() && S.groups.length) items.push({ icon: "folder", label: "Move to group", run: async () => {
         const group = await moveDialog(inst);
         if (group !== null) { await api("PATCH", `/api/instances/${id}`, { group }).catch((err) => toast(err.message)); refreshAll(); }

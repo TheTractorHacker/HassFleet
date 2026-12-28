@@ -158,6 +158,7 @@ func TestPasskeys(t *testing.T) {
 		t.Fatalf("register finish: %d %v", r.StatusCode, out)
 	}
 
+	last := "" // the challenge the last login used
 	login := func(host, orig string, flags byte, cookie ...string) (*http.Response, []byte) {
 		r, begin := call("POST", "/api/login/passkey/begin", host, true, nil, "")
 		if r.StatusCode != 200 {
@@ -165,7 +166,12 @@ func TestPasskeys(t *testing.T) {
 		}
 		ch := begin["options"].(map[string]any)["publicKey"].(map[string]any)["challenge"].(string)
 		body := key.assert(t, rp, orig, ch, flags)
-		resp, _ := call("POST", "/api/login/passkey/finish?token="+begin["token"].(string), host, true, body, strings.Join(cookie, ""))
+		// Others asking for challenges in between change nothing.
+		for i := 0; i < 25; i++ {
+			call("POST", "/api/login/passkey/begin", host, true, nil, "")
+		}
+		last = begin["token"].(string)
+		resp, _ := call("POST", "/api/login/passkey/finish?token="+last, host, true, body, strings.Join(cookie, ""))
 		return resp, body
 	}
 
@@ -203,6 +209,10 @@ func TestPasskeys(t *testing.T) {
 	m.opener.mu.Unlock()
 	if r, _ := call("GET", "/api/instances", rp, true, nil, session); r.StatusCode != 200 {
 		t.Fatalf("session after passkey login: %d", r.StatusCode)
+	}
+	// The challenge and its response work once.
+	if r, _ := call("POST", "/api/login/passkey/finish?token="+last, rp, true, body, ""); r.StatusCode != 400 {
+		t.Fatalf("challenge used twice: %d", r.StatusCode)
 	}
 	// The same response cannot be replayed.
 	r2, begin := call("POST", "/api/login/passkey/begin", rp, true, nil, "")

@@ -16,6 +16,7 @@ package manager
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -25,6 +26,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -51,13 +53,12 @@ const (
 	bcryptCost     = 12
 
 	// Sign-in limits, see reserve.
-	attemptWindow     = 15 * time.Minute
-	maxAttempts       = 10 // failed tries per address and per account
-	maxAttemptsBoth   = 5  // of those for one account, from one address
-	maxUsername       = 40
-	maxHalfSignedIn   = 10 // sessions per account that still miss a second factor
-	maxPasskeyBegun   = 1000
-	maxPasskeyBegunIP = 20
+	attemptWindow   = 15 * time.Minute
+	maxAttempts     = 10 // failed tries per address and per account
+	maxAttemptsBoth = 5  // of those for one account, from one address
+	maxUsername     = 40
+	maxHalfSignedIn = 10 // sessions per account that still miss a second factor
+	passkeyTimeout  = 5 * time.Minute
 
 	stateFull   = "full"   // signed in
 	stateMFA    = "mfa"    // password checked, second factor missing
@@ -140,23 +141,31 @@ type session struct {
 	waPending   *webauthn.SessionData // passkey registration in progress
 }
 
+// passkeyLogin is the challenge of a passkey sign-in. Anyone may ask for one,
+// so HassFleet does not keep them: the browser holds it, sealed.
 type passkeyLogin struct {
-	data    *webauthn.SessionData
-	rpid    string
-	ip      string
-	expires time.Time
+	Data    webauthn.SessionData `json:"data"`
+	RPID    string               `json:"rp_id"`
+	Expires time.Time            `json:"expires"`
 }
 
 type sessions struct {
 	mu       sync.Mutex
 	byToken  map[string]*session
 	failures map[string][]time.Time
-	pkLogins map[string]*passkeyLogin
-	swept    time.Time // when expired failures were last removed
+	pkKey    cipher.AEAD          // seals passkey challenges; new at every start
+	pkUsed   map[string]time.Time // challenges signed in with, and until when
+	swept    time.Time            // when expired failures were last removed
 }
 
 func newSessions() *sessions {
-	return &sessions{byToken: map[string]*session{}, failures: map[string][]time.Time{}, pkLogins: map[string]*passkeyLogin{}}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	gcm, err := newGCM(key)
+	if err != nil {
+		panic(err) // the key has the right length
+	}
+	return &sessions{byToken: map[string]*session{}, failures: map[string][]time.Time{}, pkKey: gcm, pkUsed: map[string]time.Time{}}
 }
 
 func (s *sessions) create(userID, state, ip string) string {
@@ -353,49 +362,50 @@ func (s *sessions) reserve(limits ...limit) (release func(), ok bool) {
 	}, true
 }
 
-// putPasskeyLogin keeps the challenge of a passkey sign-in. Anyone may ask
-// for one, so their number is limited: the oldest of the same address makes
-// room, or the oldest of all.
-func (s *sessions) putPasskeyLogin(data *webauthn.SessionData, rpid, ip string) string {
-	t := randomToken(24)
+// sealPasskeyLogin makes the token that carries a challenge to the browser
+// and back.
+func (s *sessions) sealPasskeyLogin(data *webauthn.SessionData, rpid string) (string, error) {
+	raw, err := json.Marshal(passkeyLogin{Data: *data, RPID: rpid, Expires: time.Now().Add(passkeyTimeout)})
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, s.pkKey.NonceSize())
+	_, _ = rand.Read(nonce)
+	return base64.RawURLEncoding.EncodeToString(s.pkKey.Seal(nonce, nonce, raw, nil)), nil
+}
+
+// openPasskeyLogin reads such a token; nil when it is not one of this
+// HassFleet or has expired.
+func (s *sessions) openPasskeyLogin(t string) *passkeyLogin {
+	raw, err := base64.RawURLEncoding.DecodeString(t)
+	n := s.pkKey.NonceSize()
+	if err != nil || len(raw) < n {
+		return nil
+	}
+	plain, err := s.pkKey.Open(nil, raw[:n], raw[n:], nil)
+	var pl passkeyLogin
+	if err != nil || json.Unmarshal(plain, &pl) != nil || time.Now().After(pl.Expires) {
+		return nil
+	}
+	return &pl
+}
+
+// usePasskeyLogin marks a challenge as signed in with; false when it already
+// was. Only a right passkey gets here, so strangers cannot fill the list.
+func (s *sessions) usePasskeyLogin(pl *passkeyLogin) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	n, oldest, oldestOwn := 0, "", ""
-	for k, v := range s.pkLogins {
-		if now.After(v.expires) {
-			delete(s.pkLogins, k)
-			continue
-		}
-		if oldest == "" || v.expires.Before(s.pkLogins[oldest].expires) {
-			oldest = k
-		}
-		if v.ip == ip {
-			n++
-			if oldestOwn == "" || v.expires.Before(s.pkLogins[oldestOwn].expires) {
-				oldestOwn = k
-			}
+	for c, until := range s.pkUsed {
+		if now.After(until) {
+			delete(s.pkUsed, c)
 		}
 	}
-	switch {
-	case n >= maxPasskeyBegunIP:
-		delete(s.pkLogins, oldestOwn)
-	case len(s.pkLogins) >= maxPasskeyBegun:
-		delete(s.pkLogins, oldest)
+	if _, used := s.pkUsed[pl.Data.Challenge]; used {
+		return false
 	}
-	s.pkLogins[t] = &passkeyLogin{data: data, rpid: rpid, ip: ip, expires: now.Add(5 * time.Minute)}
-	return t
-}
-
-func (s *sessions) takePasskeyLogin(t string) *passkeyLogin {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	pl := s.pkLogins[t]
-	delete(s.pkLogins, t)
-	if pl == nil || time.Now().After(pl.expires) {
-		return nil
-	}
-	return pl
+	s.pkUsed[pl.Data.Challenge] = pl.Expires
+	return true
 }
 
 func lockKeysIP(ip string) string { return "ip:" + ip }
@@ -1263,7 +1273,12 @@ func (m *Manager) apiPasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"token": m.sessions.putPasskeyLogin(data, rpid, clientIP(r)), "options": opts})
+	token, err := m.sessions.sealPasskeyLogin(data, rpid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "options": opts})
 }
 
 func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
@@ -1272,13 +1287,17 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ip := clientIP(r)
-	pl := m.sessions.takePasskeyLogin(r.URL.Query().Get("token"))
+	if m.tooManyAttempts(ip) {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
+		return
+	}
+	pl := m.sessions.openPasskeyLogin(r.URL.Query().Get("token"))
 	if pl == nil {
 		writeErr(w, http.StatusBadRequest, "the sign-in expired; try again")
 		return
 	}
 	wa, rpid, err := relyingParty(r)
-	if err != nil || rpid != pl.rpid {
+	if err != nil || rpid != pl.RPID {
 		writeErr(w, http.StatusBadRequest, "passkeys are not available on this address")
 		return
 	}
@@ -1301,11 +1320,15 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		userID, name = found.u.ID, found.u.Username
 		return found, nil
 	}
-	cred, err := wa.FinishDiscoverableLogin(handler, *pl.data, r)
+	cred, err := wa.FinishDiscoverableLogin(handler, pl.Data, r)
 	if err != nil || cred == nil {
 		m.sessions.fail(lockKeysIP(ip))
 		m.addEvent(Event{Level: "warning", Text: "Failed passkey sign-in", IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "the passkey was not accepted")
+		return
+	}
+	if !m.sessions.usePasskeyLogin(pl) {
+		writeErr(w, http.StatusBadRequest, "the sign-in expired; try again")
 		return
 	}
 	if cred.Authenticator.CloneWarning {

@@ -130,6 +130,16 @@ func (d *Data) normalize() {
 		d.Users = []*User{newUser(d.AdminUser, d.AdminHash, "admin")}
 		d.AdminUser, d.AdminHash = "", ""
 	}
+	// Invite and reset links of before ByID only name who made them. An
+	// account newer than the link only took over the name.
+	for _, iv := range d.Invites {
+		if iv.ByID != "" {
+			continue
+		}
+		if by := d.userByName(iv.By); by != nil && !by.Created.After(iv.Created) {
+			iv.ByID = by.ID
+		}
+	}
 }
 
 // replace puts restored data in the place of a store without accounts.

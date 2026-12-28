@@ -397,12 +397,12 @@ func (m *Manager) serveControlOn(ln net.Listener) error {
 		if err != nil {
 			return err
 		}
-		source := hostOfAddr(conn.RemoteAddr().String())
-		if !m.strangers.add(source) {
+		done, ok := m.strangers.add(sourceOf(conn.RemoteAddr().String()), func() { conn.Close() })
+		if !ok {
 			conn.Close()
 			continue
 		}
-		go m.handleConnector(conn, sync.OnceFunc(func() { m.strangers.done(source) }))
+		go m.handleConnector(conn, done)
 	}
 }
 
@@ -438,6 +438,7 @@ func (m *Manager) handleConnector(raw net.Conn, settled func()) {
 	}
 	if welcome.OK {
 		conn.signedIn.Store(true)
+		settled() // no longer one to close when there are too many
 	}
 	_ = proto.Write(stream, welcome)
 	stream.Close()
@@ -453,7 +454,6 @@ func (m *Manager) handleConnector(raw net.Conn, settled func()) {
 		return
 	}
 	_ = raw.SetDeadline(time.Time{})
-	settled()
 
 	m.mu.Lock()
 	l := m.getLive(hello.InstanceID)

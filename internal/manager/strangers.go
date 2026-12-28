@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,44 +15,103 @@ import (
 
 const (
 	maxPending       = 256      // connections signing in at once
-	maxPendingSource = 32       // of those, from one address
+	maxPendingSource = 32       // of those, from one source, see sourceOf
 	maxPreAuth       = 16 << 10 // bytes read from one before it signed in
 	maxRefusalsList  = 20       // refused connectors listed per hour
 )
 
-// pendingConns counts the connections that have not signed in yet.
+// pendingConns holds the connections that have not signed in yet.
 type pendingConns struct {
 	mu     sync.Mutex
 	total  int
-	source map[string]int
+	source map[string][]*pendingConn // per source, the oldest first
 	logged time.Time
+	next   uint64 // counts the connections, to tell which is older
 }
 
-// add counts a new connection, unless there are too many already.
-func (p *pendingConns) add(source string) bool {
+type pendingConn struct {
+	close func()
+	since uint64
+}
+
+// sourceOf names where a connection comes from: an IPv4 address, or the /64
+// of an IPv6 one, since one machine usually has all of that.
+func sourceOf(addr string) string {
+	a, ok := hop(addr)
+	if !ok {
+		return addr
+	}
+	if a.Is4() {
+		return a.String()
+	}
+	p, _ := a.Prefix(64)
+	return p.String()
+}
+
+// add counts a new connection, which close would end. A source with too many
+// already is refused. When there are too many in all, the oldest of the
+// source with the most makes room, so that connections left idle cannot keep
+// connectors out. The returned function takes the connection off the list.
+func (p *pendingConns) add(source string, close func()) (done func(), ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.total >= maxPending || p.source[source] >= maxPendingSource {
-		if time.Since(p.logged) > time.Minute {
-			p.logged = time.Now()
-			log.Printf("too many connections signing in at once, closing one from %s", source)
-		}
-		return false
+	if len(p.source[source]) >= maxPendingSource {
+		p.log("too many connections signing in at once, closing one from " + source)
+		return nil, false
+	}
+	if p.total >= maxPending {
+		p.evict()
 	}
 	if p.source == nil {
-		p.source = map[string]int{}
+		p.source = map[string][]*pendingConn{}
 	}
+	p.next++
+	c := &pendingConn{close: close, since: p.next}
+	p.source[source] = append(p.source[source], c)
 	p.total++
-	p.source[source]++
-	return true
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.remove(source, c)
+	}, true
 }
 
-func (p *pendingConns) done(source string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// evict closes the oldest connection of the source with the most; among
+// equals the oldest of all. Call with p.mu held.
+func (p *pendingConns) evict() {
+	from, most := "", []*pendingConn(nil)
+	for source, list := range p.source {
+		if len(list) > len(most) || len(list) == len(most) && list[0].since < most[0].since {
+			from, most = source, list
+		}
+	}
+	if most == nil {
+		return
+	}
+	c := most[0]
+	p.remove(from, c)
+	p.log("too many connections signing in at once, closing the oldest from " + from)
+	go c.close() // may write to the connection
+}
+
+// remove takes a connection off the list, unless it was before. Call with
+// p.mu held.
+func (p *pendingConns) remove(source string, c *pendingConn) {
+	i := slices.Index(p.source[source], c)
+	if i < 0 {
+		return
+	}
 	p.total--
-	if p.source[source]--; p.source[source] <= 0 {
+	if p.source[source] = slices.Delete(p.source[source], i, i+1); len(p.source[source]) == 0 {
 		delete(p.source, source)
+	}
+}
+
+// log writes at most one line a minute. Call with p.mu held.
+func (p *pendingConns) log(text string) {
+	if time.Since(p.logged) > time.Minute {
+		p.logged = time.Now()
+		log.Print(text)
 	}
 }
 

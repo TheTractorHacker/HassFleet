@@ -163,3 +163,101 @@ func TestConnectionsSigningInAreLimited(t *testing.T) {
 		t.Fatalf("not accepted again: %v", err)
 	}
 }
+
+// Connections left idle must not keep connectors out.
+func TestIdleConnectionsCannotKeepConnectorsOut(t *testing.T) {
+	m := newTestManager(t)
+	var addr string
+	m.store.View(func(d *Data) { addr = d.PublicAddress })
+	var first net.Conn
+	for i := 0; i < maxPending; i++ {
+		// From several addresses, each within its own limit.
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, byte(2+i/maxPendingSource))}}
+		conn, err := d.Dial("tcp", addr)
+		if err != nil {
+			if i == 0 {
+				t.Skipf("no second loopback address here: %v", err)
+			}
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		if first == nil {
+			first = conn
+		}
+	}
+	count := func() int {
+		m.strangers.mu.Lock()
+		defer m.strangers.mu.Unlock()
+		return m.strangers.total
+	}
+	waitFor(t, "all places taken", func() bool { return count() == maxPending })
+
+	stream, err := stranger(t, m).Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w proto.Welcome
+	if err := proto.Write(stream, proto.Hello{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Read(stream, &w); err != nil || w.Error == "" {
+		t.Fatalf("no answer to a new connector: %+v, %v", w, err)
+	}
+	_ = first.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := first.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the oldest idle connection was not closed: %v", err)
+	}
+}
+
+func TestPendingConnectionsMakeRoom(t *testing.T) {
+	var p pendingConns
+	closed := make(chan string, maxPending)
+	add := func(source, name string) func() {
+		done, ok := p.add(source, func() { closed <- name })
+		if !ok {
+			t.Fatalf("%s refused", name)
+		}
+		return done
+	}
+	early := add("early", "early")
+	var busiest []func()
+	for i := 0; i < 10; i++ {
+		busiest = append(busiest, add("busy", "busy"+strconv.Itoa(i)))
+	}
+	for i := p.total; i < maxPending; i++ {
+		add("other"+strconv.Itoa(i), "other")
+	}
+	add("new", "new")
+	select {
+	case name := <-closed:
+		if name != "busy0" {
+			t.Fatalf("closed %s, want the oldest of the source with the most", name)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing closed")
+	}
+	// Taking the closed one off again changes nothing.
+	busiest[0]()
+	if p.total != maxPending {
+		t.Fatalf("%d pending, want %d", p.total, maxPending)
+	}
+	early()
+	if p.total != maxPending-1 {
+		t.Fatalf("%d pending after one signed in", p.total)
+	}
+}
+
+func TestSourceOfConnection(t *testing.T) {
+	for addr, want := range map[string]string{
+		"192.0.2.7:1234":              "192.0.2.7",
+		"[::ffff:192.0.2.7]:1234":     "192.0.2.7",
+		"[2001:db8:1:2:3:4:5:6]:1234": "2001:db8:1:2::/64",
+		"[2001:db8:1:2:ffff::1]:99":   "2001:db8:1:2::/64",
+		"[2001:db8:1:3::1]:99":        "2001:db8:1:3::/64",
+		"[fe80::1%eth0]:99":           "fe80::/64",
+	} {
+		if got := sourceOf(addr); got != want {
+			t.Errorf("%s: %q, want %q", addr, got, want)
+		}
+	}
+}

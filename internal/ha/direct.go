@@ -7,6 +7,7 @@ package ha
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,7 +15,9 @@ import (
 
 // NewDirect returns a client for a direct connection. The address may have no
 // query, fragment or user name, which could take the place of the API paths,
-// and redirects are not followed, which could lead anywhere.
+// redirects are not followed, which could lead anywhere, and its errors leave
+// out what the server answered: a name that pointed to Home Assistant when it
+// was added can point somewhere else later.
 func NewDirect(baseURL, token string) (*Client, error) {
 	raw := strings.TrimSpace(baseURL)
 	bad := errors.New("enter the address of Home Assistant, such as http://192.168.1.10:8123: without a user name and without ? or #")
@@ -32,6 +35,7 @@ func NewDirect(baseURL, token string) (*Client, error) {
 	c := New(raw, token)
 	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c.http.CheckRedirect, c.install.CheckRedirect = stay, stay
+	c.direct = true
 	return c, nil
 }
 
@@ -46,7 +50,18 @@ func (e *StatusError) Error() string {
 	if e.Status >= 300 && e.Status < 400 {
 		return fmt.Sprintf("%s %s: %d, the address redirects elsewhere; use the address it leads to", e.Method, e.URL, e.Status)
 	}
-	return fmt.Sprintf("%s %s: %d %s", e.Method, e.URL, e.Status, e.Body)
+	return strings.TrimSpace(fmt.Sprintf("%s %s: %d %s", e.Method, e.URL, e.Status, e.Body))
+}
+
+// said is what an error may tell of an answer other than success. For a
+// direct connection that is nothing; the answer goes to the HassFleet log.
+func (c *Client) said(method, url string, status int, body string) string {
+	body = strings.TrimSpace(body)
+	if !c.direct || body == "" {
+		return body
+	}
+	log.Printf("%s %q answered %d: %q", method, url, status, clip(body, 512))
+	return ""
 }
 
 // Reason is err without what the server at the address said, for showing to

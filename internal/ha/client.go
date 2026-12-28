@@ -44,6 +44,7 @@ type Client struct {
 
 	http    *http.Client
 	install *http.Client
+	direct  bool // made by NewDirect: errors leave out what was answered
 }
 
 // Update is one available update.
@@ -226,7 +227,7 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 	}
 	if resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return &StatusError{Method: method, URL: url, Status: resp.StatusCode, Body: strings.TrimSpace(string(msg))}
+		return &StatusError{Method: method, URL: url, Status: resp.StatusCode, Body: c.said(method, url, resp.StatusCode, string(msg))}
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -824,6 +825,13 @@ func (c *Client) Restart(ctx context.Context, kind string) error {
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return errors.New("Home Assistant only lets an administrator restart it")
+	}
+	// Home Assistant's own reason for not restarting is passed on: people
+	// need it, and it starts the same every time.
+	if !strings.HasPrefix(msg.Message, "The system cannot restart") {
+		if msg.Message = c.said("POST", c.BaseURL+path, resp.StatusCode, msg.Message); msg.Message == "" {
+			return fmt.Errorf("Home Assistant refused (%d)", resp.StatusCode)
+		}
 	}
 	return fmt.Errorf("Home Assistant refused: %s", clip(msg.Message, 1000))
 }

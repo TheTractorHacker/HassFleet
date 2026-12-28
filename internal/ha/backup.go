@@ -271,7 +271,8 @@ func (c *Client) DownloadBackup(ctx context.Context, id, agent string, w io.Writ
 		return 0, errors.New("Home Assistant no longer has this backup")
 	case resp.StatusCode >= 300:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		return 0, fmt.Errorf("Home Assistant refused the download: %d %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		why := c.said("GET", u, resp.StatusCode, string(msg))
+		return 0, errors.New(strings.TrimSpace(fmt.Sprintf("Home Assistant refused the download: %d %s", resp.StatusCode, why)))
 	}
 	return io.Copy(w, resp.Body)
 }

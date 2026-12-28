@@ -78,7 +78,12 @@ The URL of a direct connection has no `?` or `#` part and no user name, and
 HassFleet does not follow redirects, so use the address the browser ends up
 on (`https://…` when `http://` sends you there). Only an admin is told why a
 connection failed; anyone else who manages a group sees that it did, and the
-HassFleet log says more.
+HassFleet log says more. What a server answered to a direct connection stays
+in that log; the dashboard shows the status code.
+
+To change the address later, such as when an instance moved or starts to
+redirect, choose **Address and token** in the instance's ⋮ menu and paste a
+token along with it. It takes the rights to add an instance there.
 
 ## People and groups
 
@@ -160,7 +165,9 @@ manager; with an older one a missing entity counts as updated.
 
 While a backup or restore runs, HassFleet does not start an update, restart or
 reboot on that instance. That includes the copy made right after **Back up
-now…**. A restart does cut off a copy that HassFleet makes of a backup made by
+now…**. When you restart several one after another and it is the turn of a
+busy one, HassFleet waits up to 30 minutes for it, then leaves it out and goes
+on. A restart does cut off a copy that HassFleet makes of a backup made by
 Home Assistant; the dashboard warns, and that copy is tried again 6 hours
 later.
 
@@ -289,7 +296,9 @@ moves more easily than an IP address.
   refusal, and when HassFleet cannot save an enrollment (a full disk), it
   keeps trying.
 - On the connector port, what has not signed in yet is limited: 16 KB per
-  connection, 32 connections at once per address and 256 in all. Refused
+  connection and 32 connections at once per address (for IPv6 per /64). Past
+  256 in all, the oldest one of the address with the most is closed to make
+  room. Refused
   connectors are listed in Activity once per address per hour (at most 20
   addresses); the HassFleet log has every one.
 - A change that cannot be saved is reported as failed and does not take

@@ -197,34 +197,94 @@ func TestLongNamesAndOldFailuresAreNotKept(t *testing.T) {
 	}
 }
 
-func TestPasskeySignInsAreLimited(t *testing.T) {
+// Anyone may ask for a passkey challenge, so asking must not cancel the
+// sign-in of someone else, such as of all the others behind one proxy.
+func TestStrangersCannotCancelPasskeySignIns(t *testing.T) {
 	m := newTestManager(t)
 	h := m.Handler()
-	for i := 0; i < maxPasskeyBegunIP+10; i++ {
-		r := httptest.NewRequest("POST", "http://hf.example.test/api/login/passkey/begin", nil)
-		r.Header.Set("X-HassFleet", "1")
-		r.Header.Set("X-Forwarded-Proto", "https")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != 200 {
+	begin := func() string {
+		w := from(h, "198.51.100.1", "POST", "http://hf.example.test/api/login/passkey/begin", "", "X-Forwarded-Proto", "https")
+		var out struct{ Token string }
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if w.Code != 200 || out.Token == "" {
 			t.Fatalf("begin: %d %s", w.Code, w.Body)
 		}
+		return out.Token
 	}
-	count := func() int {
-		m.sessions.mu.Lock()
-		defer m.sessions.mu.Unlock()
-		return len(m.sessions.pkLogins)
+	first := begin()
+	for i := 0; i < 1100; i++ {
+		begin()
 	}
-	if n := count(); n != maxPasskeyBegunIP {
-		t.Fatalf("one address holds %d challenges", n)
+	pl := m.sessions.openPasskeyLogin(first)
+	if pl == nil {
+		t.Fatal("the flood cancelled an earlier sign-in")
 	}
-	newest := ""
-	for i := 0; i < maxPasskeyBegun+10; i++ {
-		newest = m.sessions.putPasskeyLogin(nil, "hf.example.test", fmt.Sprint(i))
+	if !m.sessions.usePasskeyLogin(pl) || m.sessions.usePasskeyLogin(pl) {
+		t.Fatal("a challenge must work exactly once")
 	}
-	if n := count(); n != maxPasskeyBegun || m.sessions.takePasskeyLogin(newest) == nil {
-		t.Fatalf("%d challenges kept", n)
+	changed := []byte(first)
+	changed[len(changed)/2] ^= 1
+	for _, bad := range []string{"", "x", string(changed)} {
+		if m.sessions.openPasskeyLogin(bad) != nil {
+			t.Fatalf("%q accepted", bad)
+		}
 	}
+	if newSessions().openPasskeyLogin(first) != nil {
+		t.Fatal("a challenge of another run accepted")
+	}
+
+	// A challenge can be tried more than once, so wrong answers are limited.
+	finish := func() int {
+		return from(h, "198.51.100.1", "POST", "http://hf.example.test/api/login/passkey/finish?token="+first, "{}", "X-Forwarded-Proto", "https").Code
+	}
+	for i := 0; i < maxAttempts; i++ {
+		if code := finish(); code != 401 {
+			t.Fatalf("wrong answer %d: %d", i, code)
+		}
+	}
+	if code := finish(); code != 429 {
+		t.Fatalf("wrong answers are not limited: %d", code)
+	}
+}
+
+// Links made before HassFleet kept who made them by ID keep working after the
+// upgrade.
+func TestInviteLinksFromBeforeTheUpgrade(t *testing.T) {
+	m := newTestManager(t)
+	boss := addUser(t, m, "Boss", "admin", true)
+	later := addUser(t, m, "later", "admin", true)
+	now := time.Now().UTC()
+	old := func(token, by string, created time.Time) *Invite {
+		return &Invite{ID: token, TokenHash: hashToken(token), Role: "user", By: by, Created: created, Expires: now.Add(time.Hour)}
+	}
+	_ = m.store.Update(func(d *Data) error {
+		d.userByID(boss.ID).Created = now.Add(-time.Hour)
+		d.userByID(later.ID).Created = now
+		d.Invites = []*Invite{old("boss", "Boss", now.Add(-time.Minute)), old("gone", "gone", now), old("taken", "later", now.Add(-time.Minute))}
+		return nil
+	})
+	upgraded, err := New(Config{DataDir: m.cfg.DataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := upgraded.Handler()
+	check := func(token string) int {
+		return from(h, "192.0.2.1", "POST", "/api/invite/check", `{"token":"`+token+`"}`).Code
+	}
+	if code := check("boss"); code != 200 {
+		t.Fatalf("link of an admin: %d", code)
+	}
+	for _, token := range []string{"gone", "taken"} {
+		if code := check(token); code != 404 {
+			t.Fatalf("link %q: %d", token, code)
+		}
+	}
+	upgraded.store.View(func(d *Data) {
+		d.pruneInvites(time.Now())
+		if len(d.Invites) != 1 || d.Invites[0].ByID != boss.ID {
+			t.Fatalf("links left: %+v", d.Invites)
+		}
+	})
 }
 
 func TestInviteLinksEndWithTheirMaker(t *testing.T) {
@@ -471,6 +531,94 @@ func TestDirectConnectionCannotLookAround(t *testing.T) {
 		if code != 400 || strings.Contains(fmt.Sprint(out["error"]), "TOP-SECRET") {
 			t.Fatalf("token replace: %d %v", code, out)
 		}
+	}
+}
+
+// A name can point to Home Assistant when it is added and elsewhere later.
+// What the server there says must not reach the people who see the instance.
+func TestDirectInstanceDoesNotShowWhatTheServerSays(t *testing.T) {
+	m := newTestManager(t)
+	fake := hatest.NewFake()
+	var moved atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if moved.Load() {
+			http.Error(w, "TOP-SECRET", http.StatusInternalServerError)
+			return
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	api := newAPI(t, m)
+	id := addDirect(t, m, api, "Kantoor", srv.URL)
+	moved.Store(true)
+
+	m.refresh(id)
+	if why := m.testView(id).LastError; !strings.Contains(why, "500") || strings.Contains(why, "TOP-SECRET") {
+		t.Fatalf("last error: %q", why)
+	}
+	code, out := api.send("POST", "/api/instances/"+id+"/refresh", "")
+	if note, _ := out["check_note"].(string); code != 200 || !strings.Contains(note, "500") || strings.Contains(fmt.Sprint(out), "TOP-SECRET") {
+		t.Fatalf("check now: %d %v", code, out)
+	}
+	code, out = api.send("POST", "/api/instances/"+id+"/skip", `{"entity_ids":["update.zigbee2mqtt_update"]}`)
+	if code != 400 || strings.Contains(fmt.Sprint(out), "TOP-SECRET") {
+		t.Fatalf("skip: %d %v", code, out)
+	}
+}
+
+// The address of a direct instance can be changed, such as when it redirects,
+// which HassFleet followed before.
+func TestDirectAddressCanBeChanged(t *testing.T) {
+	m := newTestManager(t)
+	fake := hatest.New(t)
+	api := newAPI(t, m)
+	id := addDirect(t, m, api, "Kantoor", fake.URL)
+	away := httptest.NewServer(http.RedirectHandler(fake.URL, http.StatusMovedPermanently))
+	defer away.Close()
+	_ = m.store.Update(func(d *Data) error { d.instance(id).URL = away.URL; return nil })
+	m.refresh(id)
+	if why := m.testView(id).LastError; !strings.Contains(why, "redirects") {
+		t.Fatalf("last error: %q", why)
+	}
+
+	var sent atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent.Add(1)
+		fake.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer other.Close()
+	put := func(c apiClient, url, token string) int {
+		code, _ := c.send("PUT", "/api/instances/"+id+"/token", fmt.Sprintf(`{"url":%q,"token":%q}`, url, token))
+		return code
+	}
+	address := func() (s string) {
+		m.store.View(func(d *Data) { s = d.instance(id).URL })
+		return s
+	}
+	// The stored token never goes to a new address.
+	if code := put(api, other.URL, ""); code != 400 || sent.Load() != 0 {
+		t.Fatalf("without a token: %d, %d requests", code, sent.Load())
+	}
+	// Managing this one instance is not enough to choose addresses.
+	one := addUser(t, m, "one", "user", true)
+	_ = m.store.Update(func(d *Data) error {
+		d.userByID(one.ID).Access = []Grant{{Instance: id, Level: "manage"}}
+		return nil
+	})
+	if code := put(apiClient{t, api.url, cookieOf(m, one, stateFull)}, other.URL, hatest.Token); code != 403 || sent.Load() != 0 {
+		t.Fatalf("manager of one instance: %d, %d requests", code, sent.Load())
+	}
+	if code := put(api, other.URL, "wrong"); code != 400 || address() != away.URL {
+		t.Fatalf("a token that does not work: %d, address %s", code, address())
+	}
+	if code := put(api, other.URL+"/", hatest.Token); code != 200 || address() != other.URL {
+		t.Fatalf("new address: %d, %s", code, address())
+	}
+	if v := m.testView(id); !v.Online || v.LastError != "" {
+		t.Fatalf("not online at the new address: %q", v.LastError)
+	}
+	if !m.hasEvent("Kantoor", "Address changed to "+other.URL) {
+		t.Fatal("not in the activity log")
 	}
 }
 
