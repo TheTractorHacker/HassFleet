@@ -18,10 +18,10 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/BlameTheDNS/HassFleet/internal/connector"
-	"github.com/BlameTheDNS/HassFleet/internal/enroll"
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
-	"github.com/BlameTheDNS/HassFleet/internal/hatest"
+	"github.com/TheTractorHacker/HassFleet/internal/connector"
+	"github.com/TheTractorHacker/HassFleet/internal/enroll"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/hatest"
 )
 
 // browser reaches every name at the test server and keeps cookies.

@@ -21,8 +21,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
-	"github.com/BlameTheDNS/HassFleet/internal/proto"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/proto"
 )
 
 // Kinds of events that can be sent as a notification.

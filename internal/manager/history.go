@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
 )
 
 const (

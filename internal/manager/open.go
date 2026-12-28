@@ -31,7 +31,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 
-	"github.com/BlameTheDNS/HassFleet/internal/proto"
+	"github.com/TheTractorHacker/HassFleet/internal/proto"
 )
 
 const (

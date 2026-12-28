@@ -16,7 +16,7 @@ import (
 	"syscall"
 	_ "time/tzdata" // time zones where the system has none
 
-	"github.com/BlameTheDNS/HassFleet/internal/manager"
+	"github.com/TheTractorHacker/HassFleet/internal/manager"
 )
 
 var version = "dev"

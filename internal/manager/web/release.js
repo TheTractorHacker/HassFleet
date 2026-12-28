@@ -32,8 +32,7 @@ const RELEASES = [
   {
     version: "0.9.1",
     notes: [
-      "HassFleet moved to github.com/BlameTheDNS/HassFleet. The old address still forwards there, so the apps keep updating from the app store.",
-      "Using Docker? Change the image to ghcr.io/blamethedns/hassfleet (and ghcr.io/blamethedns/hassfleet-connector for connectors). New versions are no longer published under the old name.",
+      "Maintenance release.",
     ],
   },
   {

@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
-	"github.com/BlameTheDNS/HassFleet/internal/hatest"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/hatest"
 )
 
 func TestStatus(t *testing.T) {

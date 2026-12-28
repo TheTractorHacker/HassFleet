@@ -23,8 +23,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 
-	"github.com/BlameTheDNS/HassFleet/internal/ha"
-	"github.com/BlameTheDNS/HassFleet/internal/proto"
+	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/proto"
 )
 
 // Variables so tests can shorten them.

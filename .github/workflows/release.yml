@@ -41,9 +41,9 @@ jobs:
           build-args: VERSION=${{ steps.v.outputs.version }}
           push: true
           tags: |
-            ghcr.io/blamethedns/hassfleet:${{ steps.v.outputs.version }}
-            ghcr.io/blamethedns/hassfleet:latest
-          labels: org.opencontainers.image.source=https://github.com/BlameTheDNS/HassFleet
+            ghcr.io/thetractorhacker/hassfleet:${{ steps.v.outputs.version }}
+            ghcr.io/thetractorhacker/hassfleet:latest
+          labels: org.opencontainers.image.source=https://github.com/TheTractorHacker/HassFleet
       - name: Connector image
         uses: docker/build-push-action@v6
         with:
@@ -53,9 +53,9 @@ jobs:
           build-args: VERSION=${{ steps.v.outputs.version }}
           push: true
           tags: |
-            ghcr.io/blamethedns/hassfleet-connector:${{ steps.v.outputs.version }}
-            ghcr.io/blamethedns/hassfleet-connector:latest
-          labels: org.opencontainers.image.source=https://github.com/BlameTheDNS/HassFleet
+            ghcr.io/thetractorhacker/hassfleet-connector:${{ steps.v.outputs.version }}
+            ghcr.io/thetractorhacker/hassfleet-connector:latest
+          labels: org.opencontainers.image.source=https://github.com/TheTractorHacker/HassFleet
       - name: GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

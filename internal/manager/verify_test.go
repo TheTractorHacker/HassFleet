@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BlameTheDNS/HassFleet/internal/hatest"
+	"github.com/TheTractorHacker/HassFleet/internal/hatest"
 )
 
 type tarFile struct {
