@@ -692,6 +692,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 			if key, err = m.newCode(d, in); err != nil {
 				return err
 			}
+			in.CodeByAdmin = d.userByID(currentUser(r).ID).Role == "admin"
 		}
 		d.Instances = append(d.Instances, in)
 		return nil
@@ -722,11 +723,14 @@ func (m *Manager) apiNewKey(w http.ResponseWriter, r *http.Request) {
 		if in.Mode == "direct" {
 			return errors.New("direct instances do not use a connection key")
 		}
-		if err := mayRepoint(d, d.userByID(currentUser(r).ID), in); err != nil {
+		u := d.userByID(currentUser(r).ID)
+		if err := mayRepoint(d, u, in); err != nil {
 			return err
 		}
 		var err error
-		key, err = m.newCode(d, in)
+		if key, err = m.newCode(d, in); err == nil {
+			in.CodeByAdmin = u.Role == "admin"
+		}
 		return err
 	})
 	if errors.Is(err, errNotAllowed) {
