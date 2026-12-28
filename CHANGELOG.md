@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0
+
+- Connectors can come in through your web proxy: set the connector address to `https://` and the dashboard's name, and no port besides 443 is needed. They open a WebSocket on the dashboard port (`/connect`) and run the same pinned TLS inside it, so the proxy cannot read or change what passes. Port 7443 works as before. An address with `https://` used to be turned into `name:7443`.
+- For a TCP proxy in front of port 7443: the PROXY protocol (v1 and v2), read only from the addresses in `HASSFLEET_PROXY_PROTOCOL_FROM` (`-proxy-protocol-from`, app option `proxy_protocol_from`), and required from them.
+- Connectors need version 0.14.0 for a `https://` address; older ones keep working on port 7443.
+
 ## 0.13.0
 
 Security and reliability fixes.

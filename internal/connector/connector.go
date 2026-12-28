@@ -7,20 +7,25 @@ package connector
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 
 	"github.com/TheTractorHacker/HassFleet/internal/enroll"
 	"github.com/TheTractorHacker/HassFleet/internal/ha"
 	"github.com/TheTractorHacker/HassFleet/internal/proto"
+	"github.com/TheTractorHacker/HassFleet/internal/wsconn"
 )
 
 // ErrKeyRejected means the connection key itself was refused; retrying with
@@ -40,6 +45,8 @@ type Connector struct {
 	Mode      string // "app" or "docker"
 	StatePath string
 	Version   string
+	// RootCAs checks the certificate of a web proxy; nil uses the system's.
+	RootCAs *x509.CertPool
 	// AllowBackupCopies lets the manager download backups. The owner of the
 	// instance switches it on in the connector's own configuration, so a
 	// manager cannot.
@@ -96,13 +103,56 @@ func (c *Connector) saveState(s state) error {
 	return os.Rename(tmp, c.StatePath)
 }
 
+// webURL gives the WebSocket address when the key names a web address, which
+// means the manager is behind a web proxy.
+func webURL(address string) (string, bool) {
+	if host, ok := strings.CutPrefix(address, "https://"); ok {
+		return "wss://" + host + wsconn.Path, true
+	}
+	// Plain HTTP is as safe: what matters is encrypted inside.
+	if host, ok := strings.CutPrefix(address, "http://"); ok {
+		return "ws://" + host + wsconn.Path, true
+	}
+	return "", false
+}
+
+// dial connects to the manager: to its connector port, or through a web proxy
+// to its dashboard port. Either way the connector talks TLS with the manager
+// itself and accepts only the certificate its key names.
+func (c *Connector) dial(ctx context.Context) (net.Conn, error) {
+	pinned := enroll.PinnedTLS(c.Key.Fingerprint)
+	netDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	address, web := webURL(c.Key.Address)
+	if !web {
+		return (&tls.Dialer{NetDialer: netDialer, Config: pinned}).DialContext(ctx, "tcp", c.Key.Address)
+	}
+	dialer := &websocket.Dialer{
+		HandshakeTimeout: 15 * time.Second,
+		Proxy:            http.ProxyFromEnvironment,
+		NetDialContext:   netDialer.DialContext,
+		// The proxy's certificate is checked like any web site's.
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: c.RootCAs},
+	}
+	ws, resp, err := dialer.DialContext(ctx, address, nil)
+	if err != nil {
+		if resp != nil {
+			return nil, fmt.Errorf("%s answered %s instead of connecting; check that it leads to HassFleet's dashboard: %w", c.Key.Address, resp.Status, err)
+		}
+		return nil, err
+	}
+	conn := tls.Client(wsconn.New(ws, ws.RemoteAddr()), pinned)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := conn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 // RunOnce connects, authenticates and serves requests until the link drops.
 func (c *Connector) RunOnce(ctx context.Context) error {
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second},
-		Config:    enroll.PinnedTLS(c.Key.Fingerprint),
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", c.Key.Address)
+	conn, err := c.dial(ctx)
 	if err != nil {
 		return err
 	}

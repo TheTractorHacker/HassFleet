@@ -143,7 +143,9 @@ access to the computer HassFleet runs on.
    choose **Continue**.
 6. On **Where can connectors reach HassFleet?**, enter the address of the
    HassFleet computer as other machines see it, for example `10.1.0.8:7443`.
-   Do not use `localhost` or `127.0.0.1`. Choose **Next**.
+   If connectors should come through your web proxy, enter `https://` and the
+   dashboard's name instead. Do not use `localhost` or `127.0.0.1`. Choose
+   **Next**.
 
    ![The connector address step; this demo shows 127.0.0.1 and the warning that goes with it](images/setup-address.png)
 
@@ -605,8 +607,9 @@ Not tried. A reverse proxy gives you HTTPS and a name.
 
 1. Point the proxy at the dashboard, port 8080. It should pass
    `X-Forwarded-For` and `X-Forwarded-Proto`.
-2. Do **not** let it handle port 7443. Connectors only accept HassFleet's own
-   certificate. For instances elsewhere, forward TCP 7443 unchanged.
+2. For the connectors, set the connector address to `https://` and the
+   dashboard's name. They then use this same rule, and need no other port. The
+   proxy passes their WebSocket on but cannot read it.
 3. Tell HassFleet the proxy's IP address: set the environment variable
    `HASSFLEET_TRUSTED_PROXIES` (more than one: separate with commas) and
    recreate the container.
@@ -622,22 +625,18 @@ address can claim to be anyone.
 
 Not tried. You can keep DNS at Cloudflare and use your own reverse proxy:
 
-- **Connector address:** a **DNS only** record (grey cloud) and a router
-  forward of TCP 7443 to this machine. Cloudflare's proxy does not carry port
-  7443, and it presents its own certificate, which connectors refuse. A Tunnel
-  does not work either: the connector cannot run `cloudflared`.
-- **Dashboard:** DNS only too, with your own proxy holding the certificate.
-  That is the simple choice.
-- **Proxied dashboard (orange cloud), if you want it:** Cloudflare then sees
-  what people send, passwords included. Uploads over 100 MB fail. The free
-  certificate does not cover `*.ha.example.com`, so opening instances through
-  HassFleet needs a paid certificate. Add Cloudflare's
+- **Connectors through your web proxy** (`https://` address): DNS only or the
+  orange cloud both work. Connectors run their own encryption inside, so
+  Cloudflare cannot read them.
+- **Connectors on port 7443:** a **DNS only** record and a router forward of
+  TCP 7443. Cloudflare's proxy does not carry that port.
+- **Dashboard with the orange cloud:** Cloudflare sees what people send,
+  passwords included. Uploads over 100 MB fail. The free certificate does not
+  cover `*.ha.example.com`, so opening instances through HassFleet needs a paid
+  certificate. Add Cloudflare's
   [address ranges](https://www.cloudflare.com/ips/) to
   `HASSFLEET_TRUSTED_PROXIES` next to your proxy's, or everyone who signs in
   shows a Cloudflare address.
-
-Because the connector address gives away your public address anyway, proxying
-the dashboard hides little.
 
 ## Troubleshooting
 
@@ -655,7 +654,7 @@ The HassFleet log is the first place to look: `docker logs hassfleet`.
 | Direct connection: the address redirects | Use the address your browser ends up on, often `https://`. |
 | Token refused as not an administrator | Create the token while logged in as an administrator. |
 | Docker: image not found or pull denied | Use `image: ghcr.io/thetractorhacker/hassfleet-connector:latest` and check the machine can reach `ghcr.io`. |
-| Instance stays **Waiting for connector** | Read the app's **Log** tab, or run `docker compose logs` on that machine. Check the key is complete, the address is right and port 7443 is reachable. |
+| Instance stays **Waiting for connector** | Read the app's **Log** tab, or run `docker compose logs` on that machine. Check the key is complete, the address is right and reachable (port 7443, or 443 for a `https://` address). |
 | Connector says **connection key rejected** | Make a new one: ⋮ › **New connection key**. App: paste it in **Configuration** and restart. Docker: put it in `HASSFLEET_KEY` and run `docker compose up -d`. |
 | Instance **Offline** | Check the machine and its network. For a connector, check its app or container is running. |
 | Copy fails: **copying backups is switched off** | App: switch on **Allow backup copies** and restart it. Docker: set `HASSFLEET_BACKUP_COPIES: "true"` and run `docker compose up -d`. |

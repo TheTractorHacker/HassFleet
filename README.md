@@ -27,7 +27,7 @@ services:
       context: ./HassFleet   # a clone of this repository
       target: manager
       args:
-        VERSION: "0.13.0"
+        VERSION: "0.14.0"
     image: hassfleet:local
     container_name: hassfleet
     restart: unless-stopped
@@ -49,6 +49,17 @@ Creating the account needs the **setup code** that HassFleet prints in its log
 at start (`docker logs hassfleet`), so nobody else on
 the network can claim a fresh install first.
 
+### Connectors through your web proxy
+
+Set the connector address (during setup, or under **Settings › Connectors**) to
+`https://` and the dashboard's name, such as `https://hassfleet.example.com`.
+Connectors then open a WebSocket to the dashboard on port 443, and port 7443
+need not be reachable from outside. Inside the WebSocket runs the same TLS as
+on port 7443, with the certificate named in the connection key, so the proxy
+passes it on but cannot read or change it. The proxy must pass WebSockets,
+have a certificate that the connector's machine trusts, and be listed as
+trusted (below). Cloudflare's proxy can be used for this too.
+
 ### Behind a reverse proxy
 
 Behind a reverse proxy every request comes from the proxy's address, so
@@ -61,6 +72,14 @@ look at your sign-in in Activity. HassFleet then takes each person's address fro
 the proxy's `X-Forwarded-For` header. It is empty by default, and the header
 is ignored from any other address. List the proxy only, not your whole
 network: a listed address can claim to be anyone.
+
+### A TCP proxy in front of port 7443
+
+A proxy that forwards port 7443 as plain TCP (not as a web site) hides the
+connectors' addresses, so they share one sign-in limit. If it can send the
+PROXY protocol, switch that on there and put its address in
+`HASSFLEET_PROXY_PROTOCOL_FROM`. From a listed address HassFleet requires the
+header; from any other it never reads it.
 
 ## Add an instance
 

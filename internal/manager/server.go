@@ -20,6 +20,7 @@ import (
 
 	"github.com/TheTractorHacker/HassFleet/internal/enroll"
 	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/wsconn"
 )
 
 //go:embed web
@@ -157,6 +158,8 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("POST /api/instances/{id}/refresh", m.guard(m.apiRefresh))
 	mux.HandleFunc("POST /api/instances/{id}/install", m.guard(m.apiInstall))
 
+	mux.HandleFunc("GET "+wsconn.Path, m.serveConnect)
+
 	return m.clientAddress(m.byHost(securityHeaders(mux)))
 }
 
@@ -270,12 +273,25 @@ func (m *Manager) apiSetupAdmin(w http.ResponseWriter, r *http.Request) {
 }
 
 // validAddress cleans up the address connectors dial. A missing port gets
-// defaultPort, and a pasted URL loses its scheme and path.
+// defaultPort, and a pasted URL loses its path. https:// in front means that
+// connectors come in through a web proxy and is kept; any other scheme is
+// dropped.
 func validAddress(a, defaultPort string) (string, error) {
 	a = strings.TrimSpace(a)
+	web := len(a) > 8 && strings.EqualFold(a[:8], "https://")
+	if web {
+		a, defaultPort = a[8:], ""
+	}
 	a = strings.TrimPrefix(strings.TrimPrefix(a, "https://"), "http://")
 	if i := strings.IndexAny(a, "/?#"); i >= 0 {
 		a = a[:i]
+	}
+	if web {
+		u, err := url.Parse("https://" + a)
+		if err != nil || u.Host != a || u.User != nil || u.Hostname() == "" || strings.ContainsAny(a, " \t") {
+			return "", errors.New("enter a web address, e.g. https://hassfleet.example.com")
+		}
+		return "https://" + a, nil
 	}
 	if a == "" {
 		return "", errors.New("enter a domain or IP address, e.g. hassfleet.example.com")

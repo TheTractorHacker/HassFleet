@@ -6,3 +6,10 @@ configuration:
       dashboard, such as 192.168.1.5. HassFleet believes their X-Forwarded-For
       header, so sign-in limits and the activity log use each person's own
       address. Leave empty when there is no reverse proxy.
+  proxy_protocol_from:
+    name: TCP proxies that send the PROXY protocol
+    description: >-
+      Only for a TCP (stream) proxy in front of the connector port 7443 that
+      has the PROXY protocol switched on: its IP address or network. HassFleet
+      then knows each connector's own address, and refuses connections from the
+      proxy without it. Leave empty otherwise.

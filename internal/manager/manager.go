@@ -437,7 +437,8 @@ func (m *Manager) serveControlOn(ln net.Listener) error {
 // called once it no longer counts as one that has not signed in.
 func (m *Manager) handleConnector(raw net.Conn, settled func()) {
 	defer settled()
-	remote := raw.RemoteAddr().String()
+	// A proxy tells the address but not the port.
+	remote := strings.TrimSuffix(raw.RemoteAddr().String(), ":0")
 	_ = raw.SetDeadline(time.Now().Add(20 * time.Second))
 	conn := &preAuthConn{Conn: raw, left: maxPreAuth}
 	sess, err := yamux.Server(conn, yamux.DefaultConfig())

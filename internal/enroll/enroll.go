@@ -17,7 +17,7 @@ const keyPrefix = "hfk1_"
 
 // Key is what a connector needs to find and trust the manager the first time.
 type Key struct {
-	Address     string `json:"a"` // host:port of the manager's control port
+	Address     string `json:"a"` // host:port of the control port, or https://host of a web proxy
 	Fingerprint string `json:"f"` // sha256 of the manager certificate, hex
 	InstanceID  string `json:"i"`
 	Code        string `json:"c"` // one-time enrollment code

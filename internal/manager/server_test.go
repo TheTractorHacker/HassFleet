@@ -10,7 +10,8 @@ func TestValidAddress(t *testing.T) {
 	ok := map[string]string{
 		"hassfleet.example.com":        "hassfleet.example.com:7443",
 		" hassfleet.example.com:9000 ": "hassfleet.example.com:9000",
-		"https://hf.example.com/setup": "hf.example.com:7443",
+		"https://hf.example.com/setup": "https://hf.example.com",
+		"http://hf.example.com/setup":  "hf.example.com:7443",
 		"192.168.1.20":                 "192.168.1.20:7443",
 		"fd00::5":                      "[fd00::5]:7443",
 		"[fd00::5]:7000":               "[fd00::5]:7000",

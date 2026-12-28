@@ -2,7 +2,7 @@
 
 This guide is for you if someone else, such as a family member or the company
 that looks after your system, is going to connect your Home Assistant to their
-HassFleet. It applies to HassFleet 0.13.0.
+HassFleet. It applies to HassFleet 0.14.0.
 
 In this guide, "the owner" means the person who runs HassFleet.
 
@@ -135,7 +135,8 @@ setup).*
 The connector is a small program that runs next to your Home Assistant. It
 makes the connection from your home to HassFleet, so you do not need to open a
 port on your router. The owner does need to be reachable: your machine must be
-able to reach their address on TCP port 7443 (unless they changed the port).
+able to reach their address, either a web address (`https://`, port 443) or TCP
+port 7443.
 
 This was tried with the connector, HassFleet and Home Assistant Container on
 one Docker network. A connection over the internet was not tried.
@@ -200,10 +201,10 @@ can reload the web page instead: your instance then stays in the list as
    When it works you see lines like these (each with a date and time):
 
    ```
-   [hassfleet-connector] version 0.13.0
+   [hassfleet-connector] version 0.14.0
    [hassfleet-connector] Home Assistant 2026.12.3 reachable
    [hassfleet-connector] enrolled as "Cabin"
-   [hassfleet-connector] connected to manager at hassfleet.example.com:7443 as "Cabin"
+   [hassfleet-connector] connected to manager at https://hassfleet.example.com as "Cabin"
    ```
 
 Keep `HASSFLEET_KEY` in the file after connecting. The connector reads it at
@@ -331,7 +332,7 @@ docker compose logs hassfleet-connector
 | `HA_URL and HA_TOKEN are required outside a Home Assistant app` | Fill in both values. |
 | `warning: cannot reach Home Assistant yet:` followed by a connection error | Check `HA_URL`, and that Home Assistant is running. |
 | `warning: cannot reach Home Assistant yet: home assistant refused the token (401)` | The token is wrong or was deleted. Make a new one, put it in `HA_TOKEN` and run `docker compose up -d`. |
-| `disconnected:` followed by `connection refused`, `i/o timeout` or `no such host` | Your machine cannot reach HassFleet. Ask the owner to check the address and port 7443. The connector keeps trying by itself. |
+| `disconnected:` followed by `connection refused`, `i/o timeout` or `no such host` | Your machine cannot reach HassFleet. Ask the owner to check the address in the key and that it is reachable. The connector keeps trying by itself. |
 | `disconnected: manager certificate does not match the connection key` | The address leads to a different HassFleet than the one that made your key. Ask the owner to check the address or make a new key. |
 | `disconnected: no answer from the manager (its log may say why)` | Ask the owner to look at the HassFleet log. |
 | `disconnected: connector and manager versions do not match; update both` | Update the connector (app update, or `docker compose pull`), and tell the owner. |
