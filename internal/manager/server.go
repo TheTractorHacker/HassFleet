@@ -602,6 +602,21 @@ func mayReconnect(d *Data, userID string, in *Instance, moved bool) error {
 	return mayRepoint(d, u, in)
 }
 
+// voidCode cancels the connection key of an instance that is not used yet.
+func (d *Data) voidCode(id string) {
+	if in := d.instance(id); in != nil {
+		in.CodeHash, in.CodeExpires = "", time.Time{}
+	}
+}
+
+// voidNotifyCode is for when someone stops being an admin: they may have made
+// a key for the instance that sends the notifications.
+func (d *Data) voidNotifyCode() {
+	if d.Notify != nil {
+		d.voidCode(d.Notify.HAInstance)
+	}
+}
+
 // mayRepoint guards the ways to put another Home Assistant in an instance's
 // place: a new address, or a new connection key. Whoever does that to the
 // instance that sends the notifications receives them.
@@ -692,7 +707,6 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 			if key, err = m.newCode(d, in); err != nil {
 				return err
 			}
-			in.CodeByAdmin = d.userByID(currentUser(r).ID).Role == "admin"
 		}
 		d.Instances = append(d.Instances, in)
 		return nil
@@ -728,9 +742,7 @@ func (m *Manager) apiNewKey(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		var err error
-		if key, err = m.newCode(d, in); err == nil {
-			in.CodeByAdmin = u.Role == "admin"
-		}
+		key, err = m.newCode(d, in)
 		return err
 	})
 	if errors.Is(err, errNotAllowed) {

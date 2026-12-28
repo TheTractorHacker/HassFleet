@@ -247,18 +247,44 @@ func TestChoosingTheNotificationInstanceEndsOthersKeys(t *testing.T) {
 	if code, out := api.send("POST", "/api/instances/ours/key", ""); code != 200 {
 		t.Fatalf("admin: %d %v", code, out)
 	}
-	for _, x := range []struct {
-		id   string
-		open bool
-	}{{"theirs", false}, {"ours", true}} {
-		body := `{"offline_minutes":5,"mail_security":"none","mail_port":25,"ha_enabled":true,"ha_instance":"` + x.id + `","ha_service":"mobile_app_phone"}`
+	open := func(id string) (is bool) {
+		m.store.View(func(d *Data) { is = d.instance(id).CodeHash != "" })
+		return is
+	}
+	choose := func(id string) {
+		body := `{"offline_minutes":5,"mail_security":"none","mail_port":25,"ha_enabled":true,"ha_instance":"` + id + `","ha_service":"mobile_app_phone"}`
 		if code, out := api.send("PUT", "/api/notify", body); code != 200 {
-			t.Fatalf("choose %s: %d %v", x.id, code, out)
+			t.Fatalf("choose %s: %d %v", id, code, out)
 		}
-		var open bool
-		m.store.View(func(d *Data) { open = d.instance(x.id).CodeHash != "" })
-		if open != x.open {
-			t.Fatalf("%s: key still open = %v", x.id, open)
+	}
+	for _, id := range []string{"theirs", "ours"} {
+		choose(id)
+		if open(id) {
+			t.Fatalf("%s: the key is still open", id)
+		}
+	}
+
+	// An admin's key for the chosen instance ends with their admin role.
+	second := addUser(t, m, "second", "admin", true)
+	other := apiClient{t, api.url, cookieOf(m, second, stateFull)}
+	for _, end := range []struct{ method, body string }{
+		{"PATCH", `{"role":"user"}`},
+		{"DELETE", ""},
+	} {
+		_ = m.store.Update(func(d *Data) error { d.userByID(second.ID).Role = "admin"; return nil })
+		if code, out := other.send("POST", "/api/instances/ours/key", ""); code != 200 || !open("ours") {
+			t.Fatalf("second admin: %d %v", code, out)
+		}
+		// Saving the settings again keeps it.
+		choose("ours")
+		if !open("ours") {
+			t.Fatal("the key ended without a change")
+		}
+		if code, out := api.send(end.method, "/api/users/"+second.ID, end.body); code != 200 {
+			t.Fatalf("%s: %d %v", end.method, code, out)
+		}
+		if open("ours") {
+			t.Fatalf("%s: the key outlives the admin", end.method)
 		}
 	}
 }
