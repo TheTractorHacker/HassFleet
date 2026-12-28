@@ -261,7 +261,7 @@ func (c *Client) DownloadBackup(ctx context.Context, id, agent string, w io.Writ
 	// No time limit for a large backup, but the same rule for redirects.
 	resp, err := (&http.Client{CheckRedirect: c.http.CheckRedirect}).Do(req)
 	if err != nil {
-		return 0, err
+		return 0, c.hide(err)
 	}
 	defer resp.Body.Close()
 	switch {

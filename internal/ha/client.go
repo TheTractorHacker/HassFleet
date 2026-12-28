@@ -219,7 +219,7 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := hc.Do(req)
 	if err != nil {
-		return err
+		return c.hide(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -238,7 +238,7 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 	if lr.N <= 0 {
 		return fmt.Errorf("%s %s: the answer is too large", method, url)
 	}
-	return err
+	return c.hide(err)
 }
 
 type stateObj struct {
@@ -570,7 +570,7 @@ func (c *Client) dialWS(ctx context.Context) (*wsConn, error) {
 	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	conn, _, err := d.DialContext(ctx, c.WSURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, c.hide(err)
 	}
 	conn.SetReadLimit(maxResponse)
 	if dl, ok := ctx.Deadline(); ok {
@@ -587,7 +587,7 @@ func (c *Client) dialWS(ctx context.Context) (*wsConn, error) {
 	}
 	if err := conn.WriteJSON(map[string]string{"type": "auth", "access_token": c.Token}); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, c.hide(err)
 	}
 	if err := conn.ReadJSON(&hello); err != nil || hello.Type != "auth_ok" {
 		conn.Close()
@@ -809,7 +809,7 @@ func (c *Client) Restart(ctx context.Context, kind string) error {
 		if sent.Load() {
 			return nil // the connection dropped: Home Assistant is going down
 		}
-		return fmt.Errorf("the restart could not be sent to Home Assistant: %w", err)
+		return fmt.Errorf("the restart could not be sent to Home Assistant: %w", c.hide(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 300 || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable {

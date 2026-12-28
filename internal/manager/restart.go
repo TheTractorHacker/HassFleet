@@ -226,11 +226,11 @@ func (m *Manager) apiRestartMany(w http.ResponseWriter, r *http.Request) {
 	for _, in := range list {
 		m.audit(r, "info", in.Name, restartWhat[req.Kind]+" (one by one with other instances)")
 	}
-	go m.restartOneByOne(list, req.Kind)
+	go m.restartOneByOne(list, req.Kind, currentUser(r).ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (m *Manager) restartOneByOne(list []Instance, kind string) {
+func (m *Manager) restartOneByOne(list []Instance, kind, userID string) {
 	for n, in := range list {
 		if !m.waitBackup(in) {
 			m.mu.Lock()
@@ -241,6 +241,17 @@ func (m *Manager) restartOneByOne(list []Instance, kind string) {
 				Text: "Not restarted: " + in.Name + " is still busy with a backup or restore"})
 			continue
 		}
+		cur, ok := m.stillMay(userID, in.ID, lvlUpdate)
+		if !ok {
+			m.mu.Lock()
+			l := m.getLive(in.ID)
+			l.restartQueued, l.restartKind = false, ""
+			m.mu.Unlock()
+			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: in.ID,
+				Text: "Not restarted: " + in.Name + " was removed, or the right to restart it was"})
+			continue
+		}
+		in = cur
 		err := m.startRestart(in, kind)
 		if err == nil && m.waitRestart(in, kind) {
 			continue

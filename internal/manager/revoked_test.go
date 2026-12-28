@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TheTractorHacker/HassFleet/internal/ha"
 )
@@ -105,5 +106,47 @@ func TestRecoveredIntegrationSurvivesTheWire(t *testing.T) {
 	// Not read, as from an older connector: says nothing.
 	if _, fixed := failedChanges(old, send(ha.Status{})); len(fixed) != 0 {
 		t.Fatalf("fixed = %v", fixed)
+	}
+}
+
+// A session that is revoked, or a password that is reset, while a new
+// authenticator is confirmed must not leave that authenticator behind.
+func TestRevokedSessionCannotSetAnAuthenticator(t *testing.T) {
+	m := newTestManager(t)
+	h := m.Handler()
+	id := addUser(t, m, "admin", "admin", true).ID
+	secretNow := func() (s string) {
+		m.store.View(func(d *Data) { s = d.userByID(id).TOTPSecret })
+		return s
+	}
+	before := secretNow()
+	secret := []byte("12345678901234567890")
+	for _, x := range []struct {
+		name   string
+		revoke func(token string)
+		want   int
+	}{
+		{"session ended", func(token string) { m.sessions.drop(token) }, http.StatusUnauthorized},
+		// As a reset does it: the store first, the sessions after.
+		{"password reset", func(string) {
+			_ = m.store.Update(func(d *Data) error { d.userByID(id).PasswordHash += "x"; return nil })
+		}, http.StatusConflict},
+	} {
+		token := m.sessions.create(id, stateFull, "198.51.100.1")
+		hash := m.passwordHash(id)
+		m.sessions.with(token, func(s *session) { s.totpPending, s.begunUnder = secret, hash })
+		code := totpAt(secret, time.Now().Unix()/30)
+		body := &onRead{f: func() { x.revoke(token) }, r: strings.NewReader(`{"code":"` + code + `"}`)}
+		r := httptest.NewRequest("POST", "/api/2fa/confirm", body)
+		r.Header.Set("X-HassFleet", "1")
+		r.AddCookie(&http.Cookie{Name: cookiePlain, Value: token})
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, r)
+		if res.Code != x.want {
+			t.Fatalf("%s: %d %s", x.name, res.Code, res.Body)
+		}
+		if secretNow() != before {
+			t.Fatalf("%s: the authenticator was saved", x.name)
+		}
 	}
 }

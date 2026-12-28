@@ -64,9 +64,33 @@ func (c *Client) said(method, url string, status int, body string) string {
 	return ""
 }
 
+// unreachable is a failure to talk to a direct connection. How it failed
+// (refused, no answer, not a certificate, not Home Assistant) tells what is at
+// an address, so only the log says.
+type unreachable struct{ cause error }
+
+func (e *unreachable) Error() string {
+	return "could not reach Home Assistant; the HassFleet log says why"
+}
+
+func (e *unreachable) Unwrap() error { return e.cause }
+
+// hide leaves the cause of err out of its text for a direct connection.
+func (c *Client) hide(err error) error {
+	if err == nil || !c.direct {
+		return err
+	}
+	log.Printf("direct connection to %q: %v", c.BaseURL, err)
+	return &unreachable{err}
+}
+
 // Reason is err without what the server at the address said, for showing to
-// someone who is trying an address.
+// an admin, or to the log, when trying an address.
 func Reason(err error) string {
+	var u *unreachable
+	if errors.As(err, &u) {
+		return u.cause.Error()
+	}
 	var se *StatusError
 	if errors.As(err, &se) {
 		short := *se

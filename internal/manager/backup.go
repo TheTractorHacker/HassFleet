@@ -644,10 +644,19 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 	for _, in := range list {
 		m.audit(r, "info", in.Name, backupWhat[req.Kind]+copyNote(req.Copy)+" (one by one with other instances)")
 	}
+	userID := currentUser(r).ID
 	go func() {
 		var failed []string
 		for _, in := range list {
-			if !m.runBackup(in, req.Kind, req.Copy) {
+			cur, ok := m.stillMay(userID, in.ID, lvlUpdate)
+			if !ok {
+				m.mu.Lock()
+				m.getLive(in.ID).backupQueued = false
+				m.mu.Unlock()
+				failed = append(failed, in.Name)
+				continue
+			}
+			if !m.runBackup(cur, req.Kind, req.Copy) {
 				failed = append(failed, in.Name)
 			}
 		}

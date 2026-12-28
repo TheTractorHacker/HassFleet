@@ -565,6 +565,21 @@ func (m *Manager) newCode(d *Data, in *Instance) (string, error) {
 	return enroll.Key{Address: d.PublicAddress, Fingerprint: m.identity.Load().fingerprint, InstanceID: in.ID, Code: code}.Encode(), nil
 }
 
+var errMoved = errors.New("the address was changed meanwhile; reload the page and try again")
+
+// stillMay reads an instance anew before a queued action: waiting for the ones
+// before it can take long, and its address, its token and the person's rights
+// may have changed.
+func (m *Manager) stillMay(userID, id string, level int) (in Instance, ok bool) {
+	m.store.View(func(d *Data) {
+		u, p := d.userByID(userID), d.instance(id)
+		if u != nil && p != nil && d.level(u, p) >= level {
+			in, ok = *p, true
+		}
+	})
+	return in, ok
+}
+
 // mayAdd tells whether the caller may add instances to a group, and so choose
 // the address of a direct connection there.
 func (m *Manager) mayAdd(r *http.Request, group string) bool {
@@ -862,6 +877,7 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
 		URL   string `json:"url"`
+		Was   string `json:"was"` // the address the person was looking at
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -878,6 +894,10 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 	tok := strings.TrimSpace(req.Token)
 	if tok == "" || len(tok) > 1000 {
 		writeErr(w, http.StatusBadRequest, "paste a long-lived access token")
+		return
+	}
+	if req.Was != "" && req.Was != in.URL {
+		writeErr(w, http.StatusConflict, errMoved.Error())
 		return
 	}
 	address := strings.TrimSpace(req.URL)
@@ -915,13 +935,20 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		if x == nil {
 			return errors.New("unknown instance")
 		}
+		if x.URL != in.URL {
+			return errMoved
+		}
 		x.EncToken = m.store.seal(tok)
 		if moved {
 			x.URL = c.BaseURL
 		}
 		return nil
 	}); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, errMoved) {
+			status = http.StatusConflict
+		}
+		writeErr(w, status, err.Error())
 		return
 	}
 	m.audit(r, "info", in.Name, "Access token replaced")

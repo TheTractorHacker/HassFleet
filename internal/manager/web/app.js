@@ -231,7 +231,7 @@ async function tokenDialog(i) {
     b.disabled = true; b.textContent = "Checking…";
     try {
       const url = $("#tu").value.trim();
-      await api("PUT", `/api/instances/${i.id}/token`, { token: $("#tk").value.trim(), url: url === i.url ? "" : url });
+      await api("PUT", `/api/instances/${i.id}/token`, { token: $("#tk").value.trim(), url: url === i.url ? "" : url, was: i.url });
       closeDialog(); toast("Saved. HassFleet now connects with it."); refreshAll();
     } catch (err) { toast(err.message); b.disabled = false; b.textContent = "Save"; }
   });
