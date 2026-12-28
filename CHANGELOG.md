@@ -14,6 +14,7 @@ Security and reliability fixes.
 - Updates, restarts and reboots wait for a running backup or restore. An update whose entity disappears is no longer reported as done.
 - Backup copies keep 1 GiB of disk free and stop at the announced size. Large downloads are no longer cut off after a minute.
 - "Integration works again" is now sent for instances with a connector.
+- A restart of Home Assistant no longer raises false alerts (new updates, backups, batteries): what it reports while still starting is not used, and a restart from HassFleet counts as back once it is running. For instances with a connector, update the connector too.
 
 ## 0.12.0
 

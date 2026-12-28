@@ -460,6 +460,7 @@ type instanceView struct {
 	Hostname         string       `json:"hostname,omitempty"`
 	Remote           string       `json:"remote,omitempty"`
 	Status           *ha.Status   `json:"status,omitempty"`
+	NotRunning       bool         `json:"not_running,omitempty"` // answers, but Home Assistant is not running
 	BackupOverdue    bool         `json:"backup_overdue"`
 	Open             *openView    `json:"open,omitempty"` // for people who may manage it
 	Group            string       `json:"group,omitempty"`
@@ -493,6 +494,7 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 		v.LastOK = &t
 	}
 	v.LastError, v.Status = l.lastError, l.status
+	v.NotRunning = l.notRunning && v.Online
 	v.Updating = !l.updating.IsZero()
 	if !l.restartAt.IsZero() || l.restartQueued {
 		v.Restarting = &restartView{Kind: l.restartKind, Since: l.restartAt, Queued: l.restartQueued}
@@ -505,7 +507,7 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 		v.CopiesAllowed = l.backupCopies
 	}
 	v.ConnectorVersion, v.Hostname, v.Remote = l.connectorVersion, l.hostname, l.remote
-	if s := l.status; s != nil && s.Backup.Available {
+	if s := l.status; s != nil && !s.NotRunning && s.Backup.Available {
 		v.BackupOverdue = s.Backup.LastBackup == nil || time.Since(*s.Backup.LastBackup) > time.Duration(backupDays)*24*time.Hour
 	}
 	return v

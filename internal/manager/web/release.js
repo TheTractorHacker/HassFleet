@@ -7,6 +7,7 @@ const RELEASES = [
       "Security fixes: tighter limits on signing in and on the connector port, invite links end with the admin who made them, and instances opened through HassFleet close more reliably.",
       "A connector no longer throws away its token and stops when the manager has trouble, such as a full disk.",
       "New alerts when backups stop, or when Home Assistant's own backup fails.",
+      "No more false alerts after Home Assistant restarts: what it reports while still starting is not used.",
       "Behind a reverse proxy? Set the trusted proxies (HASSFLEET_TRUSTED_PROXIES, or the app option), or everyone shares one sign-in limit.",
       "Invites and restarts, direct connections and backup copies have small changes; the changelog lists them.",
       "Update the connectors to 0.13.0 too.",

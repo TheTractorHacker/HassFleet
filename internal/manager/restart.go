@@ -111,7 +111,7 @@ func (m *Manager) startRestart(in Instance, kind string) error {
 	return err
 }
 
-// waitRestart waits until a restarted instance answers again, and records
+// waitRestart waits until a restarted instance is running again, and records
 // how it went. It reports whether the instance came back.
 func (m *Manager) waitRestart(in Instance, kind string) bool {
 	m.mu.Lock()
@@ -124,10 +124,11 @@ func (m *Manager) waitRestart(in Instance, kind string) bool {
 		m.mu.Lock()
 		l := m.getLive(in.ID)
 		down := l.lastError != "" || (in.Mode != "direct" && l.sess == nil)
-		if down {
+		starting := !down && l.notRunning // answers, but not running yet
+		if down || starting {
 			l.restartSawDown = true
 		}
-		back := !down && l.lastOK.After(start) && (l.restartSawDown || time.Since(start) >= restartMinDown)
+		back := !down && !starting && l.lastOK.After(start) && (l.restartSawDown || time.Since(start) >= restartMinDown)
 		late := time.Now().After(deadline)
 		if back || late {
 			l.restartKind, l.restartAt = "", time.Time{}
@@ -139,8 +140,12 @@ func (m *Manager) waitRestart(in Instance, kind string) bool {
 				Text: fmt.Sprintf("%s, back after %s", restartDone[kind], shortDuration(time.Since(start)))})
 			return true
 		case late:
+			text := "Still not back %s after %s. Check it on the spot."
+			if starting {
+				text = "Answers, but still not running %s after %s. Check it."
+			}
 			m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindOffline,
-				Text: fmt.Sprintf("Still not back %s after %s. Check it on the spot.", shortDuration(time.Since(start)), restartAsked[kind])})
+				Text: fmt.Sprintf(text, shortDuration(time.Since(start)), restartAsked[kind])})
 			return false
 		}
 	}

@@ -250,7 +250,7 @@ const RESTART = {
 const RESTARTING = { core: "Restarting Home Assistant", safe_mode: "Restarting in safe mode", host: "Rebooting the machine" };
 const canReboot = (i) => i.status && ["Home Assistant OS", "Supervised"].includes(i.status.install_type);
 // A backup waits or runs, or Home Assistant is busy with a backup or restore.
-const backupRunning = (i) => !!(i.backing_up || (i.status && i.status.backup.busy));
+const backupRunning = (i) => !!(i.backing_up || (!i.not_running && i.status && i.status.backup.busy));
 const canRestartNow = (i) => can(i, "update") && i.online && i.status && !i.restarting && !i.updating && !backupRunning(i);
 const COPY_CUT = "HassFleet is copying a backup, which a restart cuts off.";
 
@@ -314,8 +314,16 @@ function restartBanner(i) {
   const r = i.restarting;
   if (!r) return "";
   const t = r.queued ? "Waiting to restart…" : `${RESTARTING[r.kind] || "Restarting"}…`;
-  const sub = r.queued ? "It restarts when the instance before it is back." : `Asked ${esc(ago(r.since))} · HassFleet waits until it answers again`;
+  const sub = r.queued ? "It restarts when the instance before it is back." : `Asked ${esc(ago(r.since))} · HassFleet waits until it is running again`;
   return `<div class="state-bar">${ic("autorenew")}<div><div class="t1">${t}</div><div class="muted">${sub}</div></div></div>`;
+}
+
+// notRunningBanner: it answers, but Home Assistant is starting, stopping or
+// stuck, so what the page shows is from before.
+function notRunningBanner(i) {
+  if (!i.not_running || i.restarting || !i.status) return "";
+  const sub = i.status.not_running ? "Updates, backups and devices show once it is running." : `What you see was read ${esc(ago(i.status.checked_at))}.`;
+  return `<div class="state-bar">${ic("autorenew")}<div><div class="t1">Home Assistant is not running yet</div><div class="muted">It answers, but is still starting or stopping. ${sub}</div></div></div>`;
 }
 
 // ---- backups ----------------------------------------------------------------------
@@ -324,8 +332,8 @@ const BACKUP = {
   auto: { title: "Like the automatic backups", text: "Same contents, locations and encryption key as set in Home Assistant." },
   core: { title: "Home Assistant only", text: "Settings and history, without apps and media. Quicker." },
 };
-const canBackupNow = (i) => can(i, "update") && i.online && i.status && i.status.backup.available && !i.status.backup.busy && !i.backing_up && !i.restarting && !i.updating;
-const backupWhy = (i) => !i.online ? "offline" : !i.status || !i.status.backup.available ? "cannot make backups from here" : i.backing_up || i.status.backup.busy ? "already making a backup" : i.restarting ? "restarting" : i.updating ? "updating" : "";
+const canBackupNow = (i) => can(i, "update") && i.online && !i.not_running && i.status && i.status.backup.available && !i.status.backup.busy && !i.backing_up && !i.restarting && !i.updating;
+const backupWhy = (i) => !i.online ? "offline" : i.not_running ? "not running yet" : !i.status || !i.status.backup.available ? "cannot make backups from here" : i.backing_up || i.status.backup.busy ? "already making a backup" : i.restarting ? "restarting" : i.updating ? "updating" : "";
 const copiesHint = (i) => i.mode === "docker"
   ? "First allow it on the instance: give the connector container HASSFLEET_BACKUP_COPIES=true."
   : "First allow it on the instance: turn on Allow backup copies in the HassFleet Connector app's configuration there.";
@@ -548,7 +556,7 @@ function backupsCard(i) {
     ["Last backup", b.last_backup ? `<span class="${i.backup_overdue ? "err-text" : ""}">${esc(ago(b.last_backup))}${newest ? ` · ${newest.automatic ? "automatic" : "manual"}` : ""}</span>` : `<span class="err-text">None yet</span>`],
     ["In Home Assistant", `${b.count} backup${b.count === 1 ? "" : "s"}${newest && newest.size ? ` · newest ${sizeText(newest.size)}` : ""}`],
   ];
-  if (b.busy && !i.backing_up) rows.push(["Now", "Home Assistant is making a backup"]);
+  if (b.busy && !i.backing_up && !i.not_running) rows.push(["Now", "Home Assistant is making a backup"]);
   if (b.last_failed) rows.push(["Last attempt", `<span class="err-text">Failed: ${esc(b.last_failed)}</span>`]);
   const copies = i.copies || [];
   let list = `<div class="sub">Copies in HassFleet (${copies.length})</div>`;
@@ -1346,6 +1354,7 @@ function statusCell(i) {
   if (!i.online) return `<span class="st bad">${ic("offline", "s")}Offline</span>`;
   if (i.last_error) return `<span class="st err">${ic("alert", "s")}Error</span>`;
   if (i.updating) return `<span class="st warn">${ic("update", "s")}Updating</span>`;
+  if (i.not_running) return `<span class="st warn">${ic("autorenew", "s")}Not running yet</span>`;
   return `<span class="st ok">${ic("ok", "s")}Online</span>`;
 }
 
@@ -1385,10 +1394,11 @@ function fleetPage() {
 function rowHtml(i) {
   {
     const st = i.status;
-    const ups = st ? st.updates.length : null, reps = st ? problems(i) : null;
+    const read = st && !st.not_running; // not read while it was still starting
+    const ups = read ? st.updates.length : null, reps = st ? problems(i) : null;
     let backup = "–";
-    if (st && st.backup.available) backup = st.backup.last_backup ? ago(st.backup.last_backup) : "None";
-    else if (st) backup = "Not available";
+    if (read && st.backup.available) backup = st.backup.last_backup ? ago(st.backup.last_backup) : "None";
+    else if (read) backup = "Not available";
     return `<tr class="${i.id === S.selected ? "sel" : ""}" data-a="select" data-id="${esc(i.id)}" title="Double-click for details">
       <th scope="row"><div>${esc(i.name)}</div><div class="cell-2">${esc(subline(i))}</div></th>
       <td>${statusCell(i)}</td>
@@ -1429,6 +1439,9 @@ function updatesCard(i, titlePrefix) {
   if (!st) {
     return `<section class="card wide"><h2>${title}</h2><div class="empty">${i.online ? "Reading status…" : "Shown again when the instance is online."}</div></section>`;
   }
+  if (st.not_running) {
+    return `<section class="card wide"><h2>${title}</h2><div class="empty">Shown when Home Assistant is running.</div></section>`;
+  }
   if (!st.updates.length) {
     return `<section class="card wide"><h2>${title}</h2><div class="li short"><span class="avatar-ic blue">${ic("ok")}</span><div class="txt"><div class="t1">Everything is up to date</div><div class="t2">Checked ${esc(ago(st.checked_at))}</div></div></div></section>`;
   }
@@ -1465,7 +1478,7 @@ function updatesCard(i, titlePrefix) {
     head = items + `
     <div class="card-actions">
       <div class="switch-row"><button class="switch" role="switch" aria-checked="${S.backupFirst}" aria-label="Back up first" data-a="backup-toggle"></button><span>Back up first</span></div>
-      <div class="right"><button class="btn filled" data-a="install" data-id="${esc(i.id)}" ${n && i.online && !i.updating && !i.restarting && !backupRunning(i) ? "" : "disabled"}>${i.updating ? "Updating…" : `Update selected (${n})`}</button></div>
+      <div class="right"><button class="btn filled" data-a="install" data-id="${esc(i.id)}" ${n && i.online && !i.not_running && !i.updating && !i.restarting && !backupRunning(i) ? "" : "disabled"}>${i.updating ? "Updating…" : `Update selected (${n})`}</button></div>
     </div>`;
   }
   return `<section class="card wide"><h2>${title}</h2>${head}${block}</section>`;
@@ -1582,10 +1595,11 @@ function instancePage() {
   if (!i) return `<div class="content narrow"><div class="card"><div class="empty" style="padding-top:20px">This instance no longer exists. <a href="#/fleet">Back to Fleet</a></div></div></div>`;
   const st = i.status;
   const url = haURL(i);
-  const ups = st ? st.updates.length : null, reps = st ? problems(i) : null;
+  const read = st && !st.not_running;
+  const ups = read ? st.updates.length : null, reps = st ? problems(i) : null;
   let backup = "–";
-  if (st && st.backup.available) backup = st.backup.last_backup ? ago(st.backup.last_backup) : "None";
-  else if (st) backup = "Not available";
+  if (read && st.backup.available) backup = st.backup.last_backup ? ago(st.backup.last_backup) : "None";
+  else if (read) backup = "Not available";
   const fact = (k, v) => `<div class="fact"><span class="fk">${k}</span><div>${v}</div></div>`;
   const hero = `<section class="card">
     <div class="hero"><div class="hero-main"><div class="hero-name">${esc(i.name)}</div><div class="muted">${i.group ? `${ic("folder", "xs")}${esc(groupName(i.group))} · ` : ""}${esc(subline(i))}${i.access !== "manage" ? ` · you can ${i.access === "update" ? "view and update" : "view"}` : ""}</div></div>${statusCell(i)}</div>
@@ -1603,7 +1617,7 @@ function instancePage() {
       ${i.mode !== "direct" && can(i, "manage") ? `<button class="btn plain" data-a="rekey" data-id="${esc(i.id)}">New connection key</button>` : ""}
       ${url ? `<a class="btn filled" href="${esc(url)}" target="_blank" rel="noopener">${ic("open", "xs")}Open Home Assistant</a>` : canOpenThrough(i) ? `<button class="btn filled" data-a="open-through" data-id="${esc(i.id)}">${ic("open", "xs")}Open Home Assistant</button>` : ""}
     </div></div></section>`;
-  return `<div class="content narrow">${restartBanner(i)}${backupBanner(i)}${hero}
+  return `<div class="content narrow">${restartBanner(i)}${notRunningBanner(i)}${backupBanner(i)}${hero}
     <div class="cards">${updatesCard(i)}${repairsCard(i)}</div>
     <div class="cards">${healthCard(i)}${backupsCard(i)}</div>
     ${i.status || i.online ? `<div class="cards">${trendsCard(i)}</div>` : ""}

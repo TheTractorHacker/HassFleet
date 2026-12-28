@@ -117,6 +117,10 @@ type Status struct {
 	Backup     BackupInfo `json:"backup"`
 	CheckedAt  time.Time  `json:"checked_at"`
 	Warnings   []string   `json:"warnings,omitempty"`
+	// NotRunning is set when Home Assistant answered while it was not running:
+	// starting, stopping or stuck. Entities, updates and backups can then be
+	// missing. Since connector 0.13.0.
+	NotRunning bool `json:"not_running,omitempty"`
 
 	// Details for the instance page. Older connectors leave them empty.
 	ExternalURL       string    `json:"external_url,omitempty"`
@@ -363,11 +367,13 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 		InternalURL  *string  `json:"internal_url"`
 		TimeZone     string   `json:"time_zone"`
 		Components   []string `json:"components"`
+		State        string   `json:"state"`
 	}
 	if err := c.do(ctx, c.http, "GET", c.BaseURL+"/api/config", nil, &cfg); err != nil {
 		return nil, err
 	}
 	st.Version, st.LocationName, st.TimeZone = cfg.Version, cfg.LocationName, cfg.TimeZone
+	st.NotRunning = notRunning(cfg.State)
 	if cfg.ExternalURL != nil {
 		st.ExternalURL = *cfg.ExternalURL
 	}
@@ -492,8 +498,21 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 		}
 		st.Health.Stats = stats
 	}
+	// It may have begun to stop while all this was read, which leaves out as
+	// much as starting does, so the state is asked once more.
+	if !st.NotRunning {
+		cfg.State = ""
+		if err := c.do(ctx, c.http, "GET", c.BaseURL+"/api/config", nil, &cfg); err != nil {
+			return nil, err
+		}
+		st.NotRunning = notRunning(cfg.State)
+	}
 	return st, nil
 }
+
+// notRunning tells whether the state /api/config reports is one in which not
+// everything is loaded. Without a state it counts as running.
+func notRunning(state string) bool { return state != "" && state != "RUNNING" }
 
 func classify(s stateObj) string {
 	switch s.EntityID {
