@@ -35,9 +35,10 @@ type Instance struct {
 	TokenHash   string    `json:"token_hash,omitempty"`
 	CodeHash    string    `json:"code_hash,omitempty"`
 	CodeExpires time.Time `json:"code_expires,omitempty"`
-	URL         string    `json:"url,omitempty"`       // direct mode
-	EncToken    string    `json:"enc_token,omitempty"` // direct mode, AES-GCM
-	Group       string    `json:"group,omitempty"`     // Group.ID
+	CodeByAdmin bool      `json:"code_by_admin,omitempty"` // an admin made that code
+	URL         string    `json:"url,omitempty"`           // direct mode
+	EncToken    string    `json:"enc_token,omitempty"`     // direct mode, AES-GCM
+	Group       string    `json:"group,omitempty"`         // Group.ID
 	// OpenURL is the address people use to open this Home Assistant, set
 	// by hand when HassFleet cannot tell.
 	OpenURL string `json:"open_url,omitempty"`

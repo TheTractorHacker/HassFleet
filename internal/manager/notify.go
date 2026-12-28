@@ -561,6 +561,11 @@ func (m *Manager) apiPutNotify(w http.ResponseWriter, r *http.Request) {
 			n.Kinds[k] = v.Kinds[k]
 		}
 		n.OfflineMinutes = v.OfflineMinutes
+		// A key that someone else made while this was an ordinary instance
+		// would still put their Home Assistant in its place.
+		if in := d.instance(v.HAInstance); in != nil && v.HAInstance != n.HAInstance && !in.CodeByAdmin {
+			in.CodeHash, in.CodeExpires = "", time.Time{}
+		}
 		n.HAEnabled, n.HAInstance, n.HAService = v.HAEnabled, v.HAInstance, v.HAService
 		n.MailEnabled, n.MailHost, n.MailPort, n.MailSecurity, n.MailUser = v.MailEnabled, v.MailHost, v.MailPort, v.MailSecurity, strings.TrimSpace(v.MailUser)
 		n.MailFrom, n.MailTo = v.MailFrom, to

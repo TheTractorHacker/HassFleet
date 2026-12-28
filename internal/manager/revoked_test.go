@@ -223,3 +223,42 @@ func TestOnlyAnAdminRekeysTheNotificationInstance(t *testing.T) {
 		t.Fatalf("admin: %d %v", code, out)
 	}
 }
+
+// A key made before an instance was chosen for notifications must not let its
+// maker take that place afterwards.
+func TestChoosingTheNotificationInstanceEndsOthersKeys(t *testing.T) {
+	m := newTestManager(t)
+	_ = m.store.Update(func(d *Data) error {
+		d.PublicAddress = "fleet.example.com:7443"
+		d.Instances = append(d.Instances, &Instance{ID: "theirs", Name: "Theirs", Mode: "app"},
+			&Instance{ID: "ours", Name: "Ours", Mode: "app"})
+		return nil
+	})
+	api := newAPI(t, m)
+	u := addUser(t, m, "manager", "user", true)
+	_ = m.store.Update(func(d *Data) error {
+		d.userByID(u.ID).Access = []Grant{{Instance: "theirs", Level: "manage"}}
+		return nil
+	})
+	theirs := apiClient{t, api.url, cookieOf(m, u, stateFull)}
+	if code, out := theirs.send("POST", "/api/instances/theirs/key", ""); code != 200 {
+		t.Fatalf("manager: %d %v", code, out)
+	}
+	if code, out := api.send("POST", "/api/instances/ours/key", ""); code != 200 {
+		t.Fatalf("admin: %d %v", code, out)
+	}
+	for _, x := range []struct {
+		id   string
+		open bool
+	}{{"theirs", false}, {"ours", true}} {
+		body := `{"offline_minutes":5,"mail_security":"none","mail_port":25,"ha_enabled":true,"ha_instance":"` + x.id + `","ha_service":"mobile_app_phone"}`
+		if code, out := api.send("PUT", "/api/notify", body); code != 200 {
+			t.Fatalf("choose %s: %d %v", x.id, code, out)
+		}
+		var open bool
+		m.store.View(func(d *Data) { open = d.instance(x.id).CodeHash != "" })
+		if open != x.open {
+			t.Fatalf("%s: key still open = %v", x.id, open)
+		}
+	}
+}
