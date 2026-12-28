@@ -286,7 +286,8 @@ moves more easily than an IP address.
   HTTPS the dashboard accepts only its `__Host-` session cookie, which a page
   on another name cannot set.
 - Connectors pin the manager's self-signed certificate (its fingerprint is
-  part of the connection key). A connection key works once and expires after
+  part of the connection key). A connection key works once, only while whoever
+  made it may still connect that instance, and expires after
   7 days; the connector then uses its own token, which you can revoke by
   removing the instance.
 - Direct-mode tokens are stored encrypted. HassFleet reads at most 32 MB of
