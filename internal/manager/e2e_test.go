@@ -114,9 +114,7 @@ func TestConnectorEndToEnd(t *testing.T) {
 	cancel()
 	<-done
 	waitFor(t, "offline", func() bool { return !m.testView(id).Online })
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	go func() { _ = c.Run(ctx2) }()
+	runConnector(t, c)
 	waitFor(t, "online again", func() bool { return m.testView(id).Online })
 
 	// A second connector with the same key but no stored token is refused.
