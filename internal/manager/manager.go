@@ -57,6 +57,13 @@ type live struct {
 	updating  time.Time
 	updFrom   map[string]ha.Update
 	updChecks int
+	// Updates being asked for, not yet marked as running.
+	installing int
+
+	// The last status that listed the backups and when it was read, for the
+	// backup alerts.
+	backupStatus *ha.Status
+	backupRead   time.Time
 
 	// For notifications: since when it is offline, and whether that was told.
 	offlineSince    time.Time
@@ -104,6 +111,10 @@ func (l *live) updateProgress(st *ha.Status, now time.Time) (done bool, updated,
 	for id, from := range l.updFrom {
 		u, listed := cur[id]
 		switch {
+		case !listed && st.UpdatesOff != nil && !slices.Contains(st.UpdatesOff, id):
+			// Unavailable or not loaded yet, such as a device that
+			// reboots: wait until it is back.
+			busy = true
 		case !listed || u.Installed != from.Installed:
 			updated = append(updated, strings.TrimSpace(from.Title+" "+from.Latest))
 		case u.InProgress:
@@ -648,13 +659,22 @@ func (m *Manager) refresh(id string) {
 		if news := newUpdates(l.status, st); len(news) > 0 {
 			events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "New updates: " + strings.Join(news, ", "), Kind: kindUpdates})
 		}
-		if was, now, known := backupChange(l.status, st, backupDays, time.Now()); known && was != now {
+		if was, now, known := backupChange(l.backupStatus, st, backupDays, l.backupRead, time.Now()); known && was != now {
 			if now {
 				events = append(events, Event{Level: "warning", Instance: in.Name, InstID: id, Kind: kindBackup,
 					Text: fmt.Sprintf("No backup in the last %d days", backupDays)})
 			} else {
 				events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "A new backup was made", Kind: kindBackup})
 			}
+		}
+		// runBackup reports the failure of a backup HassFleet asked for. While
+		// it copies that backup, a failure is another one's.
+		making := !l.backupAt.IsZero() && l.copying == ""
+		if why := backupFailure(l.backupStatus, st); why != "" && !making {
+			events = append(events, Event{Level: "error", Instance: in.Name, InstID: id, Text: "Backup failed in Home Assistant: " + why, Kind: kindBackup})
+		}
+		if st.Backup.Available {
+			l.backupStatus, l.backupRead = st, time.Now()
 		}
 		events = append(events, healthChanges(l.status, st, in.Name, id)...)
 		l.status, l.lastOK, l.lastError = st, time.Now().UTC(), ""
@@ -683,6 +703,24 @@ func (m *Manager) refresh(id string) {
 	}
 }
 
+// canInstall says why updates cannot be started now, or "".
+// Call with m.mu held.
+func canInstall(in Instance, l *live) string {
+	switch {
+	case !l.restartAt.IsZero() || l.restartQueued:
+		return in.Name + " is restarting"
+	case l.backingUp():
+		return in.Name + " is busy with a backup or restore"
+	}
+	return ""
+}
+
+// backingUp tells whether a backup waits or runs, or Home Assistant itself
+// is busy with a backup or restore. Call with m.mu held.
+func (l *live) backingUp() bool {
+	return !l.backupAt.IsZero() || l.backupQueued || l.status != nil && l.status.Backup.Busy
+}
+
 // install starts updates on an instance and refreshes a few times after.
 func (m *Manager) install(id string, entityIDs []string, backup bool, by ...string) error {
 	var in Instance
@@ -698,6 +736,21 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	if len(entityIDs) == 0 {
 		return errors.New("select at least one update")
 	}
+	m.mu.Lock()
+	l := m.getLive(id)
+	why := canInstall(in, l)
+	if why == "" {
+		l.installing++ // so no restart or backup starts while this is asked
+	}
+	m.mu.Unlock()
+	if why != "" {
+		return errors.New(why)
+	}
+	defer func() {
+		m.mu.Lock()
+		l.installing--
+		m.mu.Unlock()
+	}()
 	if in.Mode == "direct" {
 		c, err := m.directClient(in)
 		if err != nil {
@@ -712,7 +765,6 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 		return err
 	}
 	m.mu.Lock()
-	l := m.getLive(id)
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}
 	for _, eid := range entityIDs {
 		from := ha.Update{EntityID: eid, Title: eid}

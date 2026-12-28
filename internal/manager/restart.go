@@ -63,8 +63,10 @@ func canRestart(in Instance, l *live, kind string) string {
 		return in.Name + " is offline"
 	case !l.restartAt.IsZero() || l.restartQueued:
 		return in.Name + " is already restarting"
-	case !l.updating.IsZero():
+	case !l.updating.IsZero() || l.installing > 0:
 		return in.Name + " is updating; it restarts by itself when needed"
+	case l.backingUp():
+		return in.Name + " is busy with a backup or restore"
 	case kind == ha.RestartHost && l.status.InstallType != "Home Assistant OS" && l.status.InstallType != "Supervised":
 		return in.Name + " runs " + orNone(l.status.InstallType) + "; only Home Assistant OS and Supervised can reboot the machine from Home Assistant"
 	}

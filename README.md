@@ -110,6 +110,10 @@ or did not work, a disk that is 90% full or a battery at 20% or lower, and
 sign-in problems or account changes. Alerts that follow each other
 closely are sent as one message.
 
+A backup counts as not working also when Home Assistant made it by itself. A
+backup that is already too old when HassFleet starts is not sent again; the
+dashboard and the weekly summary show it.
+
 - **Home Assistant:** through a notify service on one of your instances, for
   example `notify.mobile_app_<phone>` for the Companion app. The connector
   only lists and calls `notify` services; it needs connector 0.5.0 or later.
@@ -145,6 +149,20 @@ measures this itself from version 0.11.0 on and keeps it in
 | Trends: disk and memory | connector app | – | – |
 | Devices not responding, low batteries, log | yes | yes | yes |
 | Open Home Assistant through HassFleet | yes | yes | – |
+
+## Updates and restarts
+
+An update counts as done when Home Assistant says the new version is installed
+(or the version is skipped). While its update entity is unavailable, for
+example because the device reboots, HassFleet keeps waiting, and after 24
+minutes says that it heard nothing. This needs a connector as new as the
+manager; with an older one a missing entity counts as updated.
+
+While a backup or restore runs, HassFleet does not start an update, restart or
+reboot on that instance. That includes the copy made right after **Back up
+now…**. A restart does cut off a copy that HassFleet makes of a backup made by
+Home Assistant; the dashboard warns, and that copy is tried again 6 hours
+later.
 
 ## Open Home Assistant through HassFleet
 
@@ -198,8 +216,11 @@ needs update rights.
 HassFleet can also keep **copies** of backups, so they survive when the
 instance's disk does not. Switch on *Copy every new backup to HassFleet* in an
 instance's Backups card (manage rights). HassFleet then copies each new
-backup and keeps the newest 3 (Settings › Backups). Copies are stored in
-`/data/backups` of the manager, so give it room. Only people with manage
+backup and keeps the newest 3 (Settings › Backups). It always keeps the newest
+automatic backup too, as a fourth copy when needed, so that manual backups
+that hold less (Home Assistant only, or one app before an update) do not push
+out the last full one. *Like the automatic backups* counts as automatic.
+Copies are stored in `/data/backups` of the manager, so give it room. Only people with manage
 rights can download them. An encrypted backup stays encrypted: HassFleet
 cannot open it, so keep the instance's backup key.
 
@@ -212,6 +233,10 @@ turn on **Allow backup copies** in the HassFleet Connector app's
 configuration, or give the Docker connector `HASSFLEET_BACKUP_COPIES=true`.
 HassFleet cannot turn this on itself. Removing an instance deletes its
 copies.
+
+The details of each copy are in a `.json` file next to it. When that file is
+lost or cut off, HassFleet makes it anew from the copy at the next start and
+says so in Activity.
 
 HassFleet **checks** every copy after it is made and again each week: the file
 must be whole and unchanged, and everything the backup lists must be in it. A

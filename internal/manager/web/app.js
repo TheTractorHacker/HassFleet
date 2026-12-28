@@ -247,7 +247,10 @@ const RESTART = {
 };
 const RESTARTING = { core: "Restarting Home Assistant", safe_mode: "Restarting in safe mode", host: "Rebooting the machine" };
 const canReboot = (i) => i.status && ["Home Assistant OS", "Supervised"].includes(i.status.install_type);
-const canRestartNow = (i) => can(i, "update") && i.online && i.status && !i.restarting && !i.updating;
+// A backup waits or runs, or Home Assistant is busy with a backup or restore.
+const backupRunning = (i) => !!(i.backing_up || (i.status && i.status.backup.busy));
+const canRestartNow = (i) => can(i, "update") && i.online && i.status && !i.restarting && !i.updating && !backupRunning(i);
+const COPY_CUT = "HassFleet is copying a backup, which a restart cuts off.";
 
 // restartDialog asks what to restart. With one instance it restarts that
 // one; with more it asks which, and restarts them one after another.
@@ -266,7 +269,7 @@ function restartDialog(list) {
 
 function restartConfirm(i, kind) {
   const r = RESTART[kind];
-  const d = openDialog(`${esc(r.ok)} ${esc(i.name)}?`, `<p style="margin-top:0">${r.confirm}</p>`,
+  const d = openDialog(`${esc(r.ok)} ${esc(i.name)}?`, `<p style="margin-top:0">${r.confirm}</p>${i.copying ? `<p class="warn-text">${COPY_CUT}</p>` : ""}`,
     `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1">${esc(r.ok)}</button>`);
   d.el.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-r],[data-close]");
@@ -283,10 +286,10 @@ function restartConfirm(i, kind) {
 function restartPick(list, kind) {
   const r = RESTART[kind];
   const ok = (i) => canRestartNow(i) && (kind !== "host" || canReboot(i));
-  const why = (i) => !i.online ? "offline" : i.restarting ? "already restarting" : i.updating ? "updating" : kind === "host" && !canReboot(i) ? "cannot reboot from Home Assistant" : "";
+  const why = (i) => !i.online ? "offline" : i.restarting ? "already restarting" : i.updating ? "updating" : backupRunning(i) ? "busy with a backup" : kind === "host" && !canReboot(i) ? "cannot reboot from Home Assistant" : "";
   const d = openDialog(esc(r.title), `
     <p style="margin-top:0">${r.confirm} HassFleet does them <b>one at a time</b>: the next starts when the one before is back, and if one does not come back it stops.</p>
-    <div class="picks">${list.map((i) => `<label class="li short"><input type="checkbox" value="${esc(i.id)}" ${ok(i) ? "checked" : "disabled"}><span class="txt"><span class="t1" style="display:block">${esc(i.name)}</span>${ok(i) ? "" : `<span class="t2" style="display:block">${esc(why(i))}</span>`}</span></label>`).join("")}</div>`,
+    <div class="picks">${list.map((i) => `<label class="li short"><input type="checkbox" value="${esc(i.id)}" ${ok(i) ? "checked" : "disabled"}><span class="txt"><span class="t1" style="display:block">${esc(i.name)}</span>${ok(i) ? (i.copying ? `<span class="t2 warn-text" style="display:block">${COPY_CUT}</span>` : "") : `<span class="t2" style="display:block">${esc(why(i))}</span>`}</span></label>`).join("")}</div>`,
     `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1"></button>`);
   const go = d.actions.querySelector('[data-r="1"]');
   const sync = () => { const n = d.body.querySelectorAll("input:checked").length; go.disabled = !n; go.textContent = n > 1 ? `${r.ok} ${n} one by one` : `${r.ok}${n ? " 1" : ""}`; };
@@ -519,11 +522,14 @@ function copyCheck(c) {
 }
 
 // copiesDropped is how many copies go when each instance keeps a number of
-// them. Damaged copies do not count, like in splitCopies in backup.go.
+// them. Damaged copies do not count and the newest good automatic one is always
+// kept, like in splitCopies in backup.go.
 function copiesDropped(copies, keep) {
-  let good = 0, bad = 0, drop = 0;
+  let good = 0, bad = 0, drop = 0, auto = false;
   for (const c of copies) {
-    if (good >= keep || (c.problem && bad >= keep)) drop++;
+    const newestAuto = !auto && c.automatic && !c.problem;
+    auto = auto || newestAuto;
+    if (!newestAuto && (good >= keep || (c.problem && bad >= keep))) drop++;
     else if (c.problem) bad++;
     else good++;
   }
@@ -1457,7 +1463,7 @@ function updatesCard(i, titlePrefix) {
     head = items + `
     <div class="card-actions">
       <div class="switch-row"><button class="switch" role="switch" aria-checked="${S.backupFirst}" aria-label="Back up first" data-a="backup-toggle"></button><span>Back up first</span></div>
-      <div class="right"><button class="btn filled" data-a="install" data-id="${esc(i.id)}" ${n && i.online && !i.updating ? "" : "disabled"}>${i.updating ? "Updating…" : `Update selected (${n})`}</button></div>
+      <div class="right"><button class="btn filled" data-a="install" data-id="${esc(i.id)}" ${n && i.online && !i.updating && !i.restarting && !backupRunning(i) ? "" : "disabled"}>${i.updating ? "Updating…" : `Update selected (${n})`}</button></div>
     </div>`;
   }
   return `<section class="card wide"><h2>${title}</h2>${head}${block}</section>`;
@@ -1919,7 +1925,7 @@ function backupSettings(s) {
   const on = S.instances.filter((i) => i.copy_backups);
   const used = s.disk_total ? Math.round(((s.disk_total - s.disk_free) / s.disk_total) * 100) : null;
   return `<div class="content narrow"><form class="card" id="bk-form"><h2>Backups in HassFleet</h2><div class="card-content">
-      <div class="field"><label for="kc">Copies to keep per instance</label><input id="kc" type="number" min="1" max="50" value="${esc(s.keep_copies || 3)}"><span class="hint">When there are more, the oldest copy is removed. Lowering it removes the oldest copies right away.</span></div>
+      <div class="field"><label for="kc">Copies to keep per instance</label><input id="kc" type="number" min="1" max="50" value="${esc(s.keep_copies || 3)}"><span class="hint">When there are more, the oldest copy is removed; the newest automatic copy is always kept. Lowering it removes the oldest copies right away.</span></div>
     </div>
     <div class="kv">
       <div class="k">Stored</div><div>${s.copies ? `${s.copies} cop${s.copies === 1 ? "y" : "ies"} · ${sizeText(s.copies_size)}` : "No copies yet"}</div>
@@ -2708,7 +2714,7 @@ document.addEventListener("click", async (e) => {
       const names = inst.status.updates.filter((u) => ids.includes(u.entity_id)).map((u) => esc(u.title)).join(", ");
       const reboot = inst.status.updates.some((u) => ids.includes(u.entity_id) && (u.kind === "os" || u.kind === "core"));
       const ok = await confirmDialog(`Update ${inst.name}?`,
-        `${names}.${S.backupFirst ? " A backup is made first where possible." : ""}${reboot ? " Home Assistant restarts during this update." : ""}`, "Update");
+        `${names}.${S.backupFirst ? " A backup is made first where possible." : ""}${reboot ? " Home Assistant restarts during this update." : ""}${reboot && inst.copying ? ` ${COPY_CUT}` : ""}`, "Update");
       if (!ok) break;
       try { await api("POST", `/api/instances/${id}/install`, { entity_ids: ids, backup: S.backupFirst }); toast(`Updating ${inst.name}…`); }
       catch (err) { toast(err.message); }

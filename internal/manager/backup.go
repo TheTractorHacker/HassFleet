@@ -8,13 +8,16 @@ package manager
 // <data>/backups/<instance ID>/<backup ID>.tar with a .json next to it.
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -69,6 +72,54 @@ func (m *Manager) copyDir(id string) string {
 	return filepath.Join(m.cfg.DataDir, "backups", id)
 }
 
+// saveCopy writes the details of a copy next to it, whole or not at all.
+func saveCopy(dir string, c Copy) error {
+	raw, _ := json.MarshalIndent(c, "", "  ")
+	return writeFile(filepath.Join(dir, c.ID+".json"), raw)
+}
+
+// rebuildCopy makes the details of a copy anew from the file itself, for one
+// whose .json is lost or cut off. It is checked again, as its checksum is
+// lost too.
+func rebuildCopy(file, id string) (Copy, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return Copy{}, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return Copy{}, err
+	}
+	at := fi.ModTime().UTC()
+	c := Copy{ID: id, Date: at, Size: fi.Size(), CopiedAt: at}
+	tr := tar.NewReader(f)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return c, nil // the check says what is wrong with the file
+		}
+		if path.Clean(h.Name) != "backup.json" {
+			continue
+		}
+		var x struct {
+			Name      string    `json:"name"`
+			Date      time.Time `json:"date"`
+			Protected bool      `json:"protected"`
+			Extra     struct {
+				Automatic bool `json:"with_automatic_settings"`
+			} `json:"extra"`
+		}
+		if json.NewDecoder(io.LimitReader(tr, maxBackupJSON)).Decode(&x) == nil {
+			c.Name, c.Protected, c.Automatic = x.Name, x.Protected, x.Extra.Automatic
+			if !x.Date.IsZero() {
+				c.Date = x.Date.UTC()
+			}
+		}
+		return c, nil
+	}
+}
+
 // loadCopies reads the copies on disk; partial downloads are removed.
 func (m *Manager) loadCopies() {
 	m.copies = map[string][]Copy{}
@@ -80,21 +131,32 @@ func (m *Manager) loadCopies() {
 		files, _ := os.ReadDir(m.copyDir(d.Name()))
 		for _, f := range files {
 			p := filepath.Join(m.copyDir(d.Name()), f.Name())
-			if strings.HasSuffix(f.Name(), ".part") {
+			if strings.HasSuffix(f.Name(), ".part") || strings.HasSuffix(f.Name(), ".json.tmp") {
 				_ = os.Remove(p)
 				continue
 			}
-			if !strings.HasSuffix(f.Name(), ".json") {
+			id, isTar := strings.CutSuffix(f.Name(), ".tar")
+			if !isTar {
 				continue
 			}
-			raw, err := os.ReadFile(p)
 			var c Copy
+			raw, err := os.ReadFile(filepath.Join(m.copyDir(d.Name()), id+".json"))
 			if err != nil || json.Unmarshal(raw, &c) != nil {
-				continue
+				if !ha.ValidBackupRef(id, "backup.local") {
+					continue
+				}
+				if c, err = rebuildCopy(p, id); err != nil {
+					log.Printf("backup copy %s not read: %v", p, err)
+					continue
+				}
+				if err := saveCopy(m.copyDir(d.Name()), c); err != nil {
+					log.Printf("details of backup copy %s not saved: %v", p, err)
+				}
+				in, _, _ := m.findInstance(d.Name())
+				m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: d.Name(),
+					Text: "The details of a backup copy were lost; they are rebuilt from the file (" + c.Date.Format("2 Jan 2006 15:04") + ")"})
 			}
-			if _, err := os.Stat(strings.TrimSuffix(p, ".json") + ".tar"); err == nil {
-				m.copies[d.Name()] = append(m.copies[d.Name()], c)
-			}
+			m.copies[d.Name()] = append(m.copies[d.Name()], c)
 		}
 		sortCopies(m.copies[d.Name()])
 	}
@@ -226,17 +288,17 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 		_ = os.Remove(part)
 		return err
 	}
-	tar := filepath.Join(dir, b.ID+".tar")
-	if err := os.Rename(part, tar); err != nil {
+	file := filepath.Join(dir, b.ID+".tar")
+	if err := os.Rename(part, file); err != nil {
 		_ = os.Remove(part)
 		return err
 	}
 	c := Copy{ID: b.ID, Name: b.Name, Date: b.Date, Size: n, Protected: b.Protected, Automatic: b.Automatic, CopiedAt: time.Now().UTC()}
-	c.SHA256, c.Problem = copyProblem(checkBackupFile(tar))
+	c.SHA256, c.Problem = copyProblem(checkBackupFile(file))
 	c.CheckedAt = time.Now().UTC()
-	raw, _ := json.MarshalIndent(c, "", "  ")
-	if err := os.WriteFile(filepath.Join(dir, b.ID+".json"), raw, 0o600); err != nil {
-		_ = os.Remove(tar)
+	if err := saveCopy(dir, c); err != nil {
+		_ = os.Remove(file)
+		_ = os.Remove(filepath.Join(dir, b.ID+".json.tmp"))
 		return err
 	}
 	keep := m.keepCopies()
@@ -259,16 +321,22 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	return nil
 }
 
-// splitCopies returns the copies to keep and those to remove. A damaged copy
-// does not count, so it never pushes out one that still works.
+// splitCopies returns the copies to keep and those to remove, of a list with
+// the newest first. A damaged copy does not count, so it never pushes out one
+// that still works. The newest good automatic copy is always kept, also beyond
+// the number to keep: backups made in between, such as of Home Assistant only,
+// hold less and must not push out the last full one.
 func splitCopies(list []Copy, keep int) (kept, drop []Copy) {
 	good, bad := 0, 0
+	auto := false // the newest good automatic copy was seen
 	for _, c := range list {
 		n := &good
 		if c.Problem != "" {
 			n = &bad
 		}
-		if good >= keep || *n >= keep {
+		newestAuto := !auto && c.Automatic && c.Problem == ""
+		auto = auto || newestAuto
+		if !newestAuto && (good >= keep || *n >= keep) {
 			drop = append(drop, c)
 			continue
 		}
@@ -379,7 +447,7 @@ func (m *Manager) autoCopy(in Instance, l *live) {
 	b := *newest
 	// Not one that would be removed right away, because newer copies are kept
 	// of backups that are no longer on the instance.
-	list := append([]Copy{{ID: b.ID, Date: b.Date}}, m.copies[in.ID]...)
+	list := append([]Copy{{ID: b.ID, Date: b.Date, Automatic: b.Automatic}}, m.copies[in.ID]...)
 	sortCopies(list)
 	if _, drop := splitCopies(list, m.keepCopies()); slices.ContainsFunc(drop, func(c Copy) bool { return c.ID == b.ID }) {
 		return
@@ -428,7 +496,7 @@ func canBackup(in Instance, l *live, kind string) string {
 		return in.Name + " is already making a backup"
 	case !l.restartAt.IsZero() || l.restartQueued:
 		return in.Name + " is restarting"
-	case !l.updating.IsZero():
+	case !l.updating.IsZero() || l.installing > 0:
 		return in.Name + " is updating"
 	}
 	return ""
@@ -472,6 +540,9 @@ func (m *Manager) runBackup(in Instance, kind string, copyIt bool) bool {
 		}
 	}
 	if err != nil {
+		// Read while the backup still counts as running, so that refresh
+		// does not report this failure a second time.
+		m.refresh(in.ID)
 		m.mu.Lock()
 		l.backupKind, l.backupAt, l.backupCopy = "", time.Time{}, false
 		m.mu.Unlock()
@@ -649,6 +720,11 @@ func (m *Manager) apiDownloadCopy(w http.ResponseWriter, r *http.Request) {
 	name := fmt.Sprintf("%s_%s_%s.tar", fileSafe(in.Name), c.Date.Format("2006-01-02_1504"), c.ID)
 	w.Header().Set("Content-Type", "application/x-tar")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	// The server's WriteTimeout is far too short to send a large backup. It
+	// may take as long to send as to make the copy.
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(copyWait)); err != nil {
+		log.Printf("download of a backup copy keeps the short time limit: %v", err)
+	}
 	http.ServeContent(w, r, name, c.CopiedAt, f)
 }
 

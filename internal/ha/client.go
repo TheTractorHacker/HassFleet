@@ -103,15 +103,19 @@ type BackupInfo struct {
 
 // Status is everything the dashboard shows for one instance.
 type Status struct {
-	Version      string     `json:"version"`
-	LocationName string     `json:"location_name"`
-	InstallType  string     `json:"install_type"`
-	Machine      string     `json:"machine,omitempty"`
-	Updates      []Update   `json:"updates"`
-	Issues       []Issue    `json:"issues"`
-	Backup       BackupInfo `json:"backup"`
-	CheckedAt    time.Time  `json:"checked_at"`
-	Warnings     []string   `json:"warnings,omitempty"`
+	Version      string   `json:"version"`
+	LocationName string   `json:"location_name"`
+	InstallType  string   `json:"install_type"`
+	Machine      string   `json:"machine,omitempty"`
+	Updates      []Update `json:"updates"`
+	// Update entities that are off: up to date, or the version was skipped.
+	// One that is neither here nor in Updates is unavailable or not loaded
+	// yet. Nil from older connectors, so it is sent also when empty.
+	UpdatesOff []string   `json:"updates_off"`
+	Issues     []Issue    `json:"issues"`
+	Backup     BackupInfo `json:"backup"`
+	CheckedAt  time.Time  `json:"checked_at"`
+	Warnings   []string   `json:"warnings,omitempty"`
 
 	// Details for the instance page. Older connectors leave them empty.
 	ExternalURL       string    `json:"external_url,omitempty"`
@@ -349,7 +353,7 @@ func (c *Client) CheckUpdates(ctx context.Context) error {
 
 // Status gathers the full status of the instance.
 func (c *Client) Status(ctx context.Context) (*Status, error) {
-	st := &Status{CheckedAt: time.Now().UTC(), Updates: []Update{}, Issues: []Issue{}}
+	st := &Status{CheckedAt: time.Now().UTC(), Updates: []Update{}, UpdatesOff: []string{}, Issues: []Issue{}}
 
 	var cfg struct {
 		Version      string   `json:"version"`
@@ -397,6 +401,9 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 			hasSupervisor = true
 		}
 		if s.State != "on" {
+			if s.State == "off" {
+				st.UpdatesOff = append(st.UpdatesOff, s.EntityID)
+			}
 			continue
 		}
 		feat := 0
