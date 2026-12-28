@@ -59,6 +59,25 @@ func (p *pendingConns) add(source string, close func()) (done func(), ok bool) {
 		p.log("too many connections signing in at once, closing one from " + source)
 		return nil, false
 	}
+	return p.insert(source, close), true
+}
+
+// hold counts a connection toward the total only, not against its source.
+func (p *pendingConns) hold(source string, close func()) (done func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.insert(source, close)
+}
+
+// note logs like the refusals, at most once a minute.
+func (p *pendingConns) note(text string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.log(text)
+}
+
+// insert puts a connection on the list. Call with p.mu held.
+func (p *pendingConns) insert(source string, close func()) (done func()) {
 	if p.total >= maxPending {
 		p.evict()
 	}
@@ -73,7 +92,7 @@ func (p *pendingConns) add(source string, close func()) (done func(), ok bool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.remove(source, c)
-	}, true
+	}
 }
 
 // evict closes the oldest connection of the source with the most; among

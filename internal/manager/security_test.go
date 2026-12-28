@@ -428,7 +428,7 @@ func TestTrustedProxies(t *testing.T) {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	list, err := parseProxies("10.0.0.1, 172.16.0.0/12 fd00::1")
+	list, err := parseProxies("test", "10.0.0.1, 172.16.0.0/12 fd00::1")
 	if err != nil || len(list) != 3 {
 		t.Fatalf("parse: %v %v", list, err)
 	}

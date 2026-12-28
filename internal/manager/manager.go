@@ -38,6 +38,9 @@ type Config struct {
 	// TrustedProxies lists reverse proxies whose X-Forwarded-For is believed:
 	// addresses and networks, separated by commas. Empty: none.
 	TrustedProxies string
+	// ProxyProtocolFrom lists TCP proxies in front of the connector port that
+	// send the PROXY protocol, written like TrustedProxies. See proxyproto.go.
+	ProxyProtocolFrom string
 }
 
 // live is what the manager knows right now about one instance.
@@ -227,12 +230,13 @@ type identity struct {
 
 // Manager ties everything together.
 type Manager struct {
-	cfg      Config
-	proxies  []netip.Prefix // see proxy.go
-	store    *Store
-	identity atomic.Pointer[identity]
-	history  *history
-	opener   *opener
+	cfg           Config
+	proxies       []netip.Prefix // see proxy.go
+	proxyProtocol []netip.Prefix // see proxyproto.go
+	store         *Store
+	identity      atomic.Pointer[identity]
+	history       *history
+	opener        *opener
 
 	started     time.Time
 	lastSample  time.Time // when online time was last counted; watchOffline only
@@ -257,7 +261,11 @@ type Manager struct {
 
 // New opens the data directory and prepares the manager.
 func New(cfg Config) (*Manager, error) {
-	proxies, err := parseProxies(cfg.TrustedProxies)
+	proxies, err := parseProxies("trusted proxies", cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+	proxyProtocol, err := parseProxies("PROXY protocol", cfg.ProxyProtocolFrom)
 	if err != nil {
 		return nil, err
 	}
@@ -272,12 +280,15 @@ func New(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{cfg: cfg, proxies: proxies, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(),
+	m := &Manager{cfg: cfg, proxies: proxies, proxyProtocol: proxyProtocol, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(),
 		history: openHistory(filepath.Join(cfg.DataDir, fileHistory))}
 	m.opener = m.newOpener()
 	m.identity.Store(&identity{cert, fp})
 	if len(proxies) > 0 {
 		log.Printf("trusting X-Forwarded-For from %v", proxies)
+	}
+	if len(proxyProtocol) > 0 {
+		log.Printf("expecting the PROXY protocol on the connector port from %v", proxyProtocol)
 	}
 	m.loadEvents()
 	m.loadCopies()
@@ -382,7 +393,7 @@ func (m *Manager) getLive(id string) *live {
 // ---- control port -------------------------------------------------------
 
 func (m *Manager) serveControl() error {
-	ln, err := tls.Listen("tcp", m.cfg.ControlAddr, m.controlTLS())
+	ln, err := net.Listen("tcp", m.cfg.ControlAddr)
 	if err != nil {
 		return err
 	}
@@ -396,19 +407,29 @@ func (m *Manager) controlTLS() *tls.Config {
 	}
 }
 
-// serveControlOn accepts connectors on an existing TLS listener.
+// serveControlOn accepts connectors on a plain TCP listener; the TLS starts
+// here, after the header of a proxy when one is expected.
 func (m *Manager) serveControlOn(ln net.Listener) error {
+	config := m.controlTLS()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return err
 		}
-		done, ok := m.strangers.add(sourceOf(conn.RemoteAddr().String()), func() { conn.Close() })
+		peer := conn.RemoteAddr().String()
+		closeConn := func() { conn.Close() }
+		if m.sendsProxyHeader(peer) {
+			// Not limited by address yet: all connectors behind the proxy
+			// arrive under this one.
+			go m.handleProxied(conn, config, m.strangers.hold("proxy "+sourceOf(peer), closeConn))
+			continue
+		}
+		done, ok := m.strangers.add(sourceOf(peer), closeConn)
 		if !ok {
 			conn.Close()
 			continue
 		}
-		go m.handleConnector(conn, done)
+		go m.handleConnector(tls.Server(conn, config), done)
 	}
 }
 
@@ -427,6 +448,9 @@ func (m *Manager) handleConnector(raw net.Conn, settled func()) {
 	stream, err := sess.Accept()
 	if err != nil {
 		sess.Close()
+		if unexpectedProxyHeader(raw) {
+			m.strangers.note("a connection from " + remote + " starts with a PROXY header: if that is your proxy, put its address in HASSFLEET_PROXY_PROTOCOL_FROM")
+		}
 		return
 	}
 	var hello proto.Hello

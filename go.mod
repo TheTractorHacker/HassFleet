@@ -1,12 +1,13 @@
 module github.com/TheTractorHacker/HassFleet
 
-go 1.26.0
+go 1.26.9
 
 require (
 	github.com/fxamacker/cbor/v2 v2.9.4
 	github.com/go-webauthn/webauthn v0.18.2
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/yamux v0.1.2
+	github.com/pires/go-proxyproto v0.16.0
 	golang.org/x/crypto v0.61.0
 	golang.org/x/sys v0.51.0
 	rsc.io/qr v0.2.0

@@ -2,10 +2,10 @@ package manager
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -22,11 +22,17 @@ import (
 
 func newTestManager(t *testing.T) *Manager {
 	t.Helper()
-	m, err := New(Config{DataDir: t.TempDir(), Version: "test"})
+	return newTestManagerWith(t, Config{})
+}
+
+func newTestManagerWith(t *testing.T, cfg Config) *Manager {
+	t.Helper()
+	cfg.DataDir, cfg.Version = t.TempDir(), "test"
+	m, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", m.controlTLS())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
