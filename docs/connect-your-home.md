@@ -52,9 +52,9 @@ How far that promise reaches depends on how you connect:
 
 - **With the connector**, a small program on your side only answers that fixed
   list of requests (plus [opening](#opening-your-home-assistant-through-hassfleet),
-  if you allow it). Your Home Assistant token stays on your machine. This is
-  true of the connector built from the unchanged HassFleet source code. If the
-  owner builds it and sends it to you, you are trusting that too.
+  if you allow it). No token leaves your machine. The owner publishes the
+  connector from their own copy of HassFleet, whose source you cannot read, so
+  you are trusting that too.
 - **With a direct connection**, you give the owner a token. A token works like
   a password: whoever holds it can do everything your Home Assistant user can
   do, including controlling devices and changing settings. HassFleet itself
@@ -64,31 +64,44 @@ In both cases you are trusting the owner. Ask them who else has access.
 
 ## Choose how to connect
 
-| | Docker connector | Direct connection |
-|---|---|---|
-| What you do | Run one extra container next to Home Assistant | Give the owner your address and a token |
-| Your token | Stays on your machine | Stored (encrypted) in their HassFleet |
-| Open port at your home | Not needed | HassFleet must be able to reach your Home Assistant |
-| Backup copies | Only if you switch them on | The owner can switch them on without asking you |
+| | Connector app | Docker connector | Direct connection |
+|---|---|---|---|
+| For | Home Assistant OS, Supervised | Home Assistant Container | Any Home Assistant the owner can reach |
+| What you do | Install one app | Run one extra container | Give the owner your address and a token |
+| Token | None needed | You create one; it stays on your machine | Stored (encrypted) in their HassFleet |
+| Open port at your home | Not needed | Not needed | HassFleet must be able to reach your Home Assistant |
+| Backup copies | Only if you switch them on | Only if you switch them on | The owner can switch them on without asking you |
 
-Use the **Docker connector** if you run Home Assistant as a Docker container
-(Home Assistant Container) and can run one more container.
+Use a **direct connection** only if the owner can already reach your Home
+Assistant, for example because you are on the same network or you use Home
+Assistant Cloud (Nabu Casa). A connection through Home Assistant Cloud was not
+tried as part of this guide.
 
-Use a **direct connection** if the owner can already reach your Home Assistant,
-for example because you are on the same network or you use Home Assistant Cloud
-(Nabu Casa). A connection through Home Assistant Cloud was not tried as part of
-this guide.
+## The connector app (Home Assistant OS or Supervised)
 
-**Home Assistant OS or Supervised:** HassFleet has a "Home Assistant app" way
-of connecting, but it cannot be installed at the moment. No ready-made images
-are published and the HassFleet project is private. That leaves a direct
-connection. Neither was tried on Home Assistant OS or Supervised.
+The app had not been tried on Home Assistant OS or Supervised when this guide
+was written.
+
+1. The owner clicks **Add instance**, types a name, chooses **Home Assistant
+   app** and clicks **Next**, then sends you the connection key (it starts with
+   `hfk1_`). The key works once and expires after 7 days. The owner keeps that
+   window open until you have connected.
+2. In your Home Assistant, go to **Settings › Apps › Install app**, open the ⋮
+   menu, choose **Repositories** and add
+   `https://github.com/TheTractorHacker/hassfleet-addons`.
+3. Install **HassFleet Connector**.
+4. Open its **Configuration** tab, paste the key into **Connection key**, save,
+   and start the app.
+5. The app's **Log** tab says `connected to manager at` when it works.
+
+Backup copies and opening through HassFleet are switches in the same
+**Configuration** tab, both off. Restart the app after changing one.
 
 ## Create a long-lived access token
 
-Both ways need a token. Use a Home Assistant user that is an
-**administrator**. Without that, HassFleet cannot read Repairs and the log, and
-it refuses the token of a non-administrator for a direct connection.
+The Docker connector and a direct connection need a token; the app does not.
+Use a Home Assistant user that is an **administrator**. Without that,
+HassFleet cannot read Repairs and the log, and it refuses the token of a non-administrator for a direct connection.
 
 1. Sign in to your Home Assistant as an administrator.
 2. Open your profile (your name, at the bottom of the menu).
@@ -127,46 +140,7 @@ able to reach their address on TCP port 7443 (unless they changed the port).
 This was tried with the connector, HassFleet and Home Assistant Container on
 one Docker network. A connection over the internet was not tried.
 
-### Step 1: get the connector image onto your machine
-
-The HassFleet screen shows an image called
-`ghcr.io/thetractorhacker/hassfleet-connector:latest`. **That image does not
-exist.** The image has to be built from the HassFleet source code, which is
-private. In most cases the owner builds it and sends it to you.
-
-**The owner builds it** (in a copy of the HassFleet source code):
-
-```sh
-docker build --target connector --build-arg VERSION=0.13.0 -t hassfleet-connector .
-```
-
-An image built this way only runs on the same type of processor. Run `uname -m`
-on both machines; the answers must be the same. If they differ, build it on
-your machine instead (this needs access to the source code).
-
-Then the owner gets it to you in one of these ways (standard Docker commands,
-not tried as part of this guide):
-
-- If the owner can log in to your machine with SSH, replace `HOST` with your
-  machine:
-
-  ```sh
-  docker save hassfleet-connector | ssh HOST docker load
-  ```
-
-- Or as a file. The owner runs:
-
-  ```sh
-  docker save hassfleet-connector | gzip > hassfleet-connector.tar.gz
-  ```
-
-  Send the file to your machine, and there run:
-
-  ```sh
-  docker load -i hassfleet-connector.tar.gz
-  ```
-
-### Step 2: get your connection key
+### Step 1: get your connection key
 
 1. The owner clicks **Add instance**, types a name, chooses **Docker
    container** and clicks **Next**.
@@ -177,15 +151,15 @@ The key works once and expires after 7 days.
 
 **The owner must keep that window open until your connector has connected.**
 Choosing **Cancel** or closing the window earlier removes the new instance, and
-the key stops working. If you are not ready to do step 3 right away, the owner
+the key stops working. If you are not ready to do step 2 right away, the owner
 can reload the web page instead: your instance then stays in the list as
 **Waiting for connector**.
 
 ![The Add instance screen with the connector's Compose example](images/add-docker.png)
 
-*What the owner sees. The image line must be changed as described below.*
+*What the owner sees.*
 
-### Step 3: start the connector
+### Step 2: start the connector
 
 1. Make a new, empty folder, for example `hassfleet-connector-setup`.
 2. In it, make a file called `compose.yaml` with this content:
@@ -193,7 +167,7 @@ can reload the web page instead: your instance then stays in the list as
    ```yaml
    services:
      hassfleet-connector:
-       image: hassfleet-connector
+       image: ghcr.io/thetractorhacker/hassfleet-connector:latest
        restart: unless-stopped
        environment:
          HASSFLEET_KEY: "hfk1_paste-the-connection-key-here"
@@ -203,8 +177,8 @@ can reload the web page instead: your instance then stays in the list as
          - ./hassfleet-connector:/data
    ```
 
-   This is the example HassFleet shows, with one change: the `image:` line uses
-   the image you loaded in step 1.
+   This is the example HassFleet shows. Docker downloads the image by itself,
+   for Intel/AMD and 64-bit ARM machines.
 3. Fill in the three values:
    - `HASSFLEET_KEY`: the connection key from the owner.
    - `HA_URL`: the address of your Home Assistant as seen from this machine.
@@ -236,8 +210,8 @@ Keep `HASSFLEET_KEY` in the file after connecting. The connector reads it at
 every start. Keep the `hassfleet-connector` folder too: it holds the
 connector's own sign-in. Both the file and the folder are private.
 
-When the owner updates HassFleet, ask for the matching new connector image,
-load it as in step 1, and run `docker compose up -d` again.
+When the owner updates HassFleet, run `docker compose pull` and then
+`docker compose up -d`.
 
 ## Backup copies
 
@@ -246,8 +220,9 @@ passwords. HassFleet cannot open an encrypted backup. A backup that is not
 encrypted can be read by whoever has the file. In HassFleet, each copy is
 marked **encrypted** or **not encrypted**.
 
-With the connector, no copies can be made until you allow it. Add this line
-under `environment:`:
+With the connector, no copies can be made until you allow it. App: switch on
+**Allow backup copies** in its **Configuration** tab and restart it. Docker: add
+this line under `environment:`:
 
 ```yaml
       HASSFLEET_BACKUP_COPIES: "true"
@@ -272,8 +247,9 @@ Assistant in their browser through HassFleet, even if it cannot be reached from
 outside. They still have to sign in to your Home Assistant. It only works with
 a connector. This feature was not tried as part of this guide.
 
-It is off until you allow it. Add this line under `environment:` and run
-`docker compose up -d`:
+It is off until you allow it. App: switch on **Allow opening from HassFleet** in
+its **Configuration** tab and restart it. Docker: add this line under
+`environment:` and run `docker compose up -d`:
 
 ```yaml
       HASSFLEET_ALLOW_OPENING: "true"
@@ -293,6 +269,12 @@ To turn it off, remove the line and run `docker compose up -d` again.
 ## Disconnect and revoke the token
 
 You can do this yourself at any time.
+
+### Connector app
+
+1. Stop and uninstall **HassFleet Connector** under **Settings › Apps**. You can
+   also remove the repository there.
+2. Ask the owner to remove your instance (⋮ menu, **Remove**).
 
 ### Docker connector
 
@@ -330,7 +312,11 @@ its earlier entries.
 
 ## Troubleshooting
 
-Look at the log first:
+Connector app: read its **Log** tab. Where the table says to change
+`HASSFLEET_KEY` or another setting, use the app's **Configuration** tab and
+restart the app.
+
+Docker connector: look at the log first:
 
 ```sh
 docker compose logs hassfleet-connector
@@ -338,7 +324,7 @@ docker compose logs hassfleet-connector
 
 | The log or screen says | What it means and what to do |
 |---|---|
-| Docker says it cannot pull `hassfleet-connector` | The image is not on this machine. Do step 1. |
+| Docker says it cannot pull the image | Check the `image:` line, and that the machine can reach `ghcr.io`. |
 | `no connection key: paste the key from HassFleet's Add instance wizard into the app configuration (or set HASSFLEET_KEY)` | `HASSFLEET_KEY` is empty or missing. |
 | `not a HassFleet connection key (it should start with hfk1_)` | The wrong text was pasted as the key. |
 | `connection key is damaged; copy it again` or `connection key is incomplete; copy it again` | Part of the key is missing. Copy the whole key again. |
@@ -348,7 +334,7 @@ docker compose logs hassfleet-connector
 | `disconnected:` followed by `connection refused`, `i/o timeout` or `no such host` | Your machine cannot reach HassFleet. Ask the owner to check the address and port 7443. The connector keeps trying by itself. |
 | `disconnected: manager certificate does not match the connection key` | The address leads to a different HassFleet than the one that made your key. Ask the owner to check the address or make a new key. |
 | `disconnected: no answer from the manager (its log may say why)` | Ask the owner to look at the HassFleet log. |
-| `disconnected: connector and manager versions do not match; update both` | Ask the owner for the matching connector image. |
+| `disconnected: connector and manager versions do not match; update both` | Update the connector (app update, or `docker compose pull`), and tell the owner. |
 | `connection key rejected` with `this connection key was already used or has expired` | Ask for a new key. In HassFleet: ⋮ menu, **New connection key**. |
 | `connection key rejected` with `wrong connection key` | Copy the key again, or ask for a new one. |
 | `connection key rejected` with `whoever made this connection key may no longer connect this instance; make a new one` | The person who made the key lost that right. Ask the owner for a new key. |

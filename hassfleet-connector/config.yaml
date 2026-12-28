@@ -2,7 +2,7 @@ name: HassFleet Connector
 version: "0.13.0"
 slug: hassfleet_connector
 description: Connects this Home Assistant to your HassFleet manager. Outbound only, no port forwarding.
-url: https://github.com/TheTractorHacker/HassFleet
+url: https://github.com/TheTractorHacker/hassfleet-addons
 image: ghcr.io/thetractorhacker/hassfleet-connector
 arch:
   - aarch64

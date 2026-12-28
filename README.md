@@ -17,14 +17,19 @@ the manager needs one reachable port.
 
 ## Install the manager
 
-Pick one.
-
-**Docker Compose**
+**Docker Compose**, built from the source. The manager image is not public:
+only the connector's is.
 
 ```yaml
 services:
   hassfleet:
-    image: ghcr.io/thetractorhacker/hassfleet:latest
+    build:
+      context: ./HassFleet   # a clone of this repository
+      target: manager
+      args:
+        VERSION: "0.13.0"
+    image: hassfleet:local
+    container_name: hassfleet
     restart: unless-stopped
     ports:
       - "8080:8080"   # dashboard (keep on your LAN or behind a reverse proxy)
@@ -33,19 +38,15 @@ services:
       - TZ=Europe/Amsterdam   # your time zone, for the days in Trends
       # - HASSFLEET_TRUSTED_PROXIES=192.168.1.5   # your reverse proxy, see below
     volumes:
-      - ./hassfleet:/data
+      - ./hassfleet-data:/data
 ```
-
-**As an app on one main Home Assistant**: add this repository to the app
-store (Settings › Apps › App store › ⋮ › Repositories, add
-`https://github.com/TheTractorHacker/HassFleet`) and install **HassFleet**.
 
 Open the dashboard and follow the guided setup: create the admin account, set
 up two-factor sign-in, set the address connectors use, and add your first
 instance.
 
 Creating the account needs the **setup code** that HassFleet prints in its log
-at start (the app's **Log** tab, or `docker logs hassfleet`), so nobody else on
+at start (`docker logs hassfleet`), so nobody else on
 the network can claim a fresh install first.
 
 ### Behind a reverse proxy
@@ -53,8 +54,7 @@ the network can claim a fresh install first.
 Behind a reverse proxy every request comes from the proxy's address, so
 everyone shares one sign-in limit (one person's wrong passwords lock the
 others out) and the activity log shows the proxy. Tell HassFleet which
-addresses are your proxy's: `HASSFLEET_TRUSTED_PROXIES`, or **Trusted reverse
-proxies** (`trusted_proxies`) in the app's configuration. It takes IP
+addresses are your proxy's with `HASSFLEET_TRUSTED_PROXIES`. It takes IP
 addresses and networks, separated by commas, such as
 `192.168.1.5, 172.18.0.5`. To find the address, sign in through the proxy and
 look at your sign-in in Activity. HassFleet then takes each person's address from
@@ -327,6 +327,24 @@ Signing in:
   nobody outside can push out the rest. The page shows the newest 200. If
   `events.json` cannot be read at start, it is kept as
   `events.json.damaged-<time>`.
+
+## Releasing
+
+The connector is public, the source is not. Home Assistant installs it from
+[hassfleet-addons](https://github.com/TheTractorHacker/hassfleet-addons), which
+holds only the app's settings and texts.
+
+1. Set the new version in both `config.yaml` files and add it to `CHANGELOG.md`
+   and `internal/manager/web/release.js`.
+2. Tag the merged commit and push that one tag, such as
+   `git push origin v0.14.0` (never `--tags`). The Release workflow builds the
+   images.
+3. The first time only: create the empty public repository
+   (`gh repo create TheTractorHacker/hassfleet-addons --public`) and open the `hassfleet-connector` package on GitHub,
+   **Package settings** › **Change visibility** › **Public**. This cannot be
+   undone. Leave the `hassfleet` package private.
+4. Run `tools/publish-addons.sh`. It refuses when the image cannot be pulled
+   without signing in.
 
 ## Development
 

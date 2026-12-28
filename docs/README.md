@@ -9,7 +9,7 @@
 The [project README](../README.md) describes HassFleet's features and
 security.
 
-**Ready-made images are not published yet.** The `image:` lines in the project
-README and in the dashboard's connector instructions do not work as written,
-and the Home Assistant app cannot be installed. The Docker images have to be
-built from the source code.
+The **connector** is public: the app for Home Assistant OS comes from
+[hassfleet-addons](https://github.com/TheTractorHacker/hassfleet-addons), and
+the Docker image is `ghcr.io/thetractorhacker/hassfleet-connector`. HassFleet
+itself is not published; it is built from the source code.
