@@ -385,7 +385,8 @@ func (m *Manager) checkWeekly(now time.Time) {
 		m.addEvent(Event{Level: "warning", Text: "Weekly summary not sent through " + strings.Join(failed, "; ")})
 	}
 	if sent {
-		_ = m.store.Update(func(d *Data) error { d.notify().Weekly.LastSent = now.UTC(); return nil })
+		// Kept even when it cannot be saved, or it would be sent over and over.
+		_ = m.store.UpdateKeep(func(d *Data) error { d.notify().Weekly.LastSent = now.UTC(); return nil })
 		m.addEvent(Event{Level: "info", Text: "Weekly summary sent"})
 	}
 }

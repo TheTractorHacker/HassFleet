@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +35,9 @@ type Config struct {
 	HTTPAddr    string // dashboard, e.g. :8080
 	ControlAddr string // connectors, e.g. :7443
 	Version     string
+	// TrustedProxies lists reverse proxies whose X-Forwarded-For is believed:
+	// addresses and networks, separated by commas. Empty: none.
+	TrustedProxies string
 }
 
 // live is what the manager knows right now about one instance.
@@ -52,6 +57,13 @@ type live struct {
 	updating  time.Time
 	updFrom   map[string]ha.Update
 	updChecks int
+	// Updates being asked for, not yet marked as running.
+	installing int
+
+	// The last status that listed the backups and when it was read, for the
+	// backup alerts.
+	backupStatus *ha.Status
+	backupRead   time.Time
 
 	// For notifications: since when it is offline, and whether that was told.
 	offlineSince    time.Time
@@ -99,6 +111,10 @@ func (l *live) updateProgress(st *ha.Status, now time.Time) (done bool, updated,
 	for id, from := range l.updFrom {
 		u, listed := cur[id]
 		switch {
+		case !listed && st.UpdatesOff != nil && !slices.Contains(st.UpdatesOff, id):
+			// Unavailable or not loaded yet, such as a device that
+			// reboots: wait until it is back.
+			busy = true
 		case !listed || u.Installed != from.Installed:
 			updated = append(updated, strings.TrimSpace(from.Title+" "+from.Latest))
 		case u.InProgress:
@@ -159,6 +175,43 @@ type Event struct {
 	IP       string    `json:"ip,omitempty"`
 	// Kind marks events that can be sent as a notification (see notify.go).
 	Kind string `json:"kind,omitempty"`
+	// Unauth marks what someone who was not signed in caused.
+	Unauth bool `json:"unauth,omitempty"`
+}
+
+// The activity log keeps three sorts of events apart, so that one cannot
+// push out another: what strangers caused, what signed-in people did (the
+// audit trail) and what happened by itself.
+const (
+	keepUnauth = 100
+	keepAudit  = 2000
+	keepSystem = 500
+)
+
+// keep is how many events of e's sort are kept. It also tells the sorts apart,
+// so the three numbers must differ.
+func (e Event) keep() int {
+	switch {
+	case e.Unauth:
+		return keepUnauth
+	case e.User != "":
+		return keepAudit
+	}
+	return keepSystem
+}
+
+// trimEvents removes the oldest event of the sort that was just added to,
+// when there are too many of it.
+func trimEvents(list []Event) []Event {
+	keep, n := list[len(list)-1].keep(), 0
+	for i := len(list) - 1; i >= 0; i-- {
+		if list[i].keep() == keep {
+			if n++; n > keep {
+				return slices.Delete(list, i, i+1)
+			}
+		}
+	}
+	return list
 }
 
 // identity is the certificate of the control port, which connectors pin by
@@ -171,6 +224,7 @@ type identity struct {
 // Manager ties everything together.
 type Manager struct {
 	cfg      Config
+	proxies  []netip.Prefix // see proxy.go
 	store    *Store
 	identity atomic.Pointer[identity]
 	history  *history
@@ -185,6 +239,12 @@ type Manager struct {
 	events []Event
 	copies map[string][]Copy // backup copies per instance, newest first
 
+	eventsMu  sync.Mutex   // held while events.json is written; taken before mu
+	strangers pendingConns // connections to the control port not signed in yet
+	refusals  refusalLog   // which refused connectors were listed lately
+	// wrongCodes: whose wrong two-factor codes are in the audit trail already.
+	wrongCodes refusalLog
+
 	sessions  *sessions
 	notifier  notifier
 	setupCode string // printed in the log until the first account exists
@@ -193,6 +253,10 @@ type Manager struct {
 
 // New opens the data directory and prepares the manager.
 func New(cfg Config) (*Manager, error) {
+	proxies, err := parseProxies(cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -204,13 +268,14 @@ func New(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{cfg: cfg, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(),
+	m := &Manager{cfg: cfg, proxies: proxies, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(),
 		history: openHistory(filepath.Join(cfg.DataDir, fileHistory))}
 	m.opener = m.newOpener()
 	m.identity.Store(&identity{cert, fp})
-	if raw, err := os.ReadFile(filepath.Join(cfg.DataDir, "events.json")); err == nil {
-		_ = json.Unmarshal(raw, &m.events)
+	if len(proxies) > 0 {
+		log.Printf("trusting X-Forwarded-For from %v", proxies)
 	}
+	m.loadEvents()
 	m.loadCopies()
 	m.dummyHash, _ = bcrypt.GenerateFromPassword([]byte(randomToken(16)), bcryptCost)
 	noUsers := false
@@ -257,15 +322,48 @@ func (m *Manager) addEvent(e Event) {
 		text += " (by " + e.User + ")"
 	}
 	m.mu.Lock()
-	m.events = append(m.events, e)
-	if len(m.events) > 500 {
-		m.events = m.events[len(m.events)-500:]
-	}
-	raw, _ := json.Marshal(m.events)
+	m.events = trimEvents(append(m.events, e))
 	m.mu.Unlock()
-	_ = os.WriteFile(filepath.Join(m.cfg.DataDir, "events.json"), raw, 0o600)
+	m.saveEvents()
 	log.Printf("[%s] %s %s", level, instance, text)
 	m.queueNotify(e)
+}
+
+// writeEvents writes events.json; a variable so tests can slow it down.
+var writeEvents = writeFile
+
+// saveEvents writes the activity log. One at a time, each with what is
+// there by then, so an older list never replaces a newer one.
+func (m *Manager) saveEvents() {
+	m.eventsMu.Lock()
+	defer m.eventsMu.Unlock()
+	m.mu.Lock()
+	raw, _ := json.Marshal(m.events)
+	m.mu.Unlock()
+	if err := writeEvents(filepath.Join(m.cfg.DataDir, fileEvents), raw); err != nil {
+		log.Printf("activity log not saved: %v", err)
+	}
+}
+
+// loadEvents reads the activity log. A file that is damaged is kept aside,
+// so that the next event does not overwrite it.
+func (m *Manager) loadEvents() {
+	path := filepath.Join(m.cfg.DataDir, fileEvents)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("activity log not read: %v", err)
+		}
+		return
+	}
+	if err := json.Unmarshal(raw, &m.events); err != nil {
+		aside := path + ".damaged-" + time.Now().UTC().Format("20060102-150405")
+		if rerr := os.Rename(path, aside); rerr != nil {
+			log.Printf("damaged activity log not kept aside: %v", rerr)
+			return
+		}
+		m.event("warning", "", "The activity log was damaged and could not be read; it was kept as "+filepath.Base(aside))
+	}
 }
 
 func (m *Manager) getLive(id string) *live {
@@ -301,13 +399,22 @@ func (m *Manager) serveControlOn(ln net.Listener) error {
 		if err != nil {
 			return err
 		}
-		go m.handleConnector(conn)
+		done, ok := m.strangers.add(sourceOf(conn.RemoteAddr().String()), func() { conn.Close() })
+		if !ok {
+			conn.Close()
+			continue
+		}
+		go m.handleConnector(conn, done)
 	}
 }
 
-func (m *Manager) handleConnector(conn net.Conn) {
-	remote := conn.RemoteAddr().String()
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+// handleConnector serves one connection to the control port. settled is
+// called once it no longer counts as one that has not signed in.
+func (m *Manager) handleConnector(raw net.Conn, settled func()) {
+	defer settled()
+	remote := raw.RemoteAddr().String()
+	_ = raw.SetDeadline(time.Now().Add(20 * time.Second))
+	conn := &preAuthConn{Conn: raw, left: maxPreAuth}
 	sess, err := yamux.Server(conn, yamux.DefaultConfig())
 	if err != nil {
 		conn.Close()
@@ -319,20 +426,36 @@ func (m *Manager) handleConnector(conn net.Conn) {
 		return
 	}
 	var hello proto.Hello
-	if err := proto.Read(stream, &hello); err != nil {
+	if err := proto.ReadLimit(stream, &hello, proto.MaxHello); err != nil {
 		sess.Close()
 		return
 	}
-	welcome, name := m.authorize(hello)
+	welcome, name, err := m.authorize(hello)
+	if err != nil {
+		// Not the connector's fault. Without an answer every connector,
+		// old ones too, keeps what it has and tries again.
+		log.Printf("connector from %s could not be enrolled, saving failed: %v", remote, err)
+		sess.Close()
+		return
+	}
+	if welcome.OK {
+		conn.signedIn.Store(true)
+		settled() // no longer one to close when there are too many
+	}
 	_ = proto.Write(stream, welcome)
 	stream.Close()
 	if !welcome.OK {
-		m.event("warning", "", "Connector refused from "+remote+": "+welcome.Error)
+		text := "Connector refused from " + remote + ": " + welcome.Error
+		if m.refusals.list(hostOfAddr(remote), time.Now()) {
+			m.addEvent(Event{Level: "warning", Text: text, Unauth: true})
+		} else {
+			log.Print(text)
+		}
 		time.Sleep(100 * time.Millisecond)
 		sess.Close()
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
+	_ = raw.SetDeadline(time.Time{})
 
 	m.mu.Lock()
 	l := m.getLive(hello.InstanceID)
@@ -357,49 +480,69 @@ func (m *Manager) handleConnector(conn net.Conn) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) authorize(h proto.Hello) (proto.Welcome, string) {
+// authorize checks a connector's Hello. The error is set when the manager
+// itself failed, and the connector's key or token may well be good.
+func (m *Manager) authorize(h proto.Hello) (proto.Welcome, string, error) {
 	if h.Protocol != proto.ProtocolVersion {
-		return proto.Welcome{Error: "connector and manager versions do not match; update both"}, ""
+		return proto.Welcome{Error: "connector and manager versions do not match; update both", Reason: proto.ReasonVersion}, "", nil
 	}
 	var w proto.Welcome
 	var name string
+	if h.Code == "" {
+		// Reconnecting changes nothing, so it does not depend on being able
+		// to save.
+		m.store.View(func(d *Data) { w, name = admit(d, h) })
+		return w, name, nil
+	}
 	err := m.store.Update(func(d *Data) error {
-		in := d.instance(h.InstanceID)
-		if in == nil || in.Mode == "direct" {
-			return errors.New("unknown instance (was it removed?)")
-		}
-		name = in.Name
-		switch {
-		case h.Code != "":
-			if in.CodeHash == "" || time.Now().After(in.CodeExpires) {
-				return errors.New("this connection key was already used or has expired")
-			}
-			if subtle.ConstantTimeCompare([]byte(hashToken(h.Code)), []byte(in.CodeHash)) != 1 {
-				return errors.New("wrong connection key")
-			}
-			tok := randomToken(32)
-			in.TokenHash, in.CodeHash, in.Enrolled = hashToken(tok), "", true
-			if h.Mode == "app" || h.Mode == "docker" {
-				in.Mode = h.Mode
-			}
-			w.Token = tok
-		case h.Token != "":
-			if in.TokenHash == "" || subtle.ConstantTimeCompare([]byte(hashToken(h.Token)), []byte(in.TokenHash)) != 1 {
-				return errors.New("token revoked; create a new connection key")
-			}
-		default:
-			return errors.New("no credentials")
+		if w, name = admit(d, h); !w.OK {
+			return errRefused
 		}
 		return nil
 	})
-	if err != nil {
-		return proto.Welcome{Error: err.Error()}, name
+	if err != nil && !errors.Is(err, errRefused) {
+		return proto.Welcome{}, name, err
 	}
-	w.OK, w.Name = true, name
 	if w.Token != "" {
 		m.event("info", name, "Connector enrolled")
 	}
-	return w, name
+	return w, name, nil
+}
+
+var errRefused = errors.New("refused")
+
+// admit checks the code or token of a Hello. It changes d only to enroll a
+// connector that sent the right code.
+func admit(d *Data, h proto.Hello) (proto.Welcome, string) {
+	in := d.instance(h.InstanceID)
+	if in == nil || in.Mode == "direct" {
+		return proto.Welcome{Error: "unknown instance (was it removed?)", Reason: proto.ReasonRevoked}, ""
+	}
+	w := proto.Welcome{OK: true, Name: in.Name}
+	refuse := func(why, reason string) (proto.Welcome, string) {
+		return proto.Welcome{Error: why, Reason: reason}, in.Name
+	}
+	switch {
+	case h.Code != "":
+		if in.CodeHash == "" || time.Now().After(in.CodeExpires) {
+			return refuse("this connection key was already used or has expired", "")
+		}
+		if subtle.ConstantTimeCompare([]byte(hashToken(h.Code)), []byte(in.CodeHash)) != 1 {
+			return refuse("wrong connection key", "")
+		}
+		w.Token = randomToken(32)
+		in.TokenHash, in.CodeHash, in.Enrolled = hashToken(w.Token), "", true
+		if h.Mode == "app" || h.Mode == "docker" {
+			in.Mode = h.Mode
+		}
+	case h.Token != "":
+		if in.TokenHash == "" || subtle.ConstantTimeCompare([]byte(hashToken(h.Token)), []byte(in.TokenHash)) != 1 {
+			return refuse("token revoked; create a new connection key", proto.ReasonRevoked)
+		}
+	default:
+		return refuse("no credentials", "")
+	}
+	return w, in.Name
 }
 
 // call sends one request to a connected connector.
@@ -438,7 +581,7 @@ func (m *Manager) directClient(in Instance) (*ha.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ha.New(in.URL, tok), nil
+	return ha.NewDirect(in.URL, tok)
 }
 
 // ---- polling ------------------------------------------------------------
@@ -518,13 +661,22 @@ func (m *Manager) refresh(id string) {
 		if news := newUpdates(l.status, st); len(news) > 0 {
 			events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "New updates: " + strings.Join(news, ", "), Kind: kindUpdates})
 		}
-		if was, now, known := backupChange(l.status, st, backupDays, time.Now()); known && was != now {
+		if was, now, known := backupChange(l.backupStatus, st, backupDays, l.backupRead, time.Now()); known && was != now {
 			if now {
 				events = append(events, Event{Level: "warning", Instance: in.Name, InstID: id, Kind: kindBackup,
 					Text: fmt.Sprintf("No backup in the last %d days", backupDays)})
 			} else {
 				events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "A new backup was made", Kind: kindBackup})
 			}
+		}
+		// runBackup reports the failure of a backup HassFleet asked for. While
+		// it copies that backup, a failure is another one's.
+		making := !l.backupAt.IsZero() && l.copying == ""
+		if why := backupFailure(l.backupStatus, st); why != "" && !making {
+			events = append(events, Event{Level: "error", Instance: in.Name, InstID: id, Text: "Backup failed in Home Assistant: " + why, Kind: kindBackup})
+		}
+		if st.Backup.Available {
+			l.backupStatus, l.backupRead = st, time.Now()
 		}
 		events = append(events, healthChanges(l.status, st, in.Name, id)...)
 		l.status, l.lastOK, l.lastError = st, time.Now().UTC(), ""
@@ -553,6 +705,24 @@ func (m *Manager) refresh(id string) {
 	}
 }
 
+// canInstall says why updates cannot be started now, or "".
+// Call with m.mu held.
+func canInstall(in Instance, l *live) string {
+	switch {
+	case !l.restartAt.IsZero() || l.restartQueued:
+		return in.Name + " is restarting"
+	case l.backingUp():
+		return in.Name + " is busy with a backup or restore"
+	}
+	return ""
+}
+
+// backingUp tells whether a backup waits or runs, or Home Assistant itself
+// is busy with a backup or restore. Call with m.mu held.
+func (l *live) backingUp() bool {
+	return !l.backupAt.IsZero() || l.backupQueued || l.status != nil && l.status.Backup.Busy
+}
+
 // install starts updates on an instance and refreshes a few times after.
 func (m *Manager) install(id string, entityIDs []string, backup bool, by ...string) error {
 	var in Instance
@@ -568,6 +738,21 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	if len(entityIDs) == 0 {
 		return errors.New("select at least one update")
 	}
+	m.mu.Lock()
+	l := m.getLive(id)
+	why := canInstall(in, l)
+	if why == "" {
+		l.installing++ // so no restart or backup starts while this is asked
+	}
+	m.mu.Unlock()
+	if why != "" {
+		return errors.New(why)
+	}
+	defer func() {
+		m.mu.Lock()
+		l.installing--
+		m.mu.Unlock()
+	}()
 	if in.Mode == "direct" {
 		c, err := m.directClient(in)
 		if err != nil {
@@ -582,7 +767,6 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 		return err
 	}
 	m.mu.Lock()
-	l := m.getLive(id)
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}
 	for _, eid := range entityIDs {
 		from := ha.Update{EntityID: eid, Title: eid}

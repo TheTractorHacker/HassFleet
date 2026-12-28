@@ -12,10 +12,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -26,6 +28,10 @@ const (
 	featureInstall = 1
 	featureBackup  = 8
 )
+
+// maxResponse is the most read of one answer. A direct instance's address
+// can point at any server. A variable so tests can shorten it.
+var maxResponse int64 = 32 << 20
 
 // Client is a small Home Assistant API client.
 type Client struct {
@@ -38,6 +44,7 @@ type Client struct {
 
 	http    *http.Client
 	install *http.Client
+	direct  bool // made by NewDirect: errors leave out what was answered
 }
 
 // Update is one available update.
@@ -97,15 +104,19 @@ type BackupInfo struct {
 
 // Status is everything the dashboard shows for one instance.
 type Status struct {
-	Version      string     `json:"version"`
-	LocationName string     `json:"location_name"`
-	InstallType  string     `json:"install_type"`
-	Machine      string     `json:"machine,omitempty"`
-	Updates      []Update   `json:"updates"`
-	Issues       []Issue    `json:"issues"`
-	Backup       BackupInfo `json:"backup"`
-	CheckedAt    time.Time  `json:"checked_at"`
-	Warnings     []string   `json:"warnings,omitempty"`
+	Version      string   `json:"version"`
+	LocationName string   `json:"location_name"`
+	InstallType  string   `json:"install_type"`
+	Machine      string   `json:"machine,omitempty"`
+	Updates      []Update `json:"updates"`
+	// Update entities that are off: up to date, or the version was skipped.
+	// One that is neither here nor in Updates is unavailable or not loaded
+	// yet. Nil from older connectors, so it is sent also when empty.
+	UpdatesOff []string   `json:"updates_off"`
+	Issues     []Issue    `json:"issues"`
+	Backup     BackupInfo `json:"backup"`
+	CheckedAt  time.Time  `json:"checked_at"`
+	Warnings   []string   `json:"warnings,omitempty"`
 
 	// Details for the instance page. Older connectors leave them empty.
 	ExternalURL       string    `json:"external_url,omitempty"`
@@ -118,7 +129,7 @@ type Status struct {
 	Host              *HostInfo `json:"host,omitempty"`
 
 	// Integrations that failed to set up. Nil from older connectors.
-	FailedEntries []FailedEntry `json:"failed_entries,omitempty"`
+	FailedEntries []FailedEntry `json:"failed_entries,omitzero"`
 
 	// LogsRead is set when the system log was read for repairs, so an empty
 	// Logs list means "nothing logged" rather than "an older connector".
@@ -208,7 +219,7 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := hc.Do(req)
 	if err != nil {
-		return err
+		return c.hide(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -216,13 +227,18 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 	}
 	if resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s %s: %d %s", method, url, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return &StatusError{Method: method, URL: url, Status: resp.StatusCode, Body: c.said(method, url, resp.StatusCode, string(msg))}
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	lr := &io.LimitedReader{R: resp.Body, N: maxResponse + 1}
+	err = json.NewDecoder(lr).Decode(out)
+	if lr.N <= 0 {
+		return fmt.Errorf("%s %s: the answer is too large", method, url)
+	}
+	return c.hide(err)
 }
 
 type stateObj struct {
@@ -338,7 +354,7 @@ func (c *Client) CheckUpdates(ctx context.Context) error {
 
 // Status gathers the full status of the instance.
 func (c *Client) Status(ctx context.Context) (*Status, error) {
-	st := &Status{CheckedAt: time.Now().UTC(), Updates: []Update{}, Issues: []Issue{}}
+	st := &Status{CheckedAt: time.Now().UTC(), Updates: []Update{}, UpdatesOff: []string{}, Issues: []Issue{}}
 
 	var cfg struct {
 		Version      string   `json:"version"`
@@ -386,6 +402,9 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 			hasSupervisor = true
 		}
 		if s.State != "on" {
+			if s.State == "off" {
+				st.UpdatesOff = append(st.UpdatesOff, s.EntityID)
+			}
 			continue
 		}
 		feat := 0
@@ -507,15 +526,16 @@ func kindOrder(k string) int {
 }
 
 type wsConn struct {
-	c  *websocket.Conn
-	id int
+	c      *websocket.Conn
+	id     int
+	client *Client
 }
 
 func (w *wsConn) call(msg map[string]any, out any) error {
 	w.id++
 	msg["id"] = w.id
 	if err := w.c.WriteJSON(msg); err != nil {
-		return err
+		return w.client.hide(err)
 	}
 	for {
 		var resp struct {
@@ -529,21 +549,21 @@ func (w *wsConn) call(msg map[string]any, out any) error {
 			} `json:"error"`
 		}
 		if err := w.c.ReadJSON(&resp); err != nil {
-			return err
+			return w.client.hide(err)
 		}
 		if resp.ID != w.id || resp.Type != "result" {
 			continue
 		}
 		if !resp.Success {
 			if resp.Error != nil {
-				return fmt.Errorf("%s: %s", resp.Error.Code, resp.Error.Message)
+				return w.client.refused(resp.Error.Code, resp.Error.Message)
 			}
 			return errors.New("command failed")
 		}
 		if out == nil {
 			return nil
 		}
-		return json.Unmarshal(resp.Result, out)
+		return w.client.hide(json.Unmarshal(resp.Result, out))
 	}
 }
 
@@ -551,8 +571,9 @@ func (c *Client) dialWS(ctx context.Context) (*wsConn, error) {
 	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	conn, _, err := d.DialContext(ctx, c.WSURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, c.hide(err)
 	}
+	conn.SetReadLimit(maxResponse)
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetReadDeadline(dl)
 	} else {
@@ -567,13 +588,13 @@ func (c *Client) dialWS(ctx context.Context) (*wsConn, error) {
 	}
 	if err := conn.WriteJSON(map[string]string{"type": "auth", "access_token": c.Token}); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, c.hide(err)
 	}
 	if err := conn.ReadJSON(&hello); err != nil || hello.Type != "auth_ok" {
 		conn.Close()
 		return nil, errors.New("websocket authentication failed")
 	}
-	return &wsConn{c: conn}, nil
+	return &wsConn{c: conn, client: c}, nil
 }
 
 func (c *Client) wsDetails(ctx context.Context, st *Status, states []stateObj) error {
@@ -743,7 +764,8 @@ func ValidRestart(kind string) bool {
 // Restart restarts Home Assistant or reboots the machine. Home Assistant
 // checks its configuration before a restart and refuses when it is not
 // valid; before a reboot HassFleet asks for that check itself. When Home
-// Assistant goes down while answering, the restart is under way.
+// Assistant goes down while answering, the restart is under way. When the
+// request could not be sent at all, that is an error.
 func (c *Client) Restart(ctx context.Context, kind string) error {
 	var path string
 	body := map[string]any{}
@@ -771,7 +793,13 @@ func (c *Client) Restart(ctx context.Context, kind string) error {
 	default:
 		return errors.New("unknown kind of restart")
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL+path, jsonBody(body))
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
+		if i.Err == nil {
+			sent.Store(true)
+		}
+	}}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), "POST", c.BaseURL+path, jsonBody(body))
 	if err != nil {
 		return err
 	}
@@ -779,7 +807,10 @@ func (c *Client) Restart(ctx context.Context, kind string) error {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil // the connection dropped: Home Assistant is going down
+		if sent.Load() {
+			return nil // the connection dropped: Home Assistant is going down
+		}
+		return fmt.Errorf("the restart could not be sent to Home Assistant: %w", c.hide(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 300 || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable {
@@ -795,6 +826,13 @@ func (c *Client) Restart(ctx context.Context, kind string) error {
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return errors.New("Home Assistant only lets an administrator restart it")
+	}
+	// Home Assistant's own reason for not restarting is passed on: people
+	// need it, and it starts the same every time.
+	if !strings.HasPrefix(msg.Message, "The system cannot restart") {
+		if msg.Message = c.said("POST", c.BaseURL+path, resp.StatusCode, msg.Message); msg.Message == "" {
+			return fmt.Errorf("Home Assistant refused (%d)", resp.StatusCode)
+		}
 	}
 	return fmt.Errorf("Home Assistant refused: %s", clip(msg.Message, 1000))
 }

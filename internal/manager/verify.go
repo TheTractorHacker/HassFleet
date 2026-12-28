@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"os"
 	"path"
@@ -348,8 +349,9 @@ func (m *Manager) saveCheck(inst string, c Copy) bool {
 	for i := range m.copies[inst] {
 		if x := &m.copies[inst][i]; x.ID == c.ID && x.CopiedAt.Equal(c.CopiedAt) {
 			x.SHA256, x.CheckedAt, x.Problem = c.SHA256, c.CheckedAt, c.Problem
-			raw, _ := json.MarshalIndent(x, "", "  ")
-			_ = os.WriteFile(filepath.Join(m.copyDir(inst), c.ID+".json"), raw, 0o600)
+			if err := saveCopy(m.copyDir(inst), *x); err != nil {
+				log.Printf("check of backup copy %s not saved: %v", c.ID, err)
+			}
 			return true
 		}
 	}

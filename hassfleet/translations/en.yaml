@@ -1,0 +1,8 @@
+configuration:
+  trusted_proxies:
+    name: Trusted reverse proxies
+    description: >-
+      IP addresses or networks of the reverse proxies in front of the
+      dashboard, such as 192.168.1.5. HassFleet believes their X-Forwarded-For
+      header, so sign-in limits and the activity log use each person's own
+      address. Leave empty when there is no reverse proxy.

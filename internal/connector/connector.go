@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -142,14 +143,22 @@ func (c *Connector) RunOnce(ctx context.Context) error {
 	}
 	var w proto.Welcome
 	if err := proto.Read(auth, &w); err != nil {
-		return err
+		return fmt.Errorf("no answer from the manager (its log may say why): %w", err)
 	}
 	auth.Close()
 	if !w.OK {
+		if w.Reason == proto.ReasonVersion {
+			return errors.New(w.Error)
+		}
 		if hello.Code != "" {
 			return errors.Join(ErrKeyRejected, errors.New(w.Error+" (create a new key in HassFleet: Add instance or New connection key)"))
 		}
-		// The stored token was revoked; the next attempt uses the key's code.
+		// Only a revoked token is thrown away: any other refusal may pass,
+		// and the key's code works only once.
+		if !revoked(w) {
+			return errors.New("manager refused the connection: " + w.Error)
+		}
+		// The next attempt uses the key's code.
 		_ = os.Remove(c.StatePath)
 		return errors.New("manager rejected the stored token: " + w.Error)
 	}
@@ -168,6 +177,14 @@ func (c *Connector) RunOnce(ctx context.Context) error {
 		}
 		go c.handle(stream)
 	}
+}
+
+// revoked tells whether a refusal means the stored token is gone for good.
+// Older managers say so only in words.
+func revoked(w proto.Welcome) bool {
+	return w.Reason == proto.ReasonRevoked ||
+		w.Error == "token revoked; create a new connection key" ||
+		w.Error == "unknown instance (was it removed?)"
 }
 
 func (c *Connector) handle(stream net.Conn) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -202,6 +204,9 @@ func TestOpenThroughHassFleet(t *testing.T) {
 	if c := h.Values("Set-Cookie"); len(c) != 1 || c[0] != "ha=1; Path=/; HttpOnly" {
 		t.Errorf("cookies set: %q", c)
 	}
+	if c := h.Get("Clear-Site-Data"); c != "" {
+		t.Errorf("an instance can clear the whole domain: %s", c)
+	}
 
 	// Longer than the dashboard's own limits, and no service worker.
 	if code, body, _ := b.do("GET", f.base+"/slow", nil); code != 200 || body != "ab" {
@@ -334,7 +339,7 @@ func TestOpenEnds(t *testing.T) {
 	_ = f.m.store.Update(func(d *Data) error { d.Users = append(d.Users, user); return nil })
 	start := func() (*browser, *websocket.Conn, apiClient) {
 		t.Helper()
-		tok := f.m.sessions.create(user.ID, stateFull, "")
+		tok := testSession(f.m, user.ID, stateFull, "")
 		api := apiClient{t, f.api.url, cookiePlain + "=" + tok}
 		code, out := api.send("POST", "/api/instances/"+f.id+"/open", "")
 		if code != 200 {
@@ -458,4 +463,213 @@ func TestOpenDomain(t *testing.T) {
 			t.Errorf("%s: %s, want %s", d.Instances[i].Name, got, want)
 		}
 	}
+}
+
+// Logging out closes what was opened under an earlier sign-in of the same
+// browser, and someone else signing in there closes it right away.
+func TestOpenFollowsSigningInAgain(t *testing.T) {
+	f := newOpenFleet(t, true)
+	f.on(t)
+	manager := func(name string) *User {
+		u := addUser(t, f.m, name, "user", true)
+		_ = f.m.store.Update(func(d *Data) error {
+			d.userByID(u.ID).Access = []Grant{{Instance: f.id, Level: "manage"}}
+			return nil
+		})
+		return u
+	}
+	sanne, kim := manager("sanne"), manager("kim")
+
+	dash := newBrowser(t, f.addr)
+	post := func(path, body string) (int, string, http.Header) {
+		t.Helper()
+		return dash.do("POST", "http://hf.test"+path, strings.NewReader(body), "X-HassFleet", "1")
+	}
+	password := func(u *User) {
+		t.Helper()
+		code, body, h := post("/api/login", `{"username":"`+u.Username+`","password":"`+testPassword+`"}`)
+		if code != 200 {
+			t.Fatalf("password: %d %s", code, body)
+		}
+		// Long enough that the next sign-in still knows the session it replaces.
+		if c := h.Get("Set-Cookie"); !strings.Contains(c, fmt.Sprintf("Max-Age=%d;", int(2*absTimeout/time.Second))) {
+			t.Fatalf("cookie: %q", c)
+		}
+	}
+	signIn := func(u *User) {
+		t.Helper()
+		password(u)
+		_ = f.m.store.Update(func(d *Data) error { d.userByID(u.ID).TOTPLastStep = 0; return nil })
+		if code, body, _ := post("/api/login/mfa", `{"code":"`+nowCode()+`"}`); code != 200 {
+			t.Fatalf("code: %d %s", code, body)
+		}
+	}
+	link := func() string {
+		t.Helper()
+		code, body, _ := post("/api/instances/"+f.id+"/open", "")
+		var out struct{ URL string }
+		if err := json.Unmarshal([]byte(body), &out); err != nil || code != 200 {
+			t.Fatalf("ticket: %d %s", code, body)
+		}
+		return out.URL
+	}
+	start := func() (*browser, *websocket.Conn) {
+		t.Helper()
+		b := newBrowser(t, f.addr)
+		if code, body := b.enter(link()); code != 200 {
+			t.Fatalf("enter: %d %s", code, body)
+		}
+		ws, err := b.socket(f.base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b, ws
+	}
+	gone := func(what string, b *browser, ws *websocket.Conn) {
+		t.Helper()
+		if !closes(ws) {
+			t.Fatalf("%s: the websocket stays open", what)
+		}
+		if code, _, _ := b.do("GET", f.base+"/echo", nil); code != 503 {
+			t.Fatalf("%s: %d", what, code)
+		}
+	}
+	// idleOut ends the dashboard sessions of u, as half an hour in the
+	// instance's tab does.
+	idleOut := func(u *User) {
+		f.m.sessions.mu.Lock()
+		defer f.m.sessions.mu.Unlock()
+		for _, ss := range f.m.sessions.byToken {
+			if ss.userID == u.ID {
+				ss.seen = time.Now().Add(-idleTimeout - time.Minute)
+			}
+		}
+	}
+
+	// The same person signs in again: it stays, and ends with that sign-in.
+	signIn(sanne)
+	b, ws := start()
+	idleOut(sanne)
+	if code, _, _ := post("/api/instances/"+f.id+"/open", ""); code != 401 {
+		t.Fatalf("the dashboard session did not idle out: %d", code)
+	}
+	signIn(sanne)
+	if code, _, _ := b.do("GET", f.base+"/echo", nil); code != 200 {
+		t.Fatalf("signing in again closed it: %d", code)
+	}
+	if code, _, _ := post("/api/logout", ""); code != 200 {
+		t.Fatal("logout")
+	}
+	gone("logout after signing in again", b, ws)
+
+	// Opening it once more after signing in again keeps the other tabs.
+	signIn(sanne)
+	b, ws = start()
+	signIn(sanne)
+	before := f.m.testView(f.id).Open.Now
+	if code, _ := b.enter(link()); code != 200 || len(before) != 1 || !slices.Equal(f.m.testView(f.id).Open.Now, before) {
+		t.Fatalf("opening again is another session: %d %+v", code, f.m.testView(f.id).Open.Now)
+	}
+	post("/api/logout", "")
+	gone("logout", b, ws)
+
+	// A link from before logging out no longer works.
+	signIn(sanne)
+	old := link()
+	post("/api/logout", "")
+	if code, body := newBrowser(t, f.addr).enter(old); code != 403 {
+		t.Fatalf("a link works after logout: %d %s", code, body)
+	}
+
+	// Too many wrong codes end the sign-in, and what was handed to it.
+	signIn(sanne)
+	b, ws = start()
+	password(sanne)
+	for i := 0; i < 5; i++ {
+		post("/api/login/mfa", `{"code":"000000x"}`)
+	}
+	gone("wrong codes", b, ws)
+	f.m.sessions.mu.Lock()
+	clear(f.m.sessions.failures) // the limit on wrong codes is not what is tested
+	f.m.sessions.mu.Unlock()
+
+	// Someone else signs in on the same computer.
+	signIn(kim)
+	b, ws = start()
+	signIn(sanne)
+	gone("another person", b, ws)
+
+	// Or accepts an invite there.
+	b, ws = start()
+	admin := apiClient{t, f.api.url, cookieOf(f.m, addUser(t, f.m, "boss", "admin", true), stateFull)}
+	code, out := admin.send("POST", "/api/invites", `{"role":"user"}`)
+	if code != 200 {
+		t.Fatalf("invite: %d %v", code, out)
+	}
+	// Not through the server: its short timeouts are over before the password
+	// is hashed.
+	u, _ := url.Parse("http://hf.test")
+	cookie := dash.c.Jar.Cookies(u)[0]
+	if w := from(f.m.Handler(), "127.0.0.1", "POST", "/api/invite/accept", `{"token":"`+out["token"].(string)+`","username":"new","password":"`+testPassword+`"}`, "Cookie", cookie.Name+"="+cookie.Value); w.Code != 200 {
+		t.Fatalf("accept: %d %s", w.Code, w.Body)
+	}
+	gone("an accepted invite", b, ws)
+
+	// The cookie of a session that is replaced is overwritten, so it ends.
+	other := func() string {
+		t.Helper()
+		api := apiClient{t, f.api.url, cookieOf(f.m, kim, stateFull)}
+		code, out := api.send("POST", "/api/instances/"+f.id+"/open", "")
+		if code != 200 {
+			t.Fatalf("ticket: %d %v", code, out)
+		}
+		return out["url"].(string)
+	}
+	b = newBrowser(t, f.addr)
+	if code, _ := b.enter(other()); code != 200 {
+		t.Fatal("enter")
+	}
+	ws, err := b.socket(f.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := b.enter(other()); code != 200 || !closes(ws) || len(f.m.testView(f.id).Open.Now) != 1 {
+		t.Fatalf("the replaced session goes on: %d %+v", code, f.m.testView(f.id).Open.Now)
+	}
+}
+
+// A removed instance's address holds its login in the browser.
+func TestRemovedNamesAreNotReused(t *testing.T) {
+	m := newTestManager(t)
+	api := newAPI(t, m)
+	if code, out := api.send("PUT", "/api/settings/open", `{"domain":"ha.example.com"}`); code != 200 {
+		t.Fatalf("domain: %d %v", code, out)
+	}
+	open := func() (string, string) {
+		t.Helper()
+		id, _ := addInstance(t, m, "Julian")
+		if code, out := api.send("PUT", "/api/instances/"+id+"/open", `{"on":true}`); code != 200 {
+			t.Fatalf("on: %d %v", code, out)
+		}
+		return id, m.testView(id).Open.Address
+	}
+	for _, want := range []string{"julian", "julian-2", "julian-3"} {
+		id, address := open()
+		if address != "https://"+want+".ha.example.com" {
+			t.Fatalf("%s, want %s", address, want)
+		}
+		if code, out := api.send("DELETE", "/api/instances/"+id, ""); code != 200 {
+			t.Fatalf("remove: %d %v", code, out)
+		}
+	}
+	// It is kept on disk.
+	again, err := openStore(m.cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.View(func(d *Data) {
+		if len(d.RetiredNames) != 3 {
+			t.Fatalf("saved: %q", d.RetiredNames)
+		}
+	})
 }

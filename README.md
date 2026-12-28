@@ -31,6 +31,7 @@ services:
       - "7443:7443"   # connectors dial in here
     environment:
       - TZ=Europe/Amsterdam   # your time zone, for the days in Trends
+      # - HASSFLEET_TRUSTED_PROXIES=192.168.1.5   # your reverse proxy, see below
     volumes:
       - ./hassfleet:/data
 ```
@@ -47,6 +48,20 @@ Creating the account needs the **setup code** that HassFleet prints in its log
 at start (the app's **Log** tab, or `docker logs hassfleet`), so nobody else on
 the network can claim a fresh install first.
 
+### Behind a reverse proxy
+
+Behind a reverse proxy every request comes from the proxy's address, so
+everyone shares one sign-in limit (one person's wrong passwords lock the
+others out) and the activity log shows the proxy. Tell HassFleet which
+addresses are your proxy's: `HASSFLEET_TRUSTED_PROXIES`, or **Trusted reverse
+proxies** (`trusted_proxies`) in the app's configuration. It takes IP
+addresses and networks, separated by commas, such as
+`192.168.1.5, 172.18.0.5`. To find the address, sign in through the proxy and
+look at your sign-in in Activity. HassFleet then takes each person's address from
+the proxy's `X-Forwarded-For` header. It is empty by default, and the header
+is ignored from any other address. List the proxy only, not your whole
+network: a listed address can claim to be anyone.
+
 ## Add an instance
 
 Click **Add instance**. The guide offers three ways:
@@ -59,12 +74,24 @@ Click **Add instance**. The guide offers three ways:
 
 The guide waits and checks every two seconds until the instance is online.
 
+The URL of a direct connection has no `?` or `#` part and no user name, and
+HassFleet does not follow redirects, so use the address the browser ends up
+on (`https://…` when `http://` sends you there). Only an admin is told why a
+connection failed; anyone else who manages a group sees that it did, and the
+HassFleet log says more. What a server answered to a direct connection stays
+in that log; the dashboard shows the status code.
+
+To change the address later, such as when an instance moved or starts to
+redirect, choose **Address and token** in the instance's ⋮ menu and paste a
+token along with it. It takes the rights to add an instance there.
+
 ## People and groups
 
 Admins invite people under **Settings › People** with a one-time link (valid
 48 hours).
 The invited person picks a username and password and sets up two-factor
-sign-in.
+sign-in. A link works only while the admin who made it is an admin: removing
+that admin or taking the role away ends their open links.
 
 Put instances in **groups** (for example *Family* or *Customers*) from the
 instance's ⋮ menu, and give each user a level per group or per instance:
@@ -88,11 +115,16 @@ or did not work, a disk that is 90% full or a battery at 20% or lower, and
 sign-in problems or account changes. Alerts that follow each other
 closely are sent as one message.
 
+A backup counts as not working also when Home Assistant made it by itself. A
+backup that is already too old when HassFleet starts is not sent again; the
+dashboard and the weekly summary show it.
+
 - **Home Assistant:** through a notify service on one of your instances, for
   example `notify.mobile_app_<phone>` for the Companion app. The connector
   only lists and calls `notify` services; it needs connector 0.5.0 or later.
 - **E-mail:** through your own SMTP server, with STARTTLS or TLS. The
-  password is stored encrypted.
+  password is stored encrypted, and is asked for again when you change the
+  mail server.
 
 The **weekly summary** (off by default) tells you once a week, at the day and
 time you choose, what needs you: an instance that is offline, a disk that is
@@ -123,6 +155,22 @@ measures this itself from version 0.11.0 on and keeps it in
 | Devices not responding, low batteries, log | yes | yes | yes |
 | Open Home Assistant through HassFleet | yes | yes | – |
 
+## Updates and restarts
+
+An update counts as done when Home Assistant says the new version is installed
+(or the version is skipped). While its update entity is unavailable, for
+example because the device reboots, HassFleet keeps waiting, and after 24
+minutes says that it heard nothing. This needs a connector as new as the
+manager; with an older one a missing entity counts as updated.
+
+While a backup or restore runs, HassFleet does not start an update, restart or
+reboot on that instance. That includes the copy made right after **Back up
+now…**. When you restart several one after another and it is the turn of a
+busy one, HassFleet waits up to 30 minutes for it, then leaves it out and goes
+on. A restart does cut off a copy that HassFleet makes of a backup made by
+Home Assistant; the dashboard warns, and that copy is tried again 6 hours
+later.
+
 ## Open Home Assistant through HassFleet
 
 People who may manage an instance can open its Home Assistant from HassFleet,
@@ -146,8 +194,14 @@ things.
    page.
 
 An open instance closes when you log out of HassFleet, when you lose the
-rights to manage it, after 30 minutes without use and after 12 hours. The
-card shows who has it open, and **Close all** disconnects everyone.
+rights to manage it, after 30 minutes without use and after 12 hours. When you
+sign in to HassFleet again in the same browser it stays open, and logging out
+still closes it; when someone else signs in there it closes. The card shows who
+has it open, and **Close all** disconnects everyone.
+
+The name of a removed instance is not used again, because the browser keeps
+that Home Assistant's login at its address: add `Julian` anew and it opens at
+`julian-2`.
 
 Good to know:
 
@@ -169,16 +223,27 @@ needs update rights.
 HassFleet can also keep **copies** of backups, so they survive when the
 instance's disk does not. Switch on *Copy every new backup to HassFleet* in an
 instance's Backups card (manage rights). HassFleet then copies each new
-backup and keeps the newest 3 (Settings › Backups). Copies are stored in
-`/data/backups` of the manager, so give it room. Only people with manage
+backup and keeps the newest 3 (Settings › Backups). It always keeps the newest
+automatic backup too, as a fourth copy when needed, so that manual backups
+that hold less (Home Assistant only, or one app before an update) do not push
+out the last full one. *Like the automatic backups* counts as automatic.
+Copies are stored in `/data/backups` of the manager, so give it room. Only people with manage
 rights can download them. An encrypted backup stays encrypted: HassFleet
 cannot open it, so keep the instance's backup key.
+
+A copy stops when more arrives than the backup's size. HassFleet also leaves
+1 GB of its disk free: a copy that would use that is not made, and the
+activity log says so.
 
 For instances with a connector, the instance's owner must allow it first:
 turn on **Allow backup copies** in the HassFleet Connector app's
 configuration, or give the Docker connector `HASSFLEET_BACKUP_COPIES=true`.
 HassFleet cannot turn this on itself. Removing an instance deletes its
 copies.
+
+The details of each copy are in a `.json` file next to it. When that file is
+lost or cut off, HassFleet makes it anew from the copy at the next start and
+says so in Activity.
 
 HassFleet **checks** every copy after it is made and again each week: the file
 must be whole and unchanged, and everything the backup lists must be in it. A
@@ -216,13 +281,28 @@ moves more easily than an IP address.
   What people do there does go through HassFleet, their Home Assistant login
   included, so allow it only for a HassFleet you trust.
 - Every instance opens on its own address with its own cookie. It cannot see
-  HassFleet's cookies, and pages of one instance cannot send requests to
-  another.
+  HassFleet's cookies or clear them (`Clear-Site-Data` is removed from its
+  answers), and pages of one instance cannot send requests to another. Over
+  HTTPS the dashboard accepts only its `__Host-` session cookie, which a page
+  on another name cannot set.
 - Connectors pin the manager's self-signed certificate (its fingerprint is
   part of the connection key). A connection key works once and expires after
   7 days; the connector then uses its own token, which you can revoke by
   removing the instance.
-- Direct-mode tokens are stored encrypted.
+- Direct-mode tokens are stored encrypted. HassFleet reads at most 32 MB of
+  one answer from Home Assistant.
+- A connector throws away its token only when HassFleet says it is revoked
+  (the instance was removed, or the token no longer matches). On any other
+  refusal, and when HassFleet cannot save an enrollment (a full disk), it
+  keeps trying.
+- On the connector port, what has not signed in yet is limited: 16 KB per
+  connection and 32 connections at once per address (for IPv6 per /64). Past
+  256 in all, the oldest one of the address with the most is closed to make
+  room. Refused
+  connectors are listed in Activity once per address per hour (at most 20
+  addresses); the HassFleet log has every one.
+- A change that cannot be saved is reported as failed and does not take
+  effect.
 - Put the dashboard behind HTTPS (for example Zoraxy) if you open it from
   outside your home. The dashboard port does not need to be exposed for
   connectors.
@@ -235,10 +315,17 @@ Signing in:
   password and code. Browsers only allow passkeys over HTTPS, so add them when
   you open HassFleet through its HTTPS address, for example via a reverse proxy.
 - Sessions end after 30 minutes without activity and after 12 hours at most.
-  Repeated failed sign-ins are slowed down per address and per account.
+  In 15 minutes an address and an account each get 10 failed sign-ins, and one
+  address 5 of them for one account. Confirming a sensitive change has its own
+  count of 10 per account, so failed sign-ins do not block it.
 - Changing the password, recovery codes, authenticator or passkeys, and
   downloading HassFleet's own backup, asks for the password and a code again.
-- Activity shows who did what, and from which address.
+- Activity shows who did what, and from which address. It keeps the last 2000
+  actions of signed-in people, 500 other events and, apart from those, 100
+  from people who were not signed in (failed sign-ins, refused connectors), so
+  nobody outside can push out the rest. The page shows the newest 200. If
+  `events.json` cannot be read at start, it is kept as
+  `events.json.damaged-<time>`.
 
 ## Development
 

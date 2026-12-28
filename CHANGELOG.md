@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.13.0
+
+Security and reliability fixes.
+
+- Connectors delete their token only when the manager says it was revoked, not when it fails to save or speaks another version.
+- Sign-in limits count every spelling of a username and attempts made at the same time. New opt-in trusted reverse proxies (`HASSFLEET_TRUSTED_PROXIES`, `-trusted-proxies`, app option `trusted_proxies`), so that not everyone behind a proxy shares one limit.
+- The connector port limits what and how many may connect before signing in. Strangers can no longer push entries out of the activity log.
+- Invite and reset links end when their maker is removed or demoted.
+- Direct connections refuse addresses with `?`, `#` or a user name, do not follow redirects, and do not show response text in the dashboard. The address of a direct instance can be changed, with a new token.
+- Opening through HassFleet: logging out also closes instances opened from an earlier sign-in, only the `__Host-` cookie is accepted over HTTPS, and the address of a removed instance is not reused.
+- New alerts when backups stop or Home Assistant's own backup fails. The newest automatic backup copy is always kept, even beyond the number to keep.
+- Updates, restarts and reboots wait for a running backup or restore. An update whose entity disappears is no longer reported as done.
+- Backup copies keep 1 GiB of disk free and stop at the announced size. Large downloads are no longer cut off after a minute.
+- "Integration works again" is now sent for instances with a connector.
+
 ## 0.12.0
 
 - Open Home Assistant through HassFleet: people with manage rights open an instance's own web interface over the connector's connection, also when the instance cannot be reached from outside. They still log in to Home Assistant itself. For instances with a connector; off by default.

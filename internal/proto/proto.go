@@ -23,6 +23,10 @@ const ProtocolVersion = 1
 
 const maxFrame = 8 << 20
 
+// MaxHello is the largest Hello a manager reads: it comes from someone who
+// has not signed in yet.
+const MaxHello = 4 << 10
+
 // Operations a manager may request from a connector.
 const (
 	OpPing    = "ping"
@@ -84,7 +88,19 @@ type Welcome struct {
 	Name  string `json:"name,omitempty"`
 	// Token is only set on first enrollment; the connector must store it.
 	Token string `json:"token,omitempty"`
+	// Reason says what sort of refusal Error is, when the connector acts on
+	// it: ReasonRevoked or ReasonVersion. Older managers leave it empty.
+	Reason string `json:"reason,omitempty"`
 }
+
+// Values of Welcome.Reason.
+const (
+	// ReasonRevoked: the stored token is no good and never will be again.
+	ReasonRevoked = "revoked"
+	// ReasonVersion: the two do not speak the same protocol. Nothing is
+	// wrong with the key or the token.
+	ReasonVersion = "version"
+)
 
 // Request is sent by the manager on a new stream.
 type Request struct {
@@ -134,12 +150,17 @@ func Write(w io.Writer, v any) error {
 
 // Read receives one frame into v.
 func Read(r io.Reader, v any) error {
+	return ReadLimit(r, v, maxFrame)
+}
+
+// ReadLimit is Read for a frame of at most limit bytes.
+func ReadLimit(r io.Reader, v any, limit uint32) error {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > maxFrame {
+	if n == 0 || n > limit {
 		return errors.New("proto: bad frame size")
 	}
 	buf := make([]byte, n)

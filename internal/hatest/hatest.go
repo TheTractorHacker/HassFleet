@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -45,6 +46,8 @@ type Fake struct {
 	downloads []string
 	damaged   bool // downloads miss an app
 	trusted   bool // trusted_networks holds the address of whoever asks
+	// The state of update entities that was set by a test.
+	updStates map[string]string
 }
 
 // SetTrusted makes the fake offer a login without a password, the way
@@ -53,6 +56,24 @@ func (s *Fake) SetTrusted(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.trusted = on
+}
+
+// SetUpdateState gives an update entity a state, such as "unavailable" or
+// "off". "" leaves the entity out, as before it is loaded.
+func (s *Fake) SetUpdateState(id, state string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.updStates == nil {
+		s.updStates = map[string]string{}
+	}
+	s.updStates[id] = state
+}
+
+// SetNewestBackup moves the newest backup to another time.
+func (s *Fake) SetNewestBackup(at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.backups[len(s.backups)-1].date = at.UTC().Format(time.RFC3339Nano)
 }
 
 // loginPage stands for Home Assistant's own web interface: it connects to the
@@ -269,7 +290,7 @@ func (s *Fake) states() []map[string]any {
 		return map[string]any{"entity_id": id, "state": st, "attributes": a}
 	}
 	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339Nano) }
-	return []map[string]any{
+	all := []map[string]any{
 		{"entity_id": "light.kitchen", "state": "on", "attributes": map[string]any{}},
 		{"entity_id": "light.woonkamer", "state": "unavailable", "attributes": map[string]any{"friendly_name": "Woonkamer lamp"}, "last_changed": ago(50 * time.Hour)},
 		{"entity_id": "sensor.woonkamer_lamp_rssi", "state": "unavailable", "attributes": map[string]any{}, "last_changed": ago(49 * time.Hour)},
@@ -287,6 +308,13 @@ func (s *Fake) states() []map[string]any {
 		// Home Assistant cannot install this one; it is done on the NAS.
 		upd("update.synology_drive_server_update", "Synology Drive Server", "4.0.3-27892", "4.0.4-27894", true, 0, ""),
 	}
+	return slices.DeleteFunc(all, func(e map[string]any) bool {
+		state, set := s.updStates[e["entity_id"].(string)]
+		if set {
+			e["state"] = state
+		}
+		return set && state == ""
+	})
 }
 
 // New starts a fake Home Assistant; it is closed when the test ends.
@@ -339,6 +367,7 @@ func NewFake() *Fake {
 		w.Header().Add("Set-Cookie", "ha=1; Path=/; Domain=example.com; HttpOnly")
 		w.Header().Add("Set-Cookie", "__Host-hassfleet=evil; Path=/; Secure")
 		w.Header().Add("Set-Cookie", "hassfleet_open=evil; Path=/")
+		w.Header().Set("Clear-Site-Data", `"cookies"`)
 		_ = json.NewEncoder(w).Encode(map[string]any{"method": r.Method, "host": r.Host, "query": r.URL.RawQuery, "path": r.URL.EscapedPath(), "headers": r.Header, "size": n})
 	})
 	mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {

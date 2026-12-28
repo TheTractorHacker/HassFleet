@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -51,6 +52,12 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// writeNotSaved answers a change that could not be written to disk.
+func writeNotSaved(w http.ResponseWriter, err error) {
+	log.Printf("not saved: %v", err)
+	writeErr(w, http.StatusInternalServerError, "HassFleet could not save this, so nothing changed. Check that its data folder is writable and has free space")
 }
 
 // ---- HTTP server --------------------------------------------------------
@@ -150,7 +157,7 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("POST /api/instances/{id}/refresh", m.guard(m.apiRefresh))
 	mux.HandleFunc("POST /api/instances/{id}/install", m.guard(m.apiInstall))
 
-	return m.byHost(securityHeaders(mux))
+	return m.clientAddress(m.byHost(securityHeaders(mux)))
 }
 
 // securityHeaders adds browser protections to every response.
@@ -215,7 +222,7 @@ func (m *Manager) apiSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, "") {
+	if m.tooManyAttempts(ip) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
@@ -252,7 +259,12 @@ func (m *Manager) apiSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.setupCode = ""
-	setSessionCookie(w, r, m.sessions.create(u.ID, stateEnroll, ip))
+	token, ok := m.newSession(u.ID, stateEnroll, ip, samePassword(string(hash)))
+	if !ok {
+		writeErr(w, http.StatusConflict, "the account was changed meanwhile; log in")
+		return
+	}
+	setSessionCookie(w, r, token)
 	m.addEvent(Event{Level: "info", Text: "Admin account created", User: u.Username, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]string{"next": "enroll"})
 }
@@ -296,18 +308,28 @@ func (m *Manager) apiSetupAddress(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = m.store.Update(func(d *Data) error {
-		d.PublicAddress = addr
+	changed := false
+	if err := m.store.Update(func(d *Data) error {
+		changed, d.PublicAddress = d.PublicAddress != addr, addr
 		if d.SetupStep < 2 {
 			d.SetupStep = 2
 		}
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
+	if changed {
+		m.audit(r, "info", "", "Connector address set to "+addr)
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (m *Manager) apiSetupFinish(w http.ResponseWriter, r *http.Request) {
-	_ = m.store.Update(func(d *Data) error { d.SetupDone, d.SetupStep = true, 3; return nil })
+	if err := m.store.Update(func(d *Data) error { d.SetupDone, d.SetupStep = true, 3; return nil }); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	m.audit(r, "info", "", "Setup finished")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -374,10 +396,13 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("keep between 1 and %d backup copies per instance", maxKeepCopies))
 		return
 	}
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		d.PublicAddress, d.PollSeconds, d.BackupDays, d.KeepCopies = addr, req.PollSeconds, req.BackupDays, req.KeepCopies
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	m.pruneCopies(req.KeepCopies)
 	m.audit(r, "info", "", fmt.Sprintf("Settings changed: connector address %s, check every %ds, backup warning after %d days, keep %d backup copies", addr, req.PollSeconds, req.BackupDays, req.KeepCopies))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -545,6 +570,63 @@ func (m *Manager) newCode(d *Data, in *Instance) (string, error) {
 	return enroll.Key{Address: d.PublicAddress, Fingerprint: m.identity.Load().fingerprint, InstanceID: in.ID, Code: code}.Encode(), nil
 }
 
+var errMoved = errors.New("the address was changed meanwhile; reload the page and try again")
+
+// stillMay reads an instance anew before a queued action: waiting for the ones
+// before it can take long, and its address, its token and the person's rights
+// may have changed.
+func (m *Manager) stillMay(userID, id string, level int) (in Instance, ok bool) {
+	m.store.View(func(d *Data) {
+		u, p := d.userByID(userID), d.instance(id)
+		if u != nil && p != nil && d.level(u, p) >= level {
+			in, ok = *p, true
+		}
+	})
+	return in, ok
+}
+
+var errNotAllowed = errors.New("you may not make this change")
+
+// mayReconnect says why a user may not give a direct instance a new token or,
+// when moved, a new address.
+func mayReconnect(d *Data, userID string, in *Instance, moved bool) error {
+	u := d.userByID(userID)
+	switch {
+	case u == nil || in == nil || d.level(u, in) < lvlManage:
+		return errNotAllowed
+	case !moved:
+		return nil
+	case !mayAddTo(d, u, in.Group):
+		return fmt.Errorf("%w: only someone who may add instances here can change the address", errNotAllowed)
+	}
+	return mayRepoint(d, u, in)
+}
+
+// mayRepoint guards the ways to put another Home Assistant in an instance's
+// place: a new address, or a new connection key. Whoever does that to the
+// instance that sends the notifications receives them.
+func mayRepoint(d *Data, u *User, in *Instance) error {
+	if u == nil || in == nil || d.level(u, in) < lvlManage {
+		return errNotAllowed
+	}
+	if u.Role != "admin" && d.Notify != nil && d.Notify.HAInstance == in.ID {
+		return fmt.Errorf("%w: notifications are sent through this instance, so only an admin can connect it elsewhere", errNotAllowed)
+	}
+	return nil
+}
+
+func mayAddTo(d *Data, u *User, group string) bool {
+	return u != nil && (u.Role == "admin" || (group != "" && d.group(group) != nil && d.groupLevel(u, group) >= lvlManage))
+}
+
+// mayAdd tells whether the caller may add instances to a group, and so choose
+// the address of a direct connection there.
+func (m *Manager) mayAdd(r *http.Request, group string) bool {
+	allowed := false
+	m.store.View(func(d *Data) { allowed = mayAddTo(d, d.userByID(currentUser(r).ID), group) })
+	return allowed
+}
+
 func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name  string `json:"name"`
@@ -562,12 +644,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "give the instance a name (up to 60 characters)")
 		return
 	}
-	allowed := false
-	m.store.View(func(d *Data) {
-		me := d.userByID(currentUser(r).ID)
-		allowed = me != nil && (me.Role == "admin" || (req.Group != "" && d.group(req.Group) != nil && d.groupLevel(me, req.Group) >= lvlManage))
-	})
-	if !allowed {
+	if !m.mayAdd(r, req.Group) {
 		writeErr(w, http.StatusForbidden, "you may only add instances to a group you manage")
 		return
 	}
@@ -575,12 +652,17 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 	switch req.Mode {
 	case "app", "docker":
 	case "direct":
-		c := ha.New(req.URL, strings.TrimSpace(req.Token))
+		c, err := ha.NewDirect(req.URL, strings.TrimSpace(req.Token))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-		_, err := c.Check(ctx)
+		_, err = c.Check(ctx)
 		cancel()
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "could not connect: "+err.Error())
+			m.audit(r, "warning", "", fmt.Sprintf("Could not add %q as a direct connection to %s", req.Name, trimTo(c.BaseURL, 200)))
+			m.writeNoConnection(w, r, c.BaseURL, err)
 			return
 		}
 		if err := needAdminToken(r.Context(), c); err != nil {
@@ -596,6 +678,9 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 	err := m.store.Update(func(d *Data) error {
 		if in.Group != "" && d.group(in.Group) == nil {
 			return errors.New("unknown group")
+		}
+		if !mayAddTo(d, d.userByID(currentUser(r).ID), in.Group) {
+			return errors.New("you may only add instances to a group you manage")
 		}
 		for _, other := range d.Instances {
 			if strings.EqualFold(other.Name, in.Name) {
@@ -637,10 +722,17 @@ func (m *Manager) apiNewKey(w http.ResponseWriter, r *http.Request) {
 		if in.Mode == "direct" {
 			return errors.New("direct instances do not use a connection key")
 		}
+		if err := mayRepoint(d, d.userByID(currentUser(r).ID), in); err != nil {
+			return err
+		}
 		var err error
 		key, err = m.newCode(d, in)
 		return err
 	})
+	if errors.Is(err, errNotAllowed) {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -750,6 +842,9 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 		for i, in := range d.Instances {
 			if in.ID == id {
 				name = in.Name
+				if in.OpenName != "" {
+					d.RetiredNames = append(d.RetiredNames, in.OpenName)
+				}
 				d.Instances = append(d.Instances[:i], d.Instances[i+1:]...)
 				return nil
 			}
@@ -794,6 +889,18 @@ func (m *Manager) apiRefresh(w http.ResponseWriter, r *http.Request) {
 	}{m.view(in, days, m.levelOf(r, id)), note})
 }
 
+// writeNoConnection answers a direct connection that did not work. What the
+// server there said is never passed on, and only an admin is told how it
+// failed: others could use that to look around the manager's network.
+func (m *Manager) writeNoConnection(w http.ResponseWriter, r *http.Request, address string, err error) {
+	log.Printf("direct connection to %q failed: %q", address, err.Error())
+	why := "no Home Assistant answered there with this token. Check the token and the address, and use the address it ends up on (such as https://). The HassFleet log says more"
+	if m.isAdmin(r) {
+		why = ha.Reason(err)
+	}
+	writeErr(w, http.StatusBadRequest, "could not connect: "+why)
+}
+
 // errNotAdminToken is the answer to a token of a user who is not an
 // administrator.
 var errNotAdminToken = errors.New("this token belongs to a Home Assistant user who is not an administrator. Log in to Home Assistant as an administrator, create the token there and paste that one: without that, Home Assistant does not show HassFleet the repairs and the logs")
@@ -809,11 +916,14 @@ func needAdminToken(ctx context.Context, c *ha.Client) error {
 	return nil
 }
 
-// apiInstanceToken replaces the access token of a direct instance, after
-// checking that it works and belongs to an administrator.
+// apiInstanceToken replaces the access token of a direct instance, and with
+// url its address too, after checking that the token works there and belongs
+// to an administrator. The stored token is never sent to a new address.
 func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
+		URL   string `json:"url"`
+		Was   string `json:"was"` // the address the person was looking at
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -832,12 +942,35 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "paste a long-lived access token")
 		return
 	}
-	c := ha.New(in.URL, tok)
+	if req.Was != "" && req.Was != in.URL {
+		writeErr(w, http.StatusConflict, errMoved.Error())
+		return
+	}
+	address := strings.TrimSpace(req.URL)
+	if address == "" {
+		address = in.URL
+	}
+	c, err := ha.NewDirect(address, tok)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	moved := address != in.URL && c.BaseURL != in.URL
+	m.store.View(func(d *Data) { err = mayReconnect(d, currentUser(r).ID, d.instance(in.ID), moved) })
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	_, err := c.Check(ctx)
+	_, err = c.Check(ctx)
 	cancel()
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "could not connect with this token: "+err.Error())
+		what := "A new access token did not work"
+		if moved {
+			what = "A new address did not work: " + trimTo(c.BaseURL, 200)
+		}
+		m.audit(r, "warning", in.Name, what)
+		m.writeNoConnection(w, r, c.BaseURL, err)
 		return
 	}
 	if err := needAdminToken(r.Context(), c); err != nil {
@@ -849,13 +982,32 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		if x == nil {
 			return errors.New("unknown instance")
 		}
+		if x.URL != in.URL {
+			return errMoved
+		}
+		// Checking took a while; the rights may be gone.
+		if err := mayReconnect(d, currentUser(r).ID, x, moved); err != nil {
+			return err
+		}
 		x.EncToken = m.store.seal(tok)
+		if moved {
+			x.URL = c.BaseURL
+		}
 		return nil
 	}); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, errMoved) {
+			status = http.StatusConflict
+		} else if errors.Is(err, errNotAllowed) {
+			status = http.StatusForbidden
+		}
+		writeErr(w, status, err.Error())
 		return
 	}
 	m.audit(r, "info", in.Name, "Access token replaced")
+	if moved {
+		m.audit(r, "info", in.Name, "Address changed to "+trimTo(c.BaseURL, 200))
+	}
 	m.refresh(in.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

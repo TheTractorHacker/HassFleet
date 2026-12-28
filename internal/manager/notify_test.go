@@ -167,10 +167,10 @@ func TestStatusChanges(t *testing.T) {
 	b := func(t *time.Time) *ha.Status {
 		return &ha.Status{Backup: ha.BackupInfo{Available: true, LastBackup: t}}
 	}
-	if was, is, known := backupChange(b(&recent), b(&stale), 7, now); !known || was || !is {
+	if was, is, known := backupChange(b(&recent), b(&stale), 7, now, now); !known || was || !is {
 		t.Fatalf("backup going stale: %v %v %v", was, is, known)
 	}
-	if _, _, known := backupChange(nil, b(&stale), 7, now); known {
+	if _, _, known := backupChange(nil, b(&stale), 7, now, now); known {
 		t.Fatal("first status must only set the baseline")
 	}
 

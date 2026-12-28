@@ -1,7 +1,9 @@
 package manager
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -174,6 +176,80 @@ func TestRestartOneByOne(t *testing.T) {
 	}
 	if v := m.testView(idb); v.Restarting != nil {
 		t.Fatalf("second instance still queued: %+v", v.Restarting)
+	}
+}
+
+// A backup of Home Assistant's own, such as the scheduled one, does not stop
+// the queue: its instance is waited for, or left out when that takes too long.
+func TestRestartOneByOneDuringBackup(t *testing.T) {
+	fastRestarts(t)
+	fastBackups(t)
+	wait := restartBackupWait
+	t.Cleanup(func() { restartBackupWait = wait })
+	m := newTestManager(t)
+	api := newAPI(t, m)
+	var fakes []*hatest.Server
+	var ids []string
+	for _, name := range []string{"Een", "Twee", "Drie"} {
+		fake := hatest.New(t)
+		fake.SetDowntime(time.Second)
+		fakes, ids = append(fakes, fake), append(ids, addDirect(t, m, api, name, fake.URL))
+	}
+	all := `{"kind":"core","ids":["` + strings.Join(ids, `","`) + `"]}`
+	// backUp starts a backup on the second one while the first restarts.
+	backUp := func(takes time.Duration) chan error {
+		hatest.BackupTime = takes
+		done := make(chan error, 1)
+		go func() {
+			_, err := ha.New(fakes[1].URL, hatest.Token).Backup(context.Background(), ha.BackupAuto)
+			done <- err
+		}()
+		waitFor(t, "busy", func() bool { m.refresh(ids[1]); return m.testView(ids[1]).Status.Backup.Busy })
+		return done
+	}
+	restarts := func() []int {
+		return []int{len(fakes[0].Restarts()), len(fakes[1].Restarts()), len(fakes[2].Restarts())}
+	}
+	idle := func() bool {
+		for _, id := range ids {
+			if m.testView(id).Restarting != nil {
+				return false
+			}
+		}
+		return true
+	}
+
+	restartBackupWait = time.Minute
+	if code, out := api.send("POST", "/api/restart", all); code != 200 {
+		t.Fatalf("restart many: %d %v", code, out)
+	}
+	done := backUp(5 * time.Second)
+	waitFor(t, "all three restarted", func() bool { return fmt.Sprint(restarts()) == "[1 1 1]" && idle() })
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	restartBackupWait = time.Second
+	if code, out := api.send("POST", "/api/restart", all); code != 200 {
+		t.Fatalf("restart many: %d %v", code, out)
+	}
+	done = backUp(7 * time.Second)
+	waitFor(t, "the others restarted", func() bool { return fmt.Sprint(restarts()) == "[2 1 2]" && idle() })
+	if !m.hasEvent("Twee", "Not restarted: Twee is still busy") || m.hasEvent("", "Stopped restarting") {
+		t.Fatal("the busy instance is not reported as left out")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// A backup that ended since the last poll is not waited for.
+	m.mu.Lock()
+	st := *m.live[ids[0]].status
+	st.Backup.Busy = true
+	m.live[ids[0]].status = &st
+	m.mu.Unlock()
+	if !m.waitBackup(Instance{ID: ids[0], Mode: "direct"}) {
+		t.Fatal("waited for a backup that is done")
 	}
 }
 

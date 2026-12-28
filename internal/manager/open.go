@@ -25,6 +25,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,6 +96,9 @@ func (m *Manager) newOpener() *opener {
 			}
 			cleanSetCookie(resp.Header)
 			resp.Header.Del("Alt-Svc")
+			// Its "cookies" would clear the whole domain: HassFleet's cookies
+			// and those of every other instance too.
+			resp.Header.Del("Clear-Site-Data")
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -272,7 +276,9 @@ func cleanDomain(s, dashboard string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
-// openName picks the first part of an instance's address from its name.
+// openName picks the first part of an instance's address from its name. The
+// name of a removed instance is not used again: the browser keeps what that
+// Home Assistant stored at the address, such as its login.
 func openName(d *Data, in *Instance) string {
 	base := strings.Trim(notInLabel.ReplaceAllString(labelReplacer.Replace(strings.ToLower(in.Name)), "-"), "-")
 	if len(base) > 40 {
@@ -282,7 +288,7 @@ func openName(d *Data, in *Instance) string {
 		base = "instance"
 	}
 	taken := func(n string) bool {
-		if n == openTestName {
+		if n == openTestName || slices.Contains(d.RetiredNames, n) {
 			return true
 		}
 		for _, x := range d.Instances {
@@ -400,7 +406,29 @@ func (s *openSession) over(now time.Time) bool {
 // except those of keep.
 func (m *Manager) dropUser(userID, keep string) {
 	m.sessions.dropUser(userID, keep)
-	m.closeOpen(func(s *openSession) bool { return s.user == userID && s.parent != keep })
+	m.closeOpen(func(s *openSession) bool { return s.user == userID && (keep == "" || s.parent != keep) })
+}
+
+// endSession ends a dashboard session and the instances opened from it.
+func (m *Manager) endSession(token string) {
+	m.sessions.drop(token)
+	m.closeOpen(func(s *openSession) bool { return s.parent == token })
+}
+
+// replaceSession ends the dashboard session old, whose place next takes in the
+// same browser. Instances the same person opened from old now belong to next,
+// so that logging out still closes them; those of someone else are closed.
+func (m *Manager) replaceSession(old, next, userID string) {
+	m.sessions.drop(old)
+	o := m.opener
+	o.mu.Lock()
+	for _, s := range o.byKey {
+		if next != "" && s.parent == old && s.user == userID {
+			s.parent = next
+		}
+	}
+	o.mu.Unlock()
+	m.closeOpen(func(s *openSession) bool { return s.parent == old })
 }
 
 // ---- the instance's address ---------------------------------------------------------
@@ -566,15 +594,27 @@ func (m *Manager) enter(w http.ResponseWriter, r *http.Request, name string, sec
 		writeErr(w, http.StatusForbidden, sentence(err.Error()))
 		return
 	}
+	had, _ := m.openSessionFor(r, name)
+	token, now := randomToken(32), time.Now()
+	o.mu.Lock()
+	// Checked under the lock, so that logging out cannot slip in between.
+	live := m.sessions.with(t.parent, func(*session) {})
 	// A browser that has it open already keeps its session, so that other
 	// tabs stay connected.
-	if s, _ := m.openSessionFor(r, name); s == nil || s.user != t.user || s.parent != t.parent {
-		token, now := randomToken(32), time.Now()
+	same := had != nil && had.user == t.user && had.parent == t.parent
+	if live && !same {
 		s := &openSession{inst: t.inst, user: t.user, name: t.name, parent: t.parent, started: now, seen: now}
 		s.ctx, s.end = context.WithCancel(context.Background())
-		o.mu.Lock()
 		o.byKey[hashKey(token)] = s
-		o.mu.Unlock()
+	}
+	o.mu.Unlock()
+	if !live {
+		writeErr(w, http.StatusForbidden, "You are no longer logged in to HassFleet. Log in and choose Open again.")
+		return
+	}
+	if !same {
+		// The cookie of the session it had is overwritten: end that one.
+		m.closeOpen(func(x *openSession) bool { return x == had })
 		c := &http.Cookie{Name: openCookiePlain, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode}
 		if secureRequest(r) {
 			c.Name, c.Secure = openCookieSecure, true
@@ -758,10 +798,13 @@ func (m *Manager) apiOpenDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	changed := false
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		changed, d.OpenDomain = d.OpenDomain != domain, domain
 		return nil
-	})
+	}); err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	if changed {
 		m.closeOpen(func(*openSession) bool { return true })
 		if domain == "" {

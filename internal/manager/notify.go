@@ -31,7 +31,7 @@ const (
 	kindIntegration = "integration"   // integration failed to set up, and works again
 	kindUpdates     = "updates"       // new updates available
 	kindUpdateDone  = "update_result" // an update finished or did not work
-	kindBackup      = "backup"        // last backup became too old
+	kindBackup      = "backup"        // last backup became too old, or a backup failed
 	kindSecurity    = "security"      // sign-in and account changes
 	kindHealth      = "health"        // disk almost full, batteries low
 )
@@ -549,6 +549,13 @@ func (m *Manager) apiPutNotify(w http.ResponseWriter, r *http.Request) {
 			return errors.New("unknown instance")
 		}
 		n := d.notify()
+		// The stored password goes to the server it was entered for only.
+		if v.MailPassword == "" && n.MailPassword != "" && !strings.EqualFold(n.MailHost, v.MailHost) {
+			if strings.TrimSpace(v.MailUser) != "" {
+				return errors.New("enter the mail password again: the saved one is only used for the mail server it was entered for")
+			}
+			v.MailPassword = "-" // no sign-in there, so no password to keep
+		}
 		n.Kinds = map[string]bool{}
 		for _, k := range notifyKinds {
 			n.Kinds[k] = v.Kinds[k]
@@ -636,17 +643,28 @@ func newUpdates(old, cur *ha.Status) []string {
 	return out
 }
 
-// backupChange tells whether the last backup was too old before and now.
-func backupChange(old, cur *ha.Status, days int, now time.Time) (was, is, known bool) {
-	overdue := func(s *ha.Status) (bool, bool) {
+// backupChange tells whether the last backup was too old when the status
+// before was read, at oldAt, and whether it is now. When no new backup is
+// made, only the time that passed in between makes the difference.
+func backupChange(old, cur *ha.Status, days int, oldAt, now time.Time) (was, is, known bool) {
+	overdue := func(s *ha.Status, at time.Time) (bool, bool) {
 		if s == nil || !s.Backup.Available {
 			return false, false
 		}
-		return s.Backup.LastBackup == nil || now.Sub(*s.Backup.LastBackup) > time.Duration(days)*24*time.Hour, true
+		return s.Backup.LastBackup == nil || at.Sub(*s.Backup.LastBackup) > time.Duration(days)*24*time.Hour, true
 	}
-	was, k1 := overdue(old)
-	is, k2 := overdue(cur)
+	was, k1 := overdue(old, oldAt)
+	is, k2 := overdue(cur, now)
 	return was, is, k1 && k2
+}
+
+// backupFailure is why the last backup failed, when that is news since old.
+// The first status of an instance only sets the baseline.
+func backupFailure(old, cur *ha.Status) string {
+	if old == nil || !cur.Backup.Available || cur.Backup.LastFailed == old.Backup.LastFailed {
+		return ""
+	}
+	return cur.Backup.LastFailed
 }
 
 // diskFull is the share of the disk in use, in percent, from which

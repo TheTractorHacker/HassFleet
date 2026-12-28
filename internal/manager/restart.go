@@ -21,6 +21,9 @@ var (
 	restartWait    = map[string]time.Duration{ha.RestartCore: 5 * time.Minute, ha.RestartSafeMode: 5 * time.Minute, ha.RestartHost: 10 * time.Minute}
 	restartPoll    = 3 * time.Second
 	restartMinDown = 90 * time.Second // back without being seen down: done after this long
+	// How long restarting one by one waits for the backup or restore of the
+	// instance whose turn it is.
+	restartBackupWait = 30 * time.Minute
 )
 
 var restartWhat = map[string]string{
@@ -63,8 +66,10 @@ func canRestart(in Instance, l *live, kind string) string {
 		return in.Name + " is offline"
 	case !l.restartAt.IsZero() || l.restartQueued:
 		return in.Name + " is already restarting"
-	case !l.updating.IsZero():
+	case !l.updating.IsZero() || l.installing > 0:
 		return in.Name + " is updating; it restarts by itself when needed"
+	case l.backingUp():
+		return in.Name + " is busy with a backup or restore"
 	case kind == ha.RestartHost && l.status.InstallType != "Home Assistant OS" && l.status.InstallType != "Supervised":
 		return in.Name + " runs " + orNone(l.status.InstallType) + "; only Home Assistant OS and Supervised can reboot the machine from Home Assistant"
 	}
@@ -178,7 +183,8 @@ func (m *Manager) apiRestart(w http.ResponseWriter, r *http.Request) {
 }
 
 // apiRestartMany restarts several instances one after another: the next
-// one starts when the one before is back, and a failure stops the rest.
+// one starts when the one before is back, and a failure stops the rest. One
+// that stays busy with a backup is left out.
 func (m *Manager) apiRestartMany(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Kind string   `json:"kind"`
@@ -220,12 +226,32 @@ func (m *Manager) apiRestartMany(w http.ResponseWriter, r *http.Request) {
 	for _, in := range list {
 		m.audit(r, "info", in.Name, restartWhat[req.Kind]+" (one by one with other instances)")
 	}
-	go m.restartOneByOne(list, req.Kind)
+	go m.restartOneByOne(list, req.Kind, currentUser(r).ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (m *Manager) restartOneByOne(list []Instance, kind string) {
+func (m *Manager) restartOneByOne(list []Instance, kind, userID string) {
 	for n, in := range list {
+		if !m.waitBackup(in) {
+			m.mu.Lock()
+			l := m.getLive(in.ID)
+			l.restartQueued, l.restartKind = false, ""
+			m.mu.Unlock()
+			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: in.ID,
+				Text: "Not restarted: " + in.Name + " is still busy with a backup or restore"})
+			continue
+		}
+		cur, ok := m.stillMay(userID, in.ID, lvlUpdate)
+		if !ok {
+			m.mu.Lock()
+			l := m.getLive(in.ID)
+			l.restartQueued, l.restartKind = false, ""
+			m.mu.Unlock()
+			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: in.ID,
+				Text: "Not restarted: " + in.Name + " was removed, or the right to restart it was"})
+			continue
+		}
+		in = cur
 		err := m.startRestart(in, kind)
 		if err == nil && m.waitRestart(in, kind) {
 			continue
@@ -245,6 +271,30 @@ func (m *Manager) restartOneByOne(list []Instance, kind string) {
 			m.addEvent(Event{Level: "warning", Text: "Stopped restarting one by one after " + in.Name + ". Not restarted: " + joinNames(rest)})
 		}
 		return
+	}
+}
+
+// waitBackup waits while an instance is busy with a backup or restore, such
+// as the scheduled one of Home Assistant. It reports false when that takes
+// too long. The status is read anew first: it may be done since the last poll.
+func (m *Manager) waitBackup(in Instance) bool {
+	deadline := time.Now().Add(restartBackupWait)
+	for first := true; ; first = false {
+		m.mu.Lock()
+		// What an offline instance last said about a backup says nothing now.
+		l := m.getLive(in.ID)
+		busy := l.backingUp() && l.isOnline(in.Mode)
+		m.mu.Unlock()
+		if !busy {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		if !first {
+			time.Sleep(restartPoll)
+		}
+		m.refresh(in.ID)
 	}
 }
 

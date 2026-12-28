@@ -30,7 +30,12 @@ func newTestManager(t *testing.T) *Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() {
+		ln.Close()
+		// Connectors may still be going: no event may be written while the
+		// data folder is removed.
+		m.eventsMu.Lock()
+	})
 	go m.serveControlOn(ln)
 	_ = m.store.Update(func(d *Data) error { d.PublicAddress = ln.Addr().String(); return nil })
 	return m
@@ -109,9 +114,7 @@ func TestConnectorEndToEnd(t *testing.T) {
 	cancel()
 	<-done
 	waitFor(t, "offline", func() bool { return !m.testView(id).Online })
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	go func() { _ = c.Run(ctx2) }()
+	runConnector(t, c)
 	waitFor(t, "online again", func() bool { return m.testView(id).Online })
 
 	// A second connector with the same key but no stored token is refused.
@@ -306,7 +309,7 @@ func signedIn(t *testing.T, m *Manager) string {
 	t.Helper()
 	u := newUser("admin", "x", "admin")
 	_ = m.store.Update(func(d *Data) error { d.Users = append(d.Users, u); return nil })
-	return cookiePlain + "=" + m.sessions.create(u.ID, stateFull, "127.0.0.1")
+	return cookiePlain + "=" + testSession(m, u.ID, stateFull, "127.0.0.1")
 }
 
 func TestDirectInstance(t *testing.T) {

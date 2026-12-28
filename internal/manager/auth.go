@@ -16,6 +16,7 @@ package manager
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -25,11 +26,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +51,14 @@ const (
 	absTimeout     = 12 * time.Hour
 	pendingTimeout = 10 * time.Minute
 	bcryptCost     = 12
+
+	// Sign-in limits, see reserve.
+	attemptWindow   = 15 * time.Minute
+	maxAttempts     = 10 // failed tries per address and per account
+	maxAttemptsBoth = 5  // of those for one account, from one address
+	maxUsername     = 40
+	maxHalfSignedIn = 10 // sessions per account that still miss a second factor
+	passkeyTimeout  = 5 * time.Minute
 
 	stateFull   = "full"   // signed in
 	stateMFA    = "mfa"    // password checked, second factor missing
@@ -128,32 +139,71 @@ type session struct {
 
 	totpPending []byte                // secret being set up
 	waPending   *webauthn.SessionData // passkey registration in progress
+	pwHash      string                // the password it was signed in with: see stillValid
 }
 
+// passkeyLogin is the challenge of a passkey sign-in. Anyone may ask for one,
+// so HassFleet does not keep them: the browser holds it, sealed.
 type passkeyLogin struct {
-	data    *webauthn.SessionData
-	rpid    string
-	expires time.Time
+	Data    webauthn.SessionData `json:"data"`
+	RPID    string               `json:"rp_id"`
+	Expires time.Time            `json:"expires"`
 }
 
 type sessions struct {
 	mu       sync.Mutex
 	byToken  map[string]*session
 	failures map[string][]time.Time
-	pkLogins map[string]*passkeyLogin
+	pkKey    cipher.AEAD          // seals passkey challenges; new at every start
+	pkUsed   map[string]time.Time // challenges signed in with, and until when
+	swept    time.Time            // when expired failures were last removed
 }
 
 func newSessions() *sessions {
-	return &sessions{byToken: map[string]*session{}, failures: map[string][]time.Time{}, pkLogins: map[string]*passkeyLogin{}}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	gcm, err := newGCM(key)
+	if err != nil {
+		panic(err) // the key has the right length
+	}
+	return &sessions{byToken: map[string]*session{}, failures: map[string][]time.Time{}, pkKey: gcm, pkUsed: map[string]time.Time{}}
 }
 
 func (s *sessions) create(userID, state, ip string) string {
 	t := randomToken(32)
 	now := time.Now()
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state != stateFull {
+		s.makeRoom(userID, now)
+	}
 	s.byToken[t] = &session{userID: userID, state: state, ip: ip, created: now, seen: now}
-	s.mu.Unlock()
 	return t
+}
+
+// makeRoom removes expired half signed-in sessions, and the oldest ones of
+// userID when a new one would be too many: a right password makes one each
+// time. Call with s.mu held.
+func (s *sessions) makeRoom(userID string, now time.Time) {
+	for {
+		n, oldest := 0, ""
+		for t, ss := range s.byToken {
+			switch {
+			case ss.state == stateFull:
+			case now.Sub(ss.created) > pendingTimeout:
+				delete(s.byToken, t)
+			case ss.userID == userID:
+				n++
+				if oldest == "" || ss.created.Before(s.byToken[oldest].created) {
+					oldest = t
+				}
+			}
+		}
+		if n < maxHalfSignedIn {
+			return
+		}
+		delete(s.byToken, oldest)
+	}
 }
 
 // get returns the live session for a token. touch marks user activity.
@@ -179,6 +229,58 @@ func (s *sessions) get(t string, touch bool) *session {
 	return ss
 }
 
+var (
+	errSessionEnded    = errors.New("your sign-in ended; log in again")
+	errPasswordChanged = errors.New("the password was changed meanwhile; log in again")
+)
+
+// newSession signs a user in, unless still says that what was verified no
+// longer holds. A reset changes the store before it ends the user's sessions:
+// creating the session while the store is locked means it is either refused
+// here or ended by the reset.
+func (m *Manager) newSession(userID, state, ip string, still func(u *User) bool) (token string, ok bool) {
+	m.store.View(func(d *Data) {
+		u := d.userByID(userID)
+		if u == nil || !still(u) {
+			return
+		}
+		token, ok = m.sessions.create(userID, state, ip), true
+		m.sessions.with(token, func(s *session) { s.pwHash = u.PasswordHash })
+	})
+	return token, ok
+}
+
+// samePassword is for newSession after checking or setting a password.
+func samePassword(hash string) func(u *User) bool {
+	return func(u *User) bool { return u.PasswordHash == hash }
+}
+
+// stillValid is checked inside every update that changes how a user signs in:
+// the session that asked for it must still be there, and the password the one
+// it was signed in with.
+func (m *Manager) stillValid(token string, u *User) error {
+	var signedInWith string
+	if !m.sessions.with(token, func(s *session) { signedInWith = s.pwHash }) {
+		return errSessionEnded
+	}
+	if u.PasswordHash != signedInWith {
+		return errPasswordChanged
+	}
+	return nil
+}
+
+// writeCredentialError answers a change to how a user signs in that was not made.
+func writeCredentialError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errSessionEnded):
+		writeErr(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, errPasswordChanged):
+		writeErr(w, http.StatusConflict, err.Error())
+	default:
+		writeNotSaved(w, err)
+	}
+}
+
 // with runs fn on the session under the lock.
 func (s *sessions) with(t string, fn func(ss *session)) bool {
 	s.mu.Lock()
@@ -202,7 +304,7 @@ func (s *sessions) rotate(old, state string) string {
 	}
 	t := randomToken(32)
 	now := time.Now()
-	ns := &session{userID: ss.userID, state: state, ip: ss.ip, created: now, seen: now}
+	ns := &session{userID: ss.userID, state: state, ip: ss.ip, created: now, seen: now, pwHash: ss.pwHash}
 	s.byToken[t] = ns
 	return t
 }
@@ -232,13 +334,12 @@ func (s *sessions) count(userID string) int {
 	return n
 }
 
-// locked reports whether key had max failures within window.
-func (s *sessions) locked(key string, max int, window time.Duration) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// recent drops the failures of key that are older than the window and counts
+// the rest. Call with s.mu held.
+func (s *sessions) recent(key string) int {
 	var keep []time.Time
 	for _, t := range s.failures[key] {
-		if time.Since(t) < window {
+		if time.Since(t) < attemptWindow {
 			keep = append(keep, t)
 		}
 	}
@@ -247,50 +348,147 @@ func (s *sessions) locked(key string, max int, window time.Duration) bool {
 	} else {
 		s.failures[key] = keep
 	}
-	return len(keep) >= max
+	return len(keep)
+}
+
+// sweep removes expired failures of every key, at most once a minute: most
+// keys are never asked about again. Call with s.mu held.
+func (s *sessions) sweep(now time.Time) {
+	if now.Sub(s.swept) < time.Minute {
+		return
+	}
+	s.swept = now
+	for k := range s.failures {
+		s.recent(k)
+	}
+}
+
+// locked reports whether key had max failures within the window.
+func (s *sessions) locked(key string, max int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recent(key) >= max
 }
 
 func (s *sessions) fail(keys ...string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.sweep(now)
 	for _, k := range keys {
-		s.failures[k] = append(s.failures[k], time.Now())
+		s.failures[k] = append(s.failures[k], now)
 	}
-	s.mu.Unlock()
 }
 
-func (s *sessions) putPasskeyLogin(data *webauthn.SessionData, rpid string) string {
-	t := randomToken(24)
-	s.mu.Lock()
-	for k, v := range s.pkLogins {
-		if time.Now().After(v.expires) {
-			delete(s.pkLogins, k)
-		}
-	}
-	s.pkLogins[t] = &passkeyLogin{data: data, rpid: rpid, expires: time.Now().Add(5 * time.Minute)}
-	s.mu.Unlock()
-	return t
+type limit struct {
+	key string
+	max int
 }
 
-func (s *sessions) takePasskeyLogin(t string) *passkeyLogin {
+// reserve admits one try at a password or code, unless one of the limits is
+// used up. The try counts as failed from now on, so that tries made at the
+// same time cannot all get through; release takes it back when it was right.
+func (s *sessions) reserve(limits ...limit) (release func(), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pl := s.pkLogins[t]
-	delete(s.pkLogins, t)
-	if pl == nil || time.Now().After(pl.expires) {
-		return nil
+	now := time.Now()
+	s.sweep(now)
+	for _, l := range limits {
+		if s.recent(l.key) >= l.max {
+			return nil, false
+		}
 	}
-	return pl
+	for _, l := range limits {
+		s.failures[l.key] = append(s.failures[l.key], now)
+	}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, l := range limits {
+			if i := slices.IndexFunc(s.failures[l.key], now.Equal); i >= 0 {
+				s.failures[l.key] = slices.Delete(s.failures[l.key], i, i+1)
+			}
+			if len(s.failures[l.key]) == 0 {
+				delete(s.failures, l.key)
+			}
+		}
+	}, true
 }
 
-func lockKeysIP(ip string) string     { return "ip:" + ip }
-func lockKeysUser(name string) string { return "user:" + strings.ToLower(name) }
-
-// tooManyAttempts: 10 failures per IP or per username in 15 minutes.
-func (m *Manager) tooManyAttempts(ip, username string) bool {
-	if m.sessions.locked(lockKeysIP(ip), 10, 15*time.Minute) {
-		return true
+// sealPasskeyLogin makes the token that carries a challenge to the browser
+// and back.
+func (s *sessions) sealPasskeyLogin(data *webauthn.SessionData, rpid string) (string, error) {
+	raw, err := json.Marshal(passkeyLogin{Data: *data, RPID: rpid, Expires: time.Now().Add(passkeyTimeout)})
+	if err != nil {
+		return "", err
 	}
-	return username != "" && m.sessions.locked(lockKeysUser(username), 10, 15*time.Minute)
+	nonce := make([]byte, s.pkKey.NonceSize())
+	_, _ = rand.Read(nonce)
+	return base64.RawURLEncoding.EncodeToString(s.pkKey.Seal(nonce, nonce, raw, nil)), nil
+}
+
+// openPasskeyLogin reads such a token; nil when it is not one of this
+// HassFleet or has expired.
+func (s *sessions) openPasskeyLogin(t string) *passkeyLogin {
+	raw, err := base64.RawURLEncoding.DecodeString(t)
+	n := s.pkKey.NonceSize()
+	if err != nil || len(raw) < n {
+		return nil
+	}
+	plain, err := s.pkKey.Open(nil, raw[:n], raw[n:], nil)
+	var pl passkeyLogin
+	if err != nil || json.Unmarshal(plain, &pl) != nil || time.Now().After(pl.Expires) {
+		return nil
+	}
+	return &pl
+}
+
+// usePasskeyLogin marks a challenge as signed in with; false when it already
+// was. Only a right passkey gets here, so strangers cannot fill the list.
+func (s *sessions) usePasskeyLogin(pl *passkeyLogin) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	// It may have expired while the answer was read, and then it may already
+	// have left the list below.
+	if now.After(pl.Expires) {
+		return false
+	}
+	for c, until := range s.pkUsed {
+		if now.After(until) {
+			delete(s.pkUsed, c)
+		}
+	}
+	if _, used := s.pkUsed[pl.Data.Challenge]; used {
+		return false
+	}
+	s.pkUsed[pl.Data.Challenge] = pl.Expires
+	return true
+}
+
+func lockKeysIP(ip string) string { return "ip:" + ip }
+
+// accountKey names an account in the sign-in limit: by its ID, so that every
+// spelling that reaches the account shares one count, and by the name when
+// there is no such account.
+func accountKey(userID, name string) string {
+	if userID != "" {
+		return "user:" + userID
+	}
+	return "name:" + strings.ToLower(name)
+}
+
+// tooManyAttempts: 10 failures per address in 15 minutes.
+func (m *Manager) tooManyAttempts(ip string) bool {
+	return m.sessions.locked(lockKeysIP(ip), maxAttempts)
+}
+
+// signInAttempt admits one try at signing in to an account: 10 per address
+// and per account in 15 minutes, and 5 for one account from one address, so
+// that a single address cannot use up all tries of an account.
+func (m *Manager) signInAttempt(ip, account string) (release func(), ok bool) {
+	return m.sessions.reserve(limit{lockKeysIP(ip), maxAttempts}, limit{account, maxAttempts},
+		limit{account + " from " + ip, maxAttemptsBoth})
 }
 
 // ---- request helpers -----------------------------------------------------------
@@ -299,8 +497,15 @@ func secureRequest(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
+// sessionToken returns the token the browser sent. Over HTTPS only the __Host-
+// cookie counts: pages on other names of the domain, such as an instance's, can
+// set the plain one.
 func sessionToken(r *http.Request) string {
-	for _, name := range []string{cookieSecure, cookiePlain} {
+	names := []string{cookieSecure, cookiePlain}
+	if secureRequest(r) {
+		names = names[:1]
+	}
+	for _, name := range names {
 		if c, err := r.Cookie(name); err == nil && c.Value != "" {
 			return c.Value
 		}
@@ -313,8 +518,11 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 	if secureRequest(r) {
 		name = cookieSecure
 	}
+	// The browser keeps the cookie longer than the session lasts: an instance
+	// opened late in a session outlives it, and the next sign-in has to know
+	// which session it replaces.
 	http.SetCookie(w, &http.Cookie{Name: name, Value: token, Path: "/", HttpOnly: true,
-		Secure: name == cookieSecure, SameSite: http.SameSiteStrictMode, MaxAge: int(absTimeout / time.Second)})
+		Secure: name == cookieSecure, SameSite: http.SameSiteStrictMode, MaxAge: int(2 * absTimeout / time.Second)})
 }
 
 func clearSessionCookies(w http.ResponseWriter, r *http.Request) {
@@ -539,7 +747,7 @@ func useRecovery(u *User, code string) bool {
 // checkSecondFactor verifies a TOTP or recovery code for user id and saves
 // the change (used step or spent recovery code).
 func (m *Manager) checkSecondFactor(userID, code string) (recovery bool, left int, ok bool) {
-	_ = m.store.Update(func(d *Data) error {
+	_ = m.store.UpdateKeep(func(d *Data) error {
 		u := d.userByID(userID)
 		if u == nil || u.TOTPSecret == "" {
 			return errors.New("no user")
@@ -569,8 +777,15 @@ func (m *Manager) checkSecondFactor(userID, code string) (recovery bool, left in
 func (m *Manager) stepUp(r *http.Request, password, code string) error {
 	u := currentUser(r)
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, u.Name) {
+	// Counted apart from signing in: wrong passwords on the login page must
+	// not keep someone who is signed in from making changes.
+	release, ok := m.sessions.reserve(limit{"stepup:" + u.ID, maxAttempts})
+	if !ok {
 		return errors.New("too many attempts; wait a few minutes")
+	}
+	wrong := func() error {
+		m.addEvent(Event{Level: "warning", Text: "Wrong password or code for a sensitive change", User: u.Name, IP: ip, Kind: kindSecurity})
+		return errors.New("password or code is wrong")
 	}
 	var hash string
 	m.store.View(func(d *Data) {
@@ -579,13 +794,12 @@ func (m *Manager) stepUp(r *http.Request, password, code string) error {
 		}
 	})
 	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
-		m.sessions.fail(lockKeysIP(ip), lockKeysUser(u.Name))
-		return errors.New("password or code is wrong")
+		return wrong()
 	}
 	if _, _, ok := m.checkSecondFactor(u.ID, code); !ok {
-		m.sessions.fail(lockKeysIP(ip), lockKeysUser(u.Name))
-		return errors.New("password or code is wrong")
+		return wrong()
 	}
+	release()
 	return nil
 }
 
@@ -648,35 +862,47 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if m.tooManyAttempts(ip, req.Username) {
-		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
-		return
-	}
+	req.Username = strings.TrimSpace(req.Username)
 	var id, hash, name string
 	var hasTOTP bool
 	m.store.View(func(d *Data) {
-		if u := d.userByName(strings.TrimSpace(req.Username)); u != nil {
+		if u := d.userByName(req.Username); u != nil {
 			id, hash, name, hasTOTP = u.ID, u.PasswordHash, u.Username, u.TOTPSecret != ""
 		}
 	})
+	// No account has a longer name; nothing is kept of what someone sends.
+	if id == "" && len(req.Username) > maxUsername {
+		writeErr(w, http.StatusUnauthorized, "wrong username or password")
+		return
+	}
+	release, ok := m.signInAttempt(ip, accountKey(id, req.Username))
+	if !ok {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
+		return
+	}
 	if hash == "" {
 		// Same work as a real check, so timing does not reveal usernames.
 		_ = bcrypt.CompareHashAndPassword(m.dummyHash, []byte(req.Password))
 	}
 	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
-		m.sessions.fail(lockKeysIP(ip), lockKeysUser(req.Username))
-		m.addEvent(Event{Level: "warning", Text: fmt.Sprintf("Failed login for %q", trimTo(req.Username, 40)), IP: ip, Kind: kindSecurity})
+		m.addEvent(Event{Level: "warning", Text: fmt.Sprintf("Failed login for %q", trimTo(req.Username, 40)), IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "wrong username or password")
 		return
 	}
+	release()
 	state, next := stateMFA, "mfa"
 	if !hasTOTP {
 		state, next = stateEnroll, "enroll"
 	}
-	if old := sessionToken(r); old != "" {
-		m.sessions.drop(old)
+	tok, ok := m.newSession(id, state, ip, samePassword(hash))
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "wrong username or password")
+		return
 	}
-	setSessionCookie(w, r, m.sessions.create(id, state, ip))
+	if old := sessionToken(r); old != "" {
+		m.replaceSession(old, tok, id)
+	}
+	setSessionCookie(w, r, tok)
 	if state == stateEnroll {
 		m.addEvent(Event{Level: "info", Text: "Password accepted; two-factor setup required", User: name, IP: ip})
 	}
@@ -701,24 +927,38 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 			name = u.Username
 		}
 	})
-	if m.tooManyAttempts(ip, name) {
+	release, ok := m.signInAttempt(ip, accountKey(ss.userID, name))
+	if !ok {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
 	recovery, left, good := m.checkSecondFactor(ss.userID, req.Code)
 	if !good {
-		m.sessions.fail(lockKeysIP(ip), lockKeysUser(name))
 		fails := 0
 		m.sessions.with(tok, func(s *session) { s.mfaFails++; fails = s.mfaFails })
 		if fails >= 5 {
-			m.sessions.drop(tok)
+			m.endSession(tok)
 			clearSessionCookies(w, r)
 		}
-		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, IP: ip, Kind: kindSecurity})
+		// Who gets this far knows the password, so the first wrong code per
+		// account and hour is kept with the audit trail, where strangers cannot
+		// push it out; repeats cannot fill that up either.
+		repeated := !m.wrongCodes.list(ss.userID, time.Now())
+		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, IP: ip, Kind: kindSecurity, Unauth: repeated})
 		writeErr(w, http.StatusUnauthorized, "that code is not right")
 		return
 	}
-	setSessionCookie(w, r, m.sessions.rotate(tok, stateFull))
+	release()
+	next := m.sessions.rotate(tok, stateFull)
+	if next == "" {
+		// Ended while the code was checked.
+		m.endSession(tok)
+		clearSessionCookies(w, r)
+		writeErr(w, http.StatusUnauthorized, "your sign-in expired; start again")
+		return
+	}
+	m.replaceSession(tok, next, ss.userID)
+	setSessionCookie(w, r, next)
 	m.signedIn(ss.userID)
 	text := "Logged in"
 	if recovery {
@@ -733,6 +973,11 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) apiLogout(w http.ResponseWriter, r *http.Request) {
+	// Instance pages are on the same site, so their forms send the cookie too.
+	if r.Header.Get("X-HassFleet") != "1" {
+		writeErr(w, http.StatusForbidden, "missing request header")
+		return
+	}
 	if t := sessionToken(r); t != "" {
 		if ss := m.sessions.get(t, false); ss != nil && ss.state == stateFull {
 			var name string
@@ -743,8 +988,7 @@ func (m *Manager) apiLogout(w http.ResponseWriter, r *http.Request) {
 			})
 			m.addEvent(Event{Level: "info", Text: "Logged out", User: name, IP: clientIP(r)})
 		}
-		m.sessions.drop(t)
-		m.closeOpen(func(s *openSession) bool { return s.parent == t })
+		m.endSession(t)
 	}
 	clearSessionCookies(w, r)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -790,6 +1034,8 @@ func (m *Manager) apiTOTPBegin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"secret": b32.EncodeToString(secret), "uri": uri, "qr": qrDataURI(uri)})
 }
 
+var errEnrolled = errors.New("two-factor sign-in was already set up for this account; log in again")
+
 // apiTOTPConfirm checks the first code from the new authenticator, saves it,
 // and returns fresh recovery codes.
 func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
@@ -811,20 +1057,60 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	sealed := m.store.seal(string(ss.totpPending))
 	codes, hashes := newRecoveryCodes()
 	var name string
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		u := d.userByID(ss.userID)
 		if u == nil {
 			return errors.New("no user")
 		}
+		// A sign-in from before there was an authenticator may not replace it.
+		if ss.state == stateEnroll && u.TOTPSecret != "" {
+			return errEnrolled
+		}
+		if err := m.stillValid(tok, u); err != nil {
+			return err
+		}
 		u.TOTPSecret, u.TOTPLastStep, u.RecoveryHashes, name = sealed, st, hashes, u.Username
 		return nil
-	})
+	}); err != nil {
+		if errors.Is(err, errPasswordChanged) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, errEnrolled) || errors.Is(err, errSessionEnded) {
+			m.endSession(tok)
+			clearSessionCookies(w, r)
+			writeErr(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		writeNotSaved(w, err)
+		return
+	}
 	newTok := m.sessions.rotate(tok, stateFull)
+	if newTok == "" {
+		// Ended just after the authenticator was saved. The user can sign in
+		// with it, but this session does not go on.
+		m.endSession(tok)
+		// Replacing it ends the other sessions, unless a reset has removed it
+		// again since: then they are not this one's to end.
+		kept := false
+		m.store.View(func(d *Data) {
+			u := d.userByID(ss.userID)
+			kept = u != nil && u.TOTPSecret == sealed
+		})
+		if ss.state == stateFull && kept {
+			m.dropUser(ss.userID, "")
+		}
+		m.addEvent(Event{Level: "info", Text: "Authenticator app set up by a sign-in that had ended", User: name, IP: clientIP(r), Kind: kindSecurity})
+		clearSessionCookies(w, r)
+		writeErr(w, http.StatusUnauthorized, "your sign-in ended; log in again with the new authenticator")
+		return
+	}
 	setSessionCookie(w, r, newTok)
 	if ss.state == stateFull {
 		m.dropUser(ss.userID, newTok)
 		m.addEvent(Event{Level: "info", Text: "Authenticator app replaced", User: name, IP: clientIP(r), Kind: kindSecurity})
 	} else {
+		m.replaceSession(tok, newTok, ss.userID)
 		m.signedIn(ss.userID)
 		m.addEvent(Event{Level: "info", Text: "Two-factor sign-in set up", User: name, IP: clientIP(r)})
 	}
@@ -843,12 +1129,20 @@ func (m *Manager) apiRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 	}
 	codes, hashes := newRecoveryCodes()
 	u := currentUser(r)
-	_ = m.store.Update(func(d *Data) error {
-		if x := d.userByID(u.ID); x != nil {
-			x.RecoveryHashes = hashes
+	if err := m.store.Update(func(d *Data) error {
+		x := d.userByID(u.ID)
+		if x == nil {
+			return errSessionEnded
 		}
+		if err := m.stillValid(u.Token, x); err != nil {
+			return err
+		}
+		x.RecoveryHashes = hashes
 		return nil
-	})
+	}); err != nil {
+		writeCredentialError(w, err)
+		return
+	}
 	m.audit(r, "info", "", "New recovery codes made (old ones no longer work)")
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 }
@@ -900,12 +1194,22 @@ func (m *Manager) apiPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
-	_ = m.store.Update(func(d *Data) error {
-		if x := d.userByID(u.ID); x != nil {
-			x.PasswordHash = string(nh)
+	if err := m.store.Update(func(d *Data) error {
+		x := d.userByID(u.ID)
+		if x == nil {
+			return errSessionEnded
 		}
+		if err := m.stillValid(u.Token, x); err != nil {
+			return err
+		}
+		x.PasswordHash = string(nh)
 		return nil
-	})
+	}); err != nil {
+		writeCredentialError(w, err)
+		return
+	}
+	// This session goes on; anything it had half set up does not.
+	m.sessions.with(u.Token, func(s *session) { s.pwHash, s.totpPending, s.waPending = string(nh), nil, nil })
 	m.dropUser(u.ID, u.Token)
 	m.audit(r, "info", "", "Password changed (other sessions logged out)")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -941,11 +1245,11 @@ func (m *Manager) apiPasskeyRegisterBegin(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	u := currentUser(r)
 	if err := m.stepUp(r, req.Password, req.Code); err != nil {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	u := currentUser(r)
 	var wu waUser
 	m.store.View(func(d *Data) {
 		if x := d.userByID(u.ID); x != nil {
@@ -1008,14 +1312,20 @@ func (m *Manager) apiPasskeyRegisterFinish(w http.ResponseWriter, r *http.Reques
 		name = "Passkey"
 	}
 	name = trimTo(name, 60)
-	_ = m.store.Update(func(d *Data) error {
+	if err := m.store.Update(func(d *Data) error {
 		x := d.userByID(u.ID)
 		if x == nil {
 			return errors.New("no user")
 		}
+		if err := m.stillValid(u.Token, x); err != nil {
+			return err
+		}
 		x.Passkeys = append(x.Passkeys, Passkey{ID: base64.RawURLEncoding.EncodeToString(cred.ID), Name: name, RPID: rpid, Credential: *cred, Created: time.Now().UTC()})
 		return nil
-	})
+	}); err != nil {
+		writeCredentialError(w, err)
+		return
+	}
 	m.audit(r, "info", "", fmt.Sprintf("Passkey %q added for %s", name, rpid))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1032,7 +1342,7 @@ func (m *Manager) apiPasskeyDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	u, id := currentUser(r), r.PathValue("id")
 	var name string
-	_ = m.store.Update(func(d *Data) error {
+	err := m.store.Update(func(d *Data) error {
 		x := d.userByID(u.ID)
 		if x == nil {
 			return errors.New("no user")
@@ -1050,6 +1360,10 @@ func (m *Manager) apiPasskeyDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "unknown passkey")
 		return
 	}
+	if err != nil {
+		writeNotSaved(w, err)
+		return
+	}
 	m.audit(r, "info", "", fmt.Sprintf("Passkey %q removed", name))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1059,7 +1373,7 @@ func (m *Manager) apiPasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "missing request header")
 		return
 	}
-	if m.tooManyAttempts(clientIP(r), "") {
+	if m.tooManyAttempts(clientIP(r)) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
@@ -1073,7 +1387,12 @@ func (m *Manager) apiPasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"token": m.sessions.putPasskeyLogin(data, rpid), "options": opts})
+	token, err := m.sessions.sealPasskeyLogin(data, rpid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "options": opts})
 }
 
 func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
@@ -1082,13 +1401,17 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ip := clientIP(r)
-	pl := m.sessions.takePasskeyLogin(r.URL.Query().Get("token"))
+	if m.tooManyAttempts(ip) {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
+		return
+	}
+	pl := m.sessions.openPasskeyLogin(r.URL.Query().Get("token"))
 	if pl == nil {
 		writeErr(w, http.StatusBadRequest, "the sign-in expired; try again")
 		return
 	}
 	wa, rpid, err := relyingParty(r)
-	if err != nil || rpid != pl.rpid {
+	if err != nil || rpid != pl.RPID {
 		writeErr(w, http.StatusBadRequest, "passkeys are not available on this address")
 		return
 	}
@@ -1111,11 +1434,15 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		userID, name = found.u.ID, found.u.Username
 		return found, nil
 	}
-	cred, err := wa.FinishDiscoverableLogin(handler, *pl.data, r)
+	cred, err := wa.FinishDiscoverableLogin(handler, pl.Data, r)
 	if err != nil || cred == nil {
 		m.sessions.fail(lockKeysIP(ip))
-		m.addEvent(Event{Level: "warning", Text: "Failed passkey sign-in", IP: ip, Kind: kindSecurity})
+		m.addEvent(Event{Level: "warning", Text: "Failed passkey sign-in", IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "the passkey was not accepted")
+		return
+	}
+	if !m.sessions.usePasskeyLogin(pl) {
+		writeErr(w, http.StatusBadRequest, "the sign-in expired; try again")
 		return
 	}
 	if cred.Authenticator.CloneWarning {
@@ -1125,7 +1452,7 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 	}
 	now := time.Now().UTC()
 	id := base64.RawURLEncoding.EncodeToString(cred.ID)
-	_ = m.store.Update(func(d *Data) error {
+	_ = m.store.UpdateKeep(func(d *Data) error {
 		if u := d.userByID(userID); u != nil {
 			for i := range u.Passkeys {
 				if u.Passkeys[i].ID == id {
@@ -1136,10 +1463,18 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		}
 		return nil
 	})
-	if old := sessionToken(r); old != "" {
-		m.sessions.drop(old)
+	// The passkey must still be theirs: a reset removes it.
+	next, ok := m.newSession(userID, stateFull, ip, func(u *User) bool {
+		return slices.ContainsFunc(u.Passkeys, func(p Passkey) bool { return p.ID == id })
+	})
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "the passkey was not accepted")
+		return
 	}
-	setSessionCookie(w, r, m.sessions.create(userID, stateFull, ip))
+	if old := sessionToken(r); old != "" {
+		m.replaceSession(old, next, userID)
+	}
+	setSessionCookie(w, r, next)
 	m.signedIn(userID)
 	m.addEvent(Event{Level: "info", Text: "Logged in with a passkey", User: name, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

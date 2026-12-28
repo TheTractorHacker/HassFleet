@@ -56,7 +56,7 @@ func TestUsersGroupsAndRights(t *testing.T) {
 	admin := newUser("admin", string(hash), "admin")
 	admin.TOTPSecret = m.store.seal(string(secret))
 	_ = m.store.Update(func(d *Data) error { d.Users = append(d.Users, admin); d.SetupDone = true; return nil })
-	adm := cookiePlain + "=" + m.sessions.create(admin.ID, stateFull, "127.0.0.1")
+	adm := cookiePlain + "=" + testSession(m, admin.ID, stateFull, "127.0.0.1")
 	step := time.Now().Unix() / 30
 
 	// Two groups, three instances.
@@ -111,7 +111,7 @@ func TestUsersGroupsAndRights(t *testing.T) {
 	}
 	var julia *User
 	m.store.View(func(d *Data) { julia = d.userByName("julia") })
-	jul := cookiePlain + "=" + m.sessions.create(julia.ID, stateFull, "127.0.0.1")
+	jul := cookiePlain + "=" + testSession(m, julia.ID, stateFull, "127.0.0.1")
 
 	// Julia sees the Family instances and the Shop, with her level.
 	_, _, list := call("GET", "/api/instances", jul, nil)
@@ -242,7 +242,7 @@ func TestUsersGroupsAndRights(t *testing.T) {
 	})
 
 	// Removing her ends her sessions.
-	jul2 := cookiePlain + "=" + m.sessions.create(julia.ID, stateFull, "127.0.0.1")
+	jul2 := cookiePlain + "=" + testSession(m, julia.ID, stateFull, "127.0.0.1")
 	if code, _, _ := call("DELETE", "/api/users/"+julia.ID, adm, nil); code != 200 {
 		t.Fatalf("delete user: %d", code)
 	}
