@@ -598,9 +598,19 @@ func mayReconnect(d *Data, userID string, in *Instance, moved bool) error {
 		return nil
 	case !mayAddTo(d, u, in.Group):
 		return fmt.Errorf("%w: only someone who may add instances here can change the address", errNotAllowed)
-	case u.Role != "admin" && d.Notify != nil && d.Notify.HAInstance == in.ID:
-		// Whoever chooses the address would receive the notifications.
-		return fmt.Errorf("%w: notifications are sent through this instance, so only an admin can change its address", errNotAllowed)
+	}
+	return mayRepoint(d, u, in)
+}
+
+// mayRepoint guards the ways to put another Home Assistant in an instance's
+// place: a new address, or a new connection key. Whoever does that to the
+// instance that sends the notifications receives them.
+func mayRepoint(d *Data, u *User, in *Instance) error {
+	if u == nil || in == nil || d.level(u, in) < lvlManage {
+		return errNotAllowed
+	}
+	if u.Role != "admin" && d.Notify != nil && d.Notify.HAInstance == in.ID {
+		return fmt.Errorf("%w: notifications are sent through this instance, so only an admin can connect it elsewhere", errNotAllowed)
 	}
 	return nil
 }
@@ -712,10 +722,17 @@ func (m *Manager) apiNewKey(w http.ResponseWriter, r *http.Request) {
 		if in.Mode == "direct" {
 			return errors.New("direct instances do not use a connection key")
 		}
+		if err := mayRepoint(d, d.userByID(currentUser(r).ID), in); err != nil {
+			return err
+		}
 		var err error
 		key, err = m.newCode(d, in)
 		return err
 	})
+	if errors.Is(err, errNotAllowed) {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

@@ -198,3 +198,28 @@ func TestOnlyAnAdminMovesTheNotificationInstance(t *testing.T) {
 		t.Fatal("allowed without rights")
 	}
 }
+
+// A new connection key puts another Home Assistant in the instance's place, so
+// for the one that sends notifications only an admin makes one.
+func TestOnlyAnAdminRekeysTheNotificationInstance(t *testing.T) {
+	m := newTestManager(t)
+	_ = m.store.Update(func(d *Data) error {
+		d.PublicAddress = "fleet.example.com:7443"
+		d.Instances = append(d.Instances, &Instance{ID: "i", Name: "Home", Mode: "app"})
+		d.Notify = &NotifySettings{HAInstance: "i"}
+		return nil
+	})
+	api := newAPI(t, m)
+	u := addUser(t, m, "manager", "user", true)
+	_ = m.store.Update(func(d *Data) error {
+		d.userByID(u.ID).Access = []Grant{{Instance: "i", Level: "manage"}}
+		return nil
+	})
+	theirs := apiClient{t, api.url, cookieOf(m, u, stateFull)}
+	if code, out := theirs.send("POST", "/api/instances/i/key", ""); code != 403 || out["connection_key"] != nil {
+		t.Fatalf("manager: %d %v", code, out)
+	}
+	if code, out := api.send("POST", "/api/instances/i/key", ""); code != 200 {
+		t.Fatalf("admin: %d %v", code, out)
+	}
+}
