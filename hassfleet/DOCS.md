@@ -7,6 +7,8 @@ the guided setup.
 - **Connector port:** 7443. Other instances on your network reach it
   directly. For instances at other sites, forward TCP 7443 to this machine
   (or use Tailscale). The dashboard port does not need to be exposed.
+- **Through a web proxy instead:** set the connector address to `https://` and
+  the dashboard's name. Connectors then need no port besides 443.
 
 If you put a reverse proxy in front of the dashboard, fill in its address
 under **Trusted reverse proxies** (`trusted_proxies`) in this app's

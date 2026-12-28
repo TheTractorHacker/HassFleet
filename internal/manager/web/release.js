@@ -2,6 +2,13 @@
 // a test checks that the current version has one.
 const RELEASES = [
   {
+    version: "0.14.0",
+    notes: [
+      "Connectors can come in through your web proxy: enter https:// and your dashboard's name as the connector address. No other port is needed. They need connector 0.14.0.",
+      "For a TCP proxy in front of port 7443, HassFleet can read the PROXY protocol, so each connector keeps its own address (HASSFLEET_PROXY_PROTOCOL_FROM, or the app option).",
+    ],
+  },
+  {
     version: "0.13.0",
     notes: [
       "Security fixes: tighter limits on signing in and on the connector port, invite links end with the admin who made them, and instances opened through HassFleet close more reliably.",

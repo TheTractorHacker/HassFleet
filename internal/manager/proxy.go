@@ -16,14 +16,15 @@ import (
 
 // parseProxies reads a list of addresses and networks, such as
 // "192.168.1.5, 172.30.32.0/23", separated by commas or spaces.
-func parseProxies(list string) ([]netip.Prefix, error) {
+// what names the list in an error.
+func parseProxies(what, list string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, s := range strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
 			a, aerr := netip.ParseAddr(s)
 			if aerr != nil || a.Zone() != "" {
-				return nil, fmt.Errorf("trusted proxies: %q is not an IP address or network", s)
+				return nil, fmt.Errorf("%s: %q is not an IP address or network", what, s)
 			}
 			a = a.Unmap()
 			p = netip.PrefixFrom(a, a.BitLen())

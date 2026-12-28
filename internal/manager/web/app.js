@@ -150,7 +150,7 @@ function setTheme(t) {
 }
 
 function isLoopback(addr) {
-  const host = String(addr || "").replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
+  const host = String(addr || "").replace(/^https?:\/\//i, "").replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
   return host === "localhost" || host === "::1" || host.startsWith("127.");
 }
 
@@ -857,15 +857,17 @@ function renderSetup(step, error = "") {
 
   if (step === 3) {
     const port = S.me.control_port || "7443";
-    const suggested = S.me.public_address || `${location.hostname}:${port}`;
+    // Opened over HTTPS: connectors can come the same way.
+    const suggested = S.me.public_address || (location.protocol === "https:" ? `https://${location.host}` : `${location.hostname}:${port}`);
     app().innerHTML = setupFrame(3, "Where can connectors reach HassFleet?",
-      `<p class="muted">Each Home Assistant runs a small connector that connects <b>out</b> to HassFleet, so your instances need no port forwarding. Only HassFleet needs one reachable port: <b>TCP ${esc(port)}</b>.</p>
+      `<p class="muted">Each Home Assistant runs a small connector that connects <b>out</b> to HassFleet, so your instances need no port forwarding. Only HassFleet must be reachable.</p>
        <ul class="muted" style="padding-left:20px">
+         <li>Through your web proxy (HTTPS): enter <span class="mono">https://</span> and the dashboard's name. No other port is needed. Tell HassFleet the proxy's address too (HASSFLEET_TRUSTED_PROXIES).</li>
          <li>All instances on this network: use this machine's IP or name.</li>
-         <li>Instances elsewhere: use a public name (or Tailscale name) and forward TCP ${esc(port)} to this machine.</li>
+         <li>Without a proxy, instances elsewhere: use a public name (or Tailscale name) and forward TCP ${esc(port)} to this machine.</li>
        </ul>
        ${error ? `<p class="form-error">${esc(error)}</p>` : ""}
-       <div class="field"><label for="sa">Domain or IP address for connectors</label><input id="sa" value="${esc(suggested)}" placeholder="hassfleet.example.com or 192.168.1.20" spellcheck="false"><span class="hint">Port ${esc(port)} is added when you leave it out. You can also change this on the next step or in Settings.</span></div>
+       <div class="field"><label for="sa">Domain or IP address for connectors</label><input id="sa" value="${esc(suggested)}" placeholder="https://hassfleet.example.com or 192.168.1.20" spellcheck="false"><span class="hint">Without https://, port ${esc(port)} is added when you leave it out. You can also change this on the next step or in Settings.</span></div>
        <p class="form-warn" id="sa-warn" ${isLoopback(suggested) ? "" : "hidden"}>"localhost" only works for a connector on this same machine. Use this machine's IP address or a domain name.</p>
        <p class="muted" style="font-size:12px">Certificate fingerprint (connectors check this): <span class="mono">${esc(S.me.fingerprint || "")}</span></p>`,
       `<span class="muted">Step 3 of 5</span><div class="right"><button class="btn filled" id="s-next">Next</button></div>`);
@@ -1032,8 +1034,8 @@ function startWizard(opts) {
     const addr = (S.me && S.me.public_address) || "";
     if (W.editAddr) {
       return `<div class="addr-row editing">
-        <div class="field" style="flex:1;margin:0"><label for="wa">Domain or IP address for connectors</label><input id="wa" value="${esc(addr)}" placeholder="hassfleet.example.com:7443" spellcheck="false">
-        <span class="hint">Instances elsewhere need a public name with TCP ${esc((S.me && S.me.control_port) || "7443")} forwarded to this machine. Saving makes a new key.</span></div>
+        <div class="field" style="flex:1;margin:0"><label for="wa">Domain or IP address for connectors</label><input id="wa" value="${esc(addr)}" placeholder="https://hassfleet.example.com" spellcheck="false">
+        <span class="hint">https:// goes through your web proxy. Without it, instances elsewhere need TCP ${esc((S.me && S.me.control_port) || "7443")} forwarded to this machine. Saving makes a new key.</span></div>
         <div class="addr-btns"><button class="btn plain" data-w="addr-cancel">Cancel</button><button class="btn filled" data-w="addr-save">Save</button></div>
       </div>${W.addrError ? `<p class="form-error">${esc(W.addrError)}</p>` : ""}`;
     }
@@ -1924,7 +1926,7 @@ function appearanceSettings() {
 function connectorsSettings(s) {
   if (!isAdmin()) return "";
   return `<div class="content narrow"><form class="card" id="set-form"><h2>Connectors</h2><div class="card-content">
-      <div class="field"><label for="pa">Domain or IP address for connectors</label><input id="pa" value="${esc(s.public_address)}"><span class="hint">Where connectors dial in. Used in new connection keys.</span></div>
+      <div class="field"><label for="pa">Domain or IP address for connectors</label><input id="pa" value="${esc(s.public_address)}"><span class="hint">Where connectors dial in: https:// for your web proxy, or name:port for the connector port. Used in new connection keys.</span></div>
       <div class="field"><label for="ps">Check every (seconds)</label><input id="ps" type="number" min="30" max="3600" value="${esc(s.poll_seconds)}"></div>
       <div class="field"><label for="bd">Warn when the last backup is older than (days)</label><input id="bd" type="number" min="1" max="90" value="${esc(s.backup_days)}"></div>
       <p class="muted" style="font-size:12px">Certificate fingerprint: <span class="mono">${esc(s.fingerprint)}</span></p>
