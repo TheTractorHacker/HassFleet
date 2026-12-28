@@ -58,7 +58,9 @@ need not be reachable from outside. Inside the WebSocket runs the same TLS as
 on port 7443, with the certificate named in the connection key, so the proxy
 passes it on but cannot read or change it. The proxy must pass WebSockets,
 have a certificate that the connector's machine trusts, and be listed as
-trusted (below). Cloudflare's proxy can be used for this too.
+trusted (below). Cloudflare's proxy can be used for this too. The dashboard
+port takes connectors this way whatever address is set, with the same keys and
+limits as port 7443.
 
 ### Behind a reverse proxy
 

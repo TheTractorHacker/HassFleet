@@ -133,7 +133,8 @@ func (c *Connector) dial(ctx context.Context) (net.Conn, error) {
 		// The proxy's certificate is checked like any web site's.
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: c.RootCAs},
 	}
-	ws, resp, err := dialer.DialContext(ctx, address, nil)
+	// Named, since web proxies may turn away unnamed programs as bots.
+	ws, resp, err := dialer.DialContext(ctx, address, http.Header{"User-Agent": {"HassFleet-Connector/" + c.Version}})
 	if err != nil {
 		if resp != nil {
 			return nil, fmt.Errorf("%s answered %s instead of connecting; check that it leads to HassFleet's dashboard: %w", c.Key.Address, resp.Status, err)

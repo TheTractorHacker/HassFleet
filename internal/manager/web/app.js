@@ -862,7 +862,7 @@ function renderSetup(step, error = "") {
     app().innerHTML = setupFrame(3, "Where can connectors reach HassFleet?",
       `<p class="muted">Each Home Assistant runs a small connector that connects <b>out</b> to HassFleet, so your instances need no port forwarding. Only HassFleet must be reachable.</p>
        <ul class="muted" style="padding-left:20px">
-         <li>Through your web proxy (HTTPS): enter <span class="mono">https://</span> and the dashboard's name. No other port is needed.</li>
+         <li>Through your web proxy (HTTPS): enter <span class="mono">https://</span> and the dashboard's name. No other port is needed. Tell HassFleet the proxy's address too (HASSFLEET_TRUSTED_PROXIES).</li>
          <li>All instances on this network: use this machine's IP or name.</li>
          <li>Without a proxy, instances elsewhere: use a public name (or Tailscale name) and forward TCP ${esc(port)} to this machine.</li>
        </ul>

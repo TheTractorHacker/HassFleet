@@ -33,10 +33,26 @@ func (m *Manager) serveConnect(w http.ResponseWriter, r *http.Request) {
 		remote = net.TCPAddrFromAddrPort(ap)
 	}
 	conn := wsconn.New(ws, remote)
-	done, ok := m.strangers.add(sourceOf(r.RemoteAddr), func() { conn.Close() })
-	if !ok {
+	closeConn := func() { conn.Close() }
+	var done func()
+	var ok bool
+	if ip := clientIP(r); unlistedProxy(r) {
+		// Every connector arrives under the proxy's address, and so does any
+		// stranger: refusing at the limit for one address would let one lock
+		// the connectors out. The oldest makes room instead.
+		m.strangers.note("connectors come in through a proxy at " + ip + " that is not trusted, so they all count as that one address: add it to HASSFLEET_TRUSTED_PROXIES")
+		done = m.strangers.hold("proxy "+sourceOf(r.RemoteAddr), closeConn)
+	} else if done, ok = m.strangers.add(sourceOf(r.RemoteAddr), closeConn); !ok {
 		conn.Close()
 		return
 	}
 	m.handleConnector(tls.Server(conn, m.controlTLS()), done)
+}
+
+// unlistedProxy tells whether r was passed on by a proxy whose word for the
+// sender was not taken: it says it forwards for someone, and the address was
+// not replaced. A replaced one has no port, see proxy.go.
+func unlistedProxy(r *http.Request) bool {
+	_, port, err := net.SplitHostPort(r.RemoteAddr)
+	return r.Header.Get("X-Forwarded-For") != "" && err == nil && port != "0"
 }

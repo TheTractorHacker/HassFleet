@@ -1,12 +1,16 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
+	"log"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,5 +158,43 @@ func TestProxyProtocolListMustBeAddresses(t *testing.T) {
 	_, err := New(Config{DataDir: t.TempDir(), ProxyProtocolFrom: "my-proxy"})
 	if err == nil || !strings.Contains(err.Error(), "PROXY protocol") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// Proxies check the port by connecting and closing. That is no fault to report.
+func TestProxyHealthCheckIsQuiet(t *testing.T) {
+	m := newTestManagerWith(t, Config{ProxyProtocolFrom: "127.0.0.1"})
+	var out syncBuffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	var address string
+	m.store.View(func(d *Data) { address = d.PublicAddress })
+	for i := 0; i < 3; i++ {
+		conn, err := net.Dial("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}
+	time.Sleep(500 * time.Millisecond)
+	if strings.Contains(out.String(), "PROXY header") {
+		t.Fatalf("warned about a health check: %s", out.String())
 	}
 }

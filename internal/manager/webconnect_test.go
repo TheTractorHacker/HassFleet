@@ -33,6 +33,9 @@ func webProxy(t *testing.T, m *Manager, client string) (*httptest.Server, *x509.
 		t.Fatal(err)
 	}
 	proxy := httptest.NewTLSServer(&httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) {
+		if agent := p.In.UserAgent(); !strings.HasPrefix(agent, "HassFleet-Connector/") && !strings.HasPrefix(agent, "Go-http-client") {
+			t.Errorf("user agent %q", agent)
+		}
 		p.SetURL(target)
 		p.Out.Header.Set("X-Forwarded-For", client)
 	}})
@@ -167,4 +170,23 @@ func TestWebAddress(t *testing.T) {
 			t.Errorf("validAddress(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
+}
+
+// Without the proxy listed as trusted everyone shares its address. Strangers
+// who stay half signed in must not keep a connector out.
+func TestStrangersBehindAnUnlistedProxyCannotLockConnectorsOut(t *testing.T) {
+	m := newTestManager(t)
+	proxy, roots := webProxy(t, m, "203.0.113.7")
+	dialer := &websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: roots}}
+	address := "ws" + strings.TrimPrefix(proxy.URL, "http") + wsconn.Path
+	for i := 0; i < maxPendingSource+8; i++ {
+		ws, _, err := dialer.Dial(address, nil)
+		if err != nil {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+		t.Cleanup(func() { ws.Close() })
+	}
+	id, c := webConnector(t, m, proxy.URL, roots)
+	run(t, c)
+	waitFor(t, "the connector gets in", func() bool { return m.testView(id).Online })
 }

@@ -603,13 +603,16 @@ address. Then choose **Add passkey** under **Settings › Security**.
 
 ## Reverse proxy and trusted proxies
 
-Not tried. A reverse proxy gives you HTTPS and a name.
+A reverse proxy gives you HTTPS and a name. The connector part was tried with
+Dunree and a test certificate, not with a real internet connection.
 
 1. Point the proxy at the dashboard, port 8080. It should pass
    `X-Forwarded-For` and `X-Forwarded-Proto`.
 2. For the connectors, set the connector address to `https://` and the
    dashboard's name. They then use this same rule, and need no other port. The
-   proxy passes their WebSocket on but cannot read it.
+   proxy passes their WebSocket on but cannot read it. The dashboard port takes
+   connectors this way whatever address is set. If your proxy blocks bots, let
+   `HassFleet-Connector` through.
 3. Tell HassFleet the proxy's IP address: set the environment variable
    `HASSFLEET_TRUSTED_PROXIES` (more than one: separate with commas) and
    recreate the container.

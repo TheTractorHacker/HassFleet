@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/pires/go-proxyproto"
+
+	"github.com/TheTractorHacker/HassFleet/internal/wsconn"
 )
 
 // proxyHeaderTime is how long a listed proxy has to send its header, which it
@@ -37,11 +39,18 @@ type proxiedConn struct {
 func (c *proxiedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 func (c *proxiedConn) RemoteAddr() net.Addr       { return c.remote }
 
+// errNothingSent is a connection closed without a byte, which is how proxies
+// check that the port answers.
+var errNothingSent = errors.New("nothing was sent")
+
 // readProxyHeader reads the header of a listed proxy and returns the
 // connection with the address of whom it passes on.
 func readProxyHeader(conn net.Conn) (net.Conn, error) {
 	r := bufio.NewReader(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(proxyHeaderTime))
+	if _, err := r.Peek(1); err != nil {
+		return nil, errNothingSent
+	}
 	h, err := proxyproto.Read(r)
 	if err != nil {
 		return nil, err
@@ -68,6 +77,10 @@ func (m *Manager) handleProxied(conn net.Conn, config *tls.Config, held func()) 
 	peer := conn.RemoteAddr().String()
 	from, err := readProxyHeader(conn)
 	held()
+	if errors.Is(err, errNothingSent) {
+		conn.Close()
+		return
+	}
 	if err != nil {
 		m.strangers.note(fmt.Sprintf("closed a connection from %s without a PROXY header (%v): switch on the PROXY protocol there, or take it off HASSFLEET_PROXY_PROTOCOL_FROM", peer, err))
 		conn.Close()
@@ -84,8 +97,12 @@ func (m *Manager) handleProxied(conn net.Conn, config *tls.Config, held func()) 
 // unexpectedProxyHeader tells whether conn failed because it started with a
 // PROXY header where none is read.
 func unexpectedProxyHeader(conn net.Conn) bool {
+	// Only the connector port reads that header, not the dashboard's route.
 	tc, ok := conn.(*tls.Conn)
 	if !ok {
+		return false
+	}
+	if _, web := tc.NetConn().(*wsconn.Conn); web {
 		return false
 	}
 	var bad tls.RecordHeaderError
