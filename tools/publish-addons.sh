@@ -38,7 +38,12 @@ git -C "$root" archive "$ref" hassfleet-connector addons LICENSE THIRD_PARTY_NOT
   { echo "$ref holds another version than $version." >&2; exit 1; }
 gh repo clone "$public" "$work/repo" -- -q
 cd "$work/repo"
-git symbolic-ref HEAD refs/heads/main
+# The first publish finds an empty repository.
+if git rev-parse -q --verify origin/main >/dev/null; then
+  git checkout -qB main origin/main
+else
+  git symbolic-ref HEAD refs/heads/main
+fi
 rm -rf hassfleet-connector
 cp -R "$work/src/hassfleet-connector" .
 cp "$work/src/addons/README.md" "$work/src/addons/repository.yaml" "$work/src/LICENSE" "$work/src/THIRD_PARTY_NOTICES.md" .
