@@ -976,6 +976,32 @@ func TestSSOConfirmNeedsAuthTime(t *testing.T) {
 	}
 }
 
+// The groups may come from user info, the time of the sign-in may not.
+func TestSSOConfirmTakesAuthTimeFromTheIDTokenOnly(t *testing.T) {
+	f := newSSO(t)
+	info := map[string]any{"preferred_username": "ada", "groups": []any{"it-admins"}}
+	claims := map[string]any{"sub": "s", "userinfo": info}
+	ada, to := f.signIn(t, claims)
+	if u, _ := f.account("ada"); to != "/" || u.Role != "admin" {
+		t.Fatalf("%q %+v", to, u)
+	}
+	const invite = `{"role":"admin","password":"","code":""}`
+	info["auth_time"] = time.Now().Unix()
+	if got := f.goThrough(t, ada, "confirm", claims).Header().Get("Location"); got != "/?sso_error=no_auth_time" {
+		t.Fatal(got)
+	}
+	if w := ada.do("POST", "/api/invites", invite); w.Code != 403 {
+		t.Fatalf("confirmed by the auth_time of user info: %d %s", w.Code, w.Body)
+	}
+	// In the ID token it counts, with the groups still from user info.
+	if got := f.goThrough(t, ada, "confirm", signedInNow(claims)).Header().Get("Location"); got != "/" {
+		t.Fatal(got)
+	}
+	if w := ada.do("POST", "/api/invites", invite); w.Code != 200 {
+		t.Fatalf("not confirmed: %d %s", w.Code, w.Body)
+	}
+}
+
 // ssoChanges are what an admin can do while a code is being traded.
 var ssoChanges = map[string]struct {
 	change func(c *SSOSettings)

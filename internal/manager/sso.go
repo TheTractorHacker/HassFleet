@@ -345,7 +345,7 @@ type ssoIdentity struct {
 	issuer, subject string
 	username        string
 	groups          []string
-	authTime        time.Time // zero when the provider did not say
+	authTime        time.Time // of the ID token; zero when it does not say
 }
 
 func (m *Manager) ssoOAuth(c SSOSettings, p *ssoProvider) (*oauth2.Config, error) {
@@ -429,6 +429,12 @@ func (m *Manager) ssoIdentity(ctx context.Context, c SSOSettings, f *ssoFlow, co
 	if azp, ok := claims["azp"].(string); (ok || len(idt.Audience) > 1) && azp != c.ClientID {
 		return nil, errors.New("the ID token was made for another client")
 	}
+	// When the person signed in only counts from the signed ID token, so it is
+	// read before user info is added to the claims.
+	var authTime time.Time // zero when the token does not say
+	if t, ok := claims["auth_time"].(float64); ok {
+		authTime = time.Unix(int64(t), 0)
+	}
 	// Some providers keep the groups out of the ID token.
 	if _, ok := claims[c.groupsClaim()]; !ok && p.oidc.UserInfoEndpoint() != "" {
 		info, err := p.oidc.UserInfo(ctx, oauth2.StaticTokenSource(token))
@@ -449,12 +455,8 @@ func (m *Manager) ssoIdentity(ctx context.Context, c SSOSettings, f *ssoFlow, co
 			}
 		}
 	}
-	id := &ssoIdentity{issuer: idt.Issuer, subject: idt.Subject,
-		username: ssoUsername(claims, idt.Subject), groups: claimStrings(claims[c.groupsClaim()])}
-	if t, ok := claims["auth_time"].(float64); ok {
-		id.authTime = time.Unix(int64(t), 0)
-	}
-	return id, nil
+	return &ssoIdentity{issuer: idt.Issuer, subject: idt.Subject, authTime: authTime,
+		username: ssoUsername(claims, idt.Subject), groups: claimStrings(claims[c.groupsClaim()])}, nil
 }
 
 // claimStrings reads a claim that lists names; a single one may come alone.
