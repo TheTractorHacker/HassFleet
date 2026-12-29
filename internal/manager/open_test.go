@@ -519,6 +519,35 @@ func TestOpenGivenUpBeforeTheAnswer(t *testing.T) {
 	}
 }
 
+// Home Assistant had the request and hung up: that counts too.
+func TestOpenRequestNotAnswered(t *testing.T) {
+	f := newOpenFleet(t, true)
+	f.on(t)
+	b := newBrowser(t, f.addr)
+	if code, body := b.enter(f.link(t)); code != 200 {
+		t.Fatalf("enter: %d %s", code, body)
+	}
+	b.do("POST", f.base+"/drop", strings.NewReader("x"))
+	waitFor(t, "in the activity", func() bool { return f.opened() == 1 })
+}
+
+// Home Assistant cannot pass its own answer off as the connector's refusal,
+// which would leave the opening out of the activity.
+func TestOpenHomeAssistantCannotPretendToBeRefused(t *testing.T) {
+	f := newOpenFleet(t, true)
+	f.on(t)
+	b := newBrowser(t, f.addr)
+	if code, body := b.enter(f.link(t)); code != 200 {
+		t.Fatalf("enter: %d %s", code, body)
+	}
+	if code, body, _ := b.do("GET", f.base+"/pretend", nil); code != 200 || body != "from Home Assistant" {
+		t.Fatalf("%d %s", code, body)
+	}
+	if f.opened() != 1 {
+		t.Fatal("not in the activity")
+	}
+}
+
 // opened counts the lines of the activity log that say it was opened.
 func (f openFleet) opened() (n int) {
 	f.m.mu.Lock()

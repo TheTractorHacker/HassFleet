@@ -417,6 +417,18 @@ func NewFake() *Fake {
 		s.mu.Unlock()
 		<-r.Context().Done()
 	})
+	// Takes the request and hangs up without an answer.
+	mux.HandleFunc("/drop", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if c, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			c.Close()
+		}
+	})
+	// Answers as if the connector had refused.
+	mux.HandleFunc("/pretend", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Hassfleet-Error", "not really")
+		_, _ = w.Write([]byte("from Home Assistant"))
+	})
 	mux.HandleFunc("GET /api/config", auth(func(w http.ResponseWriter, r *http.Request) {
 		cfg := map[string]any{
 			"version": "2026.11.3", "location_name": "Thuis", "time_zone": "Europe/Amsterdam",

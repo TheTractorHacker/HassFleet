@@ -96,6 +96,9 @@ func (m *Manager) newOpener() *opener {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if why := oneLine(resp.Header.Get(proto.OpenErrorHeader), maxError); why != "" {
+				if why == proto.OpenNoAnswer {
+					m.reached(resp.Request) // passed on, so it may have done something
+				}
 				return openError(trimTo(why, 400))
 			}
 			m.reached(resp.Request)

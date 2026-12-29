@@ -81,8 +81,13 @@ func newOpener(c *Connector) *opener {
 			}
 			dropProxyHeaders(pr.Out.Header)
 		},
+		// Only the connector says that it refused something.
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Del(proto.OpenErrorHeader)
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			refuse(w, "Home Assistant does not answer")
+			refuse(w, proto.OpenNoAnswer)
 		},
 	}
 	srv := &http.Server{Handler: o, ReadHeaderTimeout: time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 1 << 16, ErrorLog: quiet}
@@ -163,7 +168,7 @@ func (o *opener) askLogin(ctx context.Context, target *url.URL) error {
 	}
 	resp, err := o.client.Do(req)
 	if err != nil {
-		return errors.New("Home Assistant does not answer")
+		return errors.New("Home Assistant cannot be reached")
 	}
 	defer resp.Body.Close()
 	var out struct {

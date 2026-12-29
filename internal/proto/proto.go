@@ -62,6 +62,12 @@ const (
 // the connector instead of Home Assistant, and says what is wrong.
 const OpenErrorHeader = "X-Hassfleet-Error"
 
+// OpenNoAnswer is what a connector says there when it passed the request on and
+// got no answer: Home Assistant may have acted on it. What it refuses to pass on
+// is said otherwise. An older connector also says this when Home Assistant does
+// not answer beforehand, which only records an opening too many.
+const OpenNoAnswer = "Home Assistant does not answer"
+
 // Hello is the first message a connector sends after the TLS handshake.
 // A new connector sends the one-time Code from its connection key; after
 // that it authenticates with the Token the manager handed out.

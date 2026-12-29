@@ -13,7 +13,7 @@ Customer accounts, and security fixes. Connectors need no update.
 - Alert addresses get the offline, back online and backup alerts of their own customer's instances, through the e-mail notification channel.
 - Moving an instance to another customer ends an unused connection key and what is open of it through HassFleet. Removing a customer also removes its customer accounts and invite links.
 - Instance views say whether the caller can open Home Assistant now, and if not, why.
-- Opening through HassFleet: what the connector refuses (for example because of `trusted_networks`) is no longer listed under **Open now** or recorded as opened. Both now begin when Home Assistant gets the first request, not when the link is used.
+- Opening through HassFleet: what the connector refuses (for example because of `trusted_networks`) is no longer listed under **Open now** or recorded as opened. Both now begin when Home Assistant gets the first request, not when the link is used. A request that was passed on but never answered still counts. Update the connector too, so that Home Assistant cannot pass its own answer off as the connector's refusal.
 - The guides say that a reverse proxy must allow large uploads for opened homes, with an nginx example, and that a customer's own people need **Let their people open their homes**.
 - Do not go back to an older HassFleet while customer accounts exist: it reads one as a user with rights on that group, and shows it more.
 
