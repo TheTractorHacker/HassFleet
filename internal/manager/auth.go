@@ -68,18 +68,23 @@ const (
 
 // User is someone who can sign in to HassFleet.
 type User struct {
-	ID             string     `json:"id"`
-	Username       string     `json:"username"`
-	PasswordHash   string     `json:"password_hash"`
-	Role           string     `json:"role"`
-	TOTPSecret     string     `json:"totp_secret,omitempty"` // sealed
-	TOTPLastStep   int64      `json:"totp_last_step,omitempty"`
-	RecoveryHashes []string   `json:"recovery_hashes,omitempty"`
-	Handle         string     `json:"handle"` // WebAuthn user handle, base64url
-	Passkeys       []Passkey  `json:"passkeys,omitempty"`
-	Created        time.Time  `json:"created"`
-	Access         []Grant    `json:"access,omitempty"` // for role "user"
-	LastLogin      *time.Time `json:"last_login,omitempty"`
+	ID             string    `json:"id"`
+	Username       string    `json:"username"`
+	PasswordHash   string    `json:"password_hash"`
+	Role           string    `json:"role"`
+	TOTPSecret     string    `json:"totp_secret,omitempty"` // sealed
+	TOTPLastStep   int64     `json:"totp_last_step,omitempty"`
+	RecoveryHashes []string  `json:"recovery_hashes,omitempty"`
+	Handle         string    `json:"handle"` // WebAuthn user handle, base64url
+	Passkeys       []Passkey `json:"passkeys,omitempty"`
+	Created        time.Time `json:"created"`
+	Access         []Grant   `json:"access,omitempty"` // for roles "user" and "customer"
+	// An account that is connected to an identity provider: who it is there.
+	// One that the provider manages has no password of its own.
+	SSOIssuer    string     `json:"sso_issuer,omitempty"`
+	SSOSubject   string     `json:"sso_subject,omitempty"`
+	ManagedBySSO bool       `json:"managed_by_sso,omitempty"`
+	LastLogin    *time.Time `json:"last_login,omitempty"`
 }
 
 // signedIn records a completed sign-in.
@@ -598,7 +603,8 @@ func (m *Manager) loggedIn(r *http.Request) bool {
 }
 
 // guard requires a full session, and for changes a custom header so another
-// site cannot submit forms on the user's behalf.
+// site cannot submit forms on the user's behalf. A customer gets through only
+// on the routes in customerRoutes.
 func (m *Manager) guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Header.Get("X-HassFleet") != "1" {
@@ -621,6 +627,10 @@ func (m *Manager) guard(h http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "please log in")
 			return
 		}
+		if ru.Role == roleCustomer && !customerRoutes[r.Pattern] {
+			writeErr(w, http.StatusForbidden, errStaffOnly)
+			return
+		}
 		h(w, r.WithContext(context.WithValue(r.Context(), userKey, ru)))
 		if r.Method != http.MethodGet {
 			// The change may mean that someone no longer may have an instance open.
@@ -628,6 +638,8 @@ func (m *Manager) guard(h http.HandlerFunc) http.HandlerFunc {
 		}
 	}
 }
+
+const errStaffOnly = "only your IT team can do this"
 
 // pending allows a request from a session in one of the given states.
 func (m *Manager) pending(states ...string) func(r *http.Request) (*session, string, bool) {
@@ -661,7 +673,7 @@ func (m *Manager) audit(r *http.Request, level string, in *Instance, text string
 
 // auditKind marks account and access changes as security notifications.
 func auditKind(text string) string {
-	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "User ", "Sign-in reset link", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup"} {
+	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup"} {
 		if strings.HasPrefix(text, p) {
 			return kindSecurity
 		}

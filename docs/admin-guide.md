@@ -23,7 +23,7 @@ addresses and numbers will differ.
 6. [Restarts](#restarts)
 7. [Backups and backup copies](#backups-and-backup-copies)
 8. [HassFleet's own backup and restore](#hassfleets-own-backup-and-restore)
-9. [People, groups and rights](#people-groups-and-rights)
+9. [People, customers and rights](#people-customers-and-rights)
 10. [Notifications](#notifications)
 11. [Settings](#settings)
 12. [Security](#security)
@@ -428,7 +428,7 @@ Connectors dial the address that was in their connection key. If that address
 now leads to the new computer, they come back by themselves. If it does not,
 give each connector a new key.
 
-## People, groups and rights
+## People, customers and rights
 
 ### Rights
 
@@ -436,11 +436,11 @@ give each connector a new key.
 |---|---|
 | **View** | See status, updates, repairs, the log and activity |
 | **Update** | Also install and skip updates, check now, make backups, and restart or reboot |
-| **Manage** | Also rename, replace the token, make connection keys, remove, keep, switch on and download backup copies, and open through HassFleet. Given on a whole group, it also lets the person add instances to that group |
-| **Admin** | Everything, including people, groups and settings |
+| **Manage** | Also rename, replace the token, make connection keys, remove, keep, switch on and download backup copies, and open through HassFleet. Given on a whole customer, it also lets the person add instances to that customer |
+| **Admin** | Everything, including people, customers and settings |
 
 Changing the URL of a direct connection also needs the right to add instances
-to its group. If HassFleet sends its notifications through an instance, only an
+to its customer. If HassFleet sends its notifications through an instance, only an
 admin can connect that instance somewhere else.
 
 Note that the invite window describes **Update** only as installing updates and
@@ -448,12 +448,62 @@ checking. It also allows restarting and backing up.
 
 People see only the instances they have a level for.
 
-### Groups
+The table and the steps above and below are about your own people (**admin**
+and **user** accounts). Your customers' people get **customer** accounts.
 
-1. Go to **Settings › People**, choose **Add group**, enter a name such as
-   *Family* and choose **Save**.
-2. On **Fleet**, open an instance's ⋮ menu, choose **Move to group**, pick the
-   group and choose **Move**.
+### Customers
+
+A customer is a set of instances, such as *Family* or *Jansen BV* (HassFleet
+0.14 and older called it a group). An instance belongs to at most one.
+
+For each customer an admin can set:
+
+- **External ID**: what another system of yours calls this customer.
+- **Sign-in group** and **level**: for single sign-on, the group at your
+  identity provider whose members are this customer's people. It must differ
+  from every other customer's and from the admin group.
+- **Allow opening**: the customer's own people may open their Home Assistant
+  through HassFleet. The connector there must still allow it, opening must be
+  switched on for the instance, and Home Assistant still asks for its login.
+- **Alert e-mails**: these addresses get the offline, back online and backup
+  alerts of this customer's instances, and nothing about other instances. It
+  uses the mail server under [Notifications](#notifications), which must be
+  switched on.
+
+### Customer accounts
+
+A customer account belongs to one customer, at **view** or **update**. Make one
+with an invite link for that customer, or change an existing person's role.
+
+| | View | Update |
+|---|---|---|
+| See the customer's instances: status, updates, repairs, trends, backups and activity | yes | yes |
+| Check now, install and skip updates, make a backup | no | yes |
+| Open Home Assistant through HassFleet, when **Allow opening** is on | yes | yes |
+| Change their own password, two-factor, passkeys and sessions | yes | yes |
+
+They cannot do anything else: no settings, people, restarts, logs, keys, tokens
+or downloads of backup copies, and no adding, renaming, moving or removing.
+
+What they are told:
+
+- Staff are shown as **IT team**. No network addresses, no direct or internal
+  URLs, and nothing about connection keys or tokens.
+- Activity and trends only of the time the instance has been theirs. Lines
+  recorded before HassFleet kept the customer with them are not shown. For
+  instances that were in a group before the update, their time starts at the
+  update.
+
+**Moving an instance** to another customer, or out of one, ends a connection
+key that was not used yet, closes what people have open through HassFleet and
+removes the old customer's access at once. Rights you gave your own staff on
+the instance itself stay.
+
+**Removing a customer** also removes its customer accounts and open invite
+links. Its instances stay, without a customer.
+
+An older HassFleet reads a customer account as a user with rights on that one
+group, and then shows it more than described here.
 
 ### Invite a person
 
@@ -461,7 +511,7 @@ People see only the instances they have a level for.
 
    ![The People settings with the Invite person and Add group buttons](images/settings-people.png)
 
-2. Choose **User** or **Admin**. For a user, choose a level per group or per
+2. Choose **User** or **Admin**. For a user, choose a level per customer or per
    instance.
 
    ![The invite window with the choice between User and Admin and a level per instance](images/invite.png)
@@ -534,7 +584,7 @@ not arrive while it cannot reach that instance.
 
 | Section | What is there |
 |---|---|
-| **People** | Invitations, rights, groups |
+| **People** | Invitations, rights, customers |
 | **Notifications** | See above |
 | **Connectors** | Connector address, check interval, backup warning, opening Home Assistant |
 | **Backups** | Backup copies and HassFleet's own backup |

@@ -68,7 +68,7 @@ Passkeys were not tried as part of this guide.
 
 ## What you are allowed to do
 
-The admin gives you a level for each instance or group of instances. You only
+The admin gives you a level for each instance or customer (group of instances). You only
 see the instances you have a level for. On an instance's page, under its name,
 HassFleet shows **you can view** or **you can view and update**. Nothing is
 shown there if you can manage it.
@@ -87,8 +87,14 @@ shown there if you can manage it.
 | Switch on **Copy every new backup to HassFleet**, and download copies | no | no | yes |
 | Open through HassFleet | no | no | yes |
 
-With Manage on a whole **group**, you can also add instances to that group.
+With Manage on a whole **customer**, you can also add instances to that customer.
 Admins can do everything, including inviting people and changing settings.
+
+With a **customer** account, from your IT company, you see only your own
+instances. With view rights you can look; with update rights you can also check
+now, install and skip updates and make backups, but not restart. You can open
+Home Assistant through HassFleet when your IT team allows it. You do not see the
+log or change settings, and in **Activity** your IT team appears as **IT team**.
 
 Signing in to Home Assistant itself is separate: HassFleet does not give you a
 Home Assistant account.

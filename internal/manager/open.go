@@ -6,10 +6,11 @@ package manager
 // in the browser per address, and so that a page of an instance never shares
 // an address with the dashboard.
 //
-// Someone who may manage the instance gets a ticket from the dashboard, which
-// works once and for a minute. On the instance's own address it is exchanged
-// for a cookie that is only sent there. The requests then go over the
-// connector's link. Home Assistant still asks for its own login.
+// Someone who may manage the instance, or one of its customer's people when
+// that customer may, gets a ticket from the dashboard, which works once and
+// for a minute. On the instance's own address it is exchanged for a cookie
+// that is only sent there. The requests then go over the connector's link.
+// Home Assistant still asks for its own login.
 
 import (
 	"context"
@@ -334,13 +335,13 @@ func (m *Manager) byHost(dashboard http.Handler) http.Handler {
 // open. An offline instance is not an error here.
 func (m *Manager) mayOpen(userID, instID string) error {
 	var in Instance
-	lv := lvlNone
+	allowed := false
 	m.store.View(func(d *Data) {
 		if p, u := d.instance(instID), d.userByID(userID); p != nil && u != nil && d.OpenDomain != "" {
-			in, lv = *p, d.level(u, p)
+			in, allowed = *p, d.mayOpenBy(u, p)
 		}
 	})
-	if lv < lvlManage {
+	if !allowed {
 		return openError("you may not open this instance")
 	}
 	if in.Mode == "direct" || !in.OpenOn {
@@ -352,6 +353,31 @@ func (m *Manager) mayOpen(userID, instID string) error {
 		return openError("the connector on " + in.Name + " does not allow opening from HassFleet")
 	}
 	return nil
+}
+
+// openBlocker says why in cannot be opened through HassFleet now, or "": the
+// first of the things that are missing. allowed tells whether the person may,
+// and domain whether an admin set the domain.
+func (m *Manager) openBlocker(in Instance, allowed, domain bool) string {
+	switch {
+	case !allowed:
+		return "not_allowed"
+	case in.Mode == "direct":
+		return "not_connector"
+	case !domain:
+		return "no_domain"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch l := m.live[in.ID]; {
+	case l == nil || l.sess == nil: // what the connector allows is not known
+		return "offline"
+	case !l.opening:
+		return "owner_off"
+	case !in.OpenOn:
+		return "switch_off"
+	}
+	return ""
 }
 
 // closeOpen ends the sessions that match and returns how many.
@@ -698,11 +724,17 @@ func (m *Manager) openViewOf(in Instance, allowed bool) *openView {
 
 // apiOpen gives a ticket to open the instance.
 func (m *Manager) apiOpen(w http.ResponseWriter, r *http.Request) {
-	in, _, ok := m.need(w, r, lvlManage)
+	in, _, ok := m.need(w, r, lvlView)
 	if !ok {
 		return
 	}
 	u := currentUser(r)
+	allowed := false
+	m.store.View(func(d *Data) { allowed = d.mayOpenBy(d.userByID(u.ID), d.instance(in.ID)) })
+	if !allowed {
+		writeErr(w, http.StatusForbidden, "you may not do this for "+in.Name)
+		return
+	}
 	if err := m.mayOpen(u.ID, in.ID); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return

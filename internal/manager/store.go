@@ -39,6 +39,9 @@ type Instance struct {
 	URL         string    `json:"url,omitempty"`       // direct mode
 	EncToken    string    `json:"enc_token,omitempty"` // direct mode, AES-GCM
 	Group       string    `json:"group,omitempty"`     // Group.ID
+	// GroupSince is when it joined that customer: what is known from before
+	// is not the customer's to see.
+	GroupSince *time.Time `json:"group_since,omitempty"`
 	// OpenURL is the address people use to open this Home Assistant, set
 	// by hand when HassFleet cannot tell.
 	OpenURL string `json:"open_url,omitempty"`
@@ -70,6 +73,16 @@ type Data struct {
 	RetiredNames  []string        `json:"retired_names,omitempty"` // open names of removed instances
 	Groups        []*Group        `json:"groups,omitempty"`
 	Invites       []*Invite       `json:"invites,omitempty"`
+	SSO           *SSOSettings    `json:"sso,omitempty"`
+}
+
+// SSOSettings is how people sign in through an identity provider. Customers
+// have their sign-in group checked against it, and the sign-in page is told
+// its name.
+type SSOSettings struct {
+	Enabled    bool   `json:"enabled"`
+	Label      string `json:"label,omitempty"`       // on the sign-in button
+	AdminGroup string `json:"admin_group,omitempty"` // whose members are admins
 }
 
 // Store guards Data and writes it atomically.
@@ -134,6 +147,14 @@ func (d *Data) normalize() {
 	// Names from before control characters were taken out of them.
 	for _, in := range d.Instances {
 		in.Name = cleanName(in.Name)
+		// Data of an older version does not say since when an instance is in
+		// its group, and it may have been in another one before: from now.
+		if in.Group == "" {
+			in.GroupSince = nil
+		} else if in.GroupSince == nil {
+			now := time.Now().UTC()
+			in.GroupSince = &now
+		}
 	}
 	for _, g := range d.Groups {
 		g.Name = cleanName(g.Name)

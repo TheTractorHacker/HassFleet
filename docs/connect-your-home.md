@@ -33,6 +33,10 @@ The owner, and anyone the owner gives access to your Home Assistant, can see:
 - disk, memory and processor use, only with the connector app on Home
   Assistant OS or Supervised
 
+The owner can also give you, or others in your household or company, a
+**customer** account. It shows only that customer's Home Assistants, and less
+than the list above: no log lines and no network or web addresses.
+
 ### What the owner can do through HassFleet
 
 The owner, and people the owner gives enough rights, can:
@@ -244,9 +248,9 @@ Copies that HassFleet already has stay there.
 
 ## Opening your Home Assistant through HassFleet
 
-This lets people who have Manage rights on your instance open your Home
-Assistant in their browser through HassFleet, even if it cannot be reached from
-outside. They still have to sign in to your Home Assistant. It only works with
+This lets people who have Manage rights on your instance, and your own
+customer accounts when the owner allows that, open your Home Assistant in their
+browser through HassFleet, even if it cannot be reached from outside. They still have to sign in to your Home Assistant. It only works with
 a connector. This feature was not tried as part of this guide.
 
 It is off until you allow it. App: switch on **Allow opening from HassFleet** in

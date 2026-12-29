@@ -61,6 +61,18 @@ func writeNotSaved(w http.ResponseWriter, err error) {
 	writeErr(w, http.StatusInternalServerError, "HassFleet could not save this, so nothing changed. Check that its data folder is writable and has free space")
 }
 
+// writeActionErr answers an action on an instance that did not work. What Home
+// Assistant or the connector said can name addresses; a customer is not told.
+func writeActionErr(w http.ResponseWriter, r *http.Request, err error) {
+	msg := err.Error()
+	var from outsideError
+	if currentUser(r).Role == roleCustomer && errors.As(err, &from) {
+		log.Printf("action of a customer failed: %q", msg)
+		msg = "Home Assistant did not do this; ask your IT team"
+	}
+	writeErr(w, http.StatusBadRequest, msg)
+}
+
 // ---- HTTP server --------------------------------------------------------
 
 func (m *Manager) serveHTTP() error {
@@ -76,9 +88,24 @@ var staticTag = strconv.FormatInt(time.Now().UnixNano(), 36)
 
 func (m *Manager) Handler() http.Handler {
 	mux := http.NewServeMux()
+	for _, rt := range m.routes() {
+		mux.HandleFunc(rt.pattern, rt.handler)
+	}
+	return m.clientAddress(m.byHost(securityHeaders(mux)))
+}
+
+// route is one pattern of the dashboard's mux.
+type route struct {
+	pattern string
+	handler http.HandlerFunc
+}
+
+// routes is every route there is. What a signed-in customer may call of them
+// is in customerRoutes; a test wants a decision on each.
+func (m *Manager) routes() []route {
 	static, _ := fs.Sub(webFS, "web")
 	files := http.FileServer(http.FS(static))
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+	page := func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" && !strings.Contains(r.URL.Path, ".") {
 			r.URL.Path = "/"
 		}
@@ -87,80 +114,81 @@ func (m *Manager) Handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("ETag", `"`+staticTag+r.URL.Path+`"`)
 		files.ServeHTTP(w, r)
-	})
+	}
 
-	mux.HandleFunc("GET /api/state", m.apiState)
-	mux.HandleFunc("POST /api/setup/admin", m.apiSetupAdmin)
-	mux.HandleFunc("POST /api/setup/restore", m.apiSetupRestore)
-	mux.HandleFunc("POST /api/login", m.apiLogin)
-	mux.HandleFunc("POST /api/login/mfa", m.apiLoginMFA)
-	mux.HandleFunc("POST /api/login/passkey/begin", m.apiPasskeyLoginBegin)
-	mux.HandleFunc("POST /api/login/passkey/finish", m.apiPasskeyLoginFinish)
-	mux.HandleFunc("POST /api/logout", m.apiLogout)
-	mux.HandleFunc("POST /api/2fa/begin", m.apiTOTPBegin)
-	mux.HandleFunc("POST /api/2fa/confirm", m.apiTOTPConfirm)
+	return []route{
+		{"GET /", page},
+		{"GET /api/state", m.apiState},
+		{"POST /api/setup/admin", m.apiSetupAdmin},
+		{"POST /api/setup/restore", m.apiSetupRestore},
+		{"POST /api/login", m.apiLogin},
+		{"POST /api/login/mfa", m.apiLoginMFA},
+		{"POST /api/login/passkey/begin", m.apiPasskeyLoginBegin},
+		{"POST /api/login/passkey/finish", m.apiPasskeyLoginFinish},
+		{"POST /api/logout", m.apiLogout},
+		{"POST /api/2fa/begin", m.apiTOTPBegin},
+		{"POST /api/2fa/confirm", m.apiTOTPConfirm},
 
-	mux.HandleFunc("GET /api/security", m.guard(m.apiSecurity))
-	mux.HandleFunc("POST /api/security/recovery", m.guard(m.apiRecoveryCodes))
-	mux.HandleFunc("POST /api/security/logout-others", m.guard(m.apiLogoutOthers))
-	mux.HandleFunc("POST /api/passkeys/begin", m.guard(m.apiPasskeyRegisterBegin))
-	mux.HandleFunc("POST /api/passkeys/finish", m.guard(m.apiPasskeyRegisterFinish))
-	mux.HandleFunc("DELETE /api/passkeys/{id}", m.guard(m.apiPasskeyDelete))
+		{"GET /api/security", m.guard(m.apiSecurity)},
+		{"POST /api/security/recovery", m.guard(m.apiRecoveryCodes)},
+		{"POST /api/security/logout-others", m.guard(m.apiLogoutOthers)},
+		{"POST /api/passkeys/begin", m.guard(m.apiPasskeyRegisterBegin)},
+		{"POST /api/passkeys/finish", m.guard(m.apiPasskeyRegisterFinish)},
+		{"DELETE /api/passkeys/{id}", m.guard(m.apiPasskeyDelete)},
 
-	mux.HandleFunc("POST /api/invite/check", m.apiInviteCheck)
-	mux.HandleFunc("POST /api/invite/accept", m.apiInviteAccept)
+		{"POST /api/invite/check", m.apiInviteCheck},
+		{"POST /api/invite/accept", m.apiInviteAccept},
 
-	mux.HandleFunc("POST /api/setup/address", m.admin(m.apiSetupAddress))
-	mux.HandleFunc("POST /api/setup/finish", m.admin(m.apiSetupFinish))
-	mux.HandleFunc("GET /api/settings", m.guard(m.apiGetSettings))
-	mux.HandleFunc("PUT /api/settings", m.admin(m.apiPutSettings))
-	mux.HandleFunc("PUT /api/settings/open", m.admin(m.apiOpenDomain))
-	mux.HandleFunc("POST /api/self-backup", m.admin(m.apiSelfBackup))
-	mux.HandleFunc("GET /api/notify", m.admin(m.apiGetNotify))
-	mux.HandleFunc("PUT /api/notify", m.admin(m.apiPutNotify))
-	mux.HandleFunc("POST /api/notify/test", m.admin(m.apiTestNotify))
-	mux.HandleFunc("PUT /api/notify/weekly", m.admin(m.apiPutWeekly))
-	mux.HandleFunc("POST /api/notify/weekly", m.admin(m.apiSendWeekly))
-	mux.HandleFunc("GET /api/notify/services", m.admin(m.apiNotifyServices))
+		{"POST /api/setup/address", m.admin(m.apiSetupAddress)},
+		{"POST /api/setup/finish", m.admin(m.apiSetupFinish)},
+		{"GET /api/settings", m.guard(m.apiGetSettings)},
+		{"PUT /api/settings", m.admin(m.apiPutSettings)},
+		{"PUT /api/settings/open", m.admin(m.apiOpenDomain)},
+		{"POST /api/self-backup", m.admin(m.apiSelfBackup)},
+		{"GET /api/notify", m.admin(m.apiGetNotify)},
+		{"PUT /api/notify", m.admin(m.apiPutNotify)},
+		{"POST /api/notify/test", m.admin(m.apiTestNotify)},
+		{"PUT /api/notify/weekly", m.admin(m.apiPutWeekly)},
+		{"POST /api/notify/weekly", m.admin(m.apiSendWeekly)},
+		{"GET /api/notify/services", m.admin(m.apiNotifyServices)},
 
-	mux.HandleFunc("GET /api/users", m.admin(m.apiListUsers))
-	mux.HandleFunc("PATCH /api/users/{id}", m.admin(m.apiUpdateUser))
-	mux.HandleFunc("DELETE /api/users/{id}", m.admin(m.apiDeleteUser))
-	mux.HandleFunc("POST /api/users/{id}/reset", m.admin(m.apiResetUser))
-	mux.HandleFunc("POST /api/invites", m.admin(m.apiCreateInvite))
-	mux.HandleFunc("DELETE /api/invites/{id}", m.admin(m.apiDeleteInvite))
-	mux.HandleFunc("GET /api/groups", m.guard(m.apiListGroups))
-	mux.HandleFunc("POST /api/groups", m.admin(m.apiAddGroup))
-	mux.HandleFunc("PATCH /api/groups/{id}", m.admin(m.apiRenameGroup))
-	mux.HandleFunc("DELETE /api/groups/{id}", m.admin(m.apiDeleteGroup))
-	mux.HandleFunc("POST /api/password", m.guard(m.apiPassword))
-	mux.HandleFunc("GET /api/events", m.guard(m.apiEvents))
+		{"GET /api/users", m.admin(m.apiListUsers)},
+		{"PATCH /api/users/{id}", m.admin(m.apiUpdateUser)},
+		{"DELETE /api/users/{id}", m.admin(m.apiDeleteUser)},
+		{"POST /api/users/{id}/reset", m.admin(m.apiResetUser)},
+		{"POST /api/invites", m.admin(m.apiCreateInvite)},
+		{"DELETE /api/invites/{id}", m.admin(m.apiDeleteInvite)},
+		{"GET /api/groups", m.guard(m.apiListGroups)},
+		{"POST /api/groups", m.admin(m.apiAddGroup)},
+		{"PATCH /api/groups/{id}", m.admin(m.apiRenameGroup)},
+		{"DELETE /api/groups/{id}", m.admin(m.apiDeleteGroup)},
+		{"POST /api/password", m.guard(m.apiPassword)},
+		{"GET /api/events", m.guard(m.apiEvents)},
 
-	mux.HandleFunc("GET /api/instances", m.guard(m.apiListInstances))
-	mux.HandleFunc("POST /api/instances", m.guard(m.apiAddInstance))
-	mux.HandleFunc("GET /api/instances/{id}", m.guard(m.apiGetInstance))
-	mux.HandleFunc("PATCH /api/instances/{id}", m.guard(m.apiRenameInstance))
-	mux.HandleFunc("POST /api/instances/{id}/skip", m.guard(m.apiSkip))
-	mux.HandleFunc("PUT /api/instances/{id}/token", m.guard(m.apiInstanceToken))
-	mux.HandleFunc("POST /api/instances/{id}/restart", m.guard(m.apiRestart))
-	mux.HandleFunc("POST /api/restart", m.guard(m.apiRestartMany))
-	mux.HandleFunc("POST /api/instances/{id}/backup", m.guard(m.apiBackup))
-	mux.HandleFunc("POST /api/backup", m.guard(m.apiBackupMany))
-	mux.HandleFunc("PUT /api/instances/{id}/copy-backups", m.guard(m.apiCopyBackups))
-	mux.HandleFunc("GET /api/instances/{id}/copies/{backup}", m.guard(m.apiDownloadCopy))
-	mux.HandleFunc("GET /api/instances/{id}/logs", m.guard(m.apiLogs))
-	mux.HandleFunc("GET /api/instances/{id}/history", m.guard(m.apiHistory))
-	mux.HandleFunc("POST /api/instances/{id}/open", m.guard(m.apiOpen))
-	mux.HandleFunc("PUT /api/instances/{id}/open", m.guard(m.apiOpenSwitch))
-	mux.HandleFunc("DELETE /api/instances/{id}/open", m.guard(m.apiOpenClose))
-	mux.HandleFunc("DELETE /api/instances/{id}", m.guard(m.apiDeleteInstance))
-	mux.HandleFunc("POST /api/instances/{id}/key", m.guard(m.apiNewKey))
-	mux.HandleFunc("POST /api/instances/{id}/refresh", m.guard(m.apiRefresh))
-	mux.HandleFunc("POST /api/instances/{id}/install", m.guard(m.apiInstall))
+		{"GET /api/instances", m.guard(m.apiListInstances)},
+		{"POST /api/instances", m.guard(m.apiAddInstance)},
+		{"GET /api/instances/{id}", m.guard(m.apiGetInstance)},
+		{"PATCH /api/instances/{id}", m.guard(m.apiRenameInstance)},
+		{"POST /api/instances/{id}/skip", m.guard(m.apiSkip)},
+		{"PUT /api/instances/{id}/token", m.guard(m.apiInstanceToken)},
+		{"POST /api/instances/{id}/restart", m.guard(m.apiRestart)},
+		{"POST /api/restart", m.guard(m.apiRestartMany)},
+		{"POST /api/instances/{id}/backup", m.guard(m.apiBackup)},
+		{"POST /api/backup", m.guard(m.apiBackupMany)},
+		{"PUT /api/instances/{id}/copy-backups", m.guard(m.apiCopyBackups)},
+		{"GET /api/instances/{id}/copies/{backup}", m.guard(m.apiDownloadCopy)},
+		{"GET /api/instances/{id}/logs", m.guard(m.apiLogs)},
+		{"GET /api/instances/{id}/history", m.guard(m.apiHistory)},
+		{"POST /api/instances/{id}/open", m.guard(m.apiOpen)},
+		{"PUT /api/instances/{id}/open", m.guard(m.apiOpenSwitch)},
+		{"DELETE /api/instances/{id}/open", m.guard(m.apiOpenClose)},
+		{"DELETE /api/instances/{id}", m.guard(m.apiDeleteInstance)},
+		{"POST /api/instances/{id}/key", m.guard(m.apiNewKey)},
+		{"POST /api/instances/{id}/refresh", m.guard(m.apiRefresh)},
+		{"POST /api/instances/{id}/install", m.guard(m.apiInstall)},
 
-	mux.HandleFunc("GET "+wsconn.Path, m.serveConnect)
-
-	return m.clientAddress(m.byHost(securityHeaders(mux)))
+		{"GET " + wsconn.Path, m.serveConnect},
+	}
 }
 
 // securityHeaders adds browser protections to every response.
@@ -193,15 +221,31 @@ func (m *Manager) apiState(w http.ResponseWriter, r *http.Request) {
 	ss, _ := m.sessionFor(r)
 	in := ss != nil && ss.state == stateFull
 	out["logged_in"] = in
+	sso := map[string]any{"enabled": false, "label": ""}
+	customer := false
+	m.store.View(func(d *Data) {
+		if s := d.SSO; s != nil {
+			sso["enabled"], sso["label"] = s.Enabled, s.Label
+		}
+		if ss == nil {
+			return
+		}
+		if u := d.userByID(ss.userID); u != nil {
+			user := map[string]any{"username": u.Username, "role": u.Role}
+			customer = u.Role == roleCustomer
+			if id, lv := u.customerGrant(); d.group(id) != nil {
+				user["customer"] = map[string]string{"id": id, "name": d.group(id).Name}
+				user["level"] = levelName[lv]
+			}
+			out["user"] = user
+		}
+	})
+	out["sso"] = sso
 	if ss != nil {
 		out["auth_state"] = ss.state
-		m.store.View(func(d *Data) {
-			if u := d.userByID(ss.userID); u != nil {
-				out["user"] = map[string]string{"username": u.Username, "role": u.Role}
-			}
-		})
 	}
-	if in {
+	// How connectors reach HassFleet is for staff.
+	if in && !customer {
 		m.store.View(func(d *Data) { out["public_address"] = d.PublicAddress })
 		out["fingerprint"] = m.identity.Load().fingerprint
 		_, port, _ := net.SplitHostPort(m.cfg.ControlAddr)
@@ -427,6 +471,10 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) apiEvents(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
+	if u.Role == roleCustomer {
+		writeJSON(w, http.StatusOK, m.customerEvents(u.ID))
+		return
+	}
 	visible := map[string]bool{}
 	if u.Role != "admin" {
 		m.store.View(func(d *Data) {
@@ -489,7 +537,11 @@ type instanceView struct {
 	BackupOverdue    bool         `json:"backup_overdue"`
 	Open             *openView    `json:"open,omitempty"` // for people who may manage it
 	Group            string       `json:"group,omitempty"`
-	Access           string       `json:"access"` // the caller's level: view, update, manage
+	Access           string       `json:"access"`   // the caller's level: view, update, manage
+	CanOpen          bool         `json:"can_open"` // the caller may open it through HassFleet now
+	// OpenBlocker is why not: no_domain, not_connector, owner_off,
+	// switch_off, offline or not_allowed.
+	OpenBlocker string `json:"open_blocker"`
 }
 
 func (m *Manager) view(in Instance, backupDays, level int) instanceView {
@@ -538,22 +590,47 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 	return v
 }
 
-func (m *Manager) apiListInstances(w http.ResponseWriter, r *http.Request) {
-	var list []Instance
-	var levels []int
-	var days int
+// viewFor is an instance as a user sees it now; ok is false when they may not
+// see it. Everything an API answer says about an instance comes through here.
+func (m *Manager) viewFor(userID, id string) (instanceView, bool) {
+	var in Instance
+	var days, lv int
+	var customer, allowed, domain bool
 	m.store.View(func(d *Data) {
-		days = d.BackupDays
+		u, p := d.userByID(userID), d.instance(id)
+		if u == nil || p == nil {
+			return
+		}
+		in, lv, days = *p, d.level(u, p), d.BackupDays
+		customer, allowed, domain = u.Role == roleCustomer, d.mayOpenBy(u, p), d.OpenDomain != ""
+	})
+	if lv == lvlNone {
+		return instanceView{}, false
+	}
+	v := m.view(in, days, lv)
+	v.OpenBlocker = m.openBlocker(in, allowed, domain)
+	v.CanOpen = v.OpenBlocker == ""
+	if customer {
+		redactView(&v, in)
+	}
+	return v, true
+}
+
+func (m *Manager) apiListInstances(w http.ResponseWriter, r *http.Request) {
+	var ids []string
+	m.store.View(func(d *Data) {
 		me := d.userByID(currentUser(r).ID)
 		for _, in := range d.Instances {
-			if lv := d.level(me, in); lv > lvlNone {
-				list, levels = append(list, *in), append(levels, lv)
+			if d.level(me, in) > lvlNone {
+				ids = append(ids, in.ID)
 			}
 		}
 	})
-	out := make([]instanceView, 0, len(list))
-	for i, in := range list {
-		out = append(out, m.view(in, days, levels[i]))
+	out := make([]instanceView, 0, len(ids))
+	for _, id := range ids {
+		if v, ok := m.viewFor(currentUser(r).ID, id); ok {
+			out = append(out, v)
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -579,11 +656,16 @@ func (m *Manager) levelOf(r *http.Request, id string) int {
 }
 
 func (m *Manager) apiGetInstance(w http.ResponseWriter, r *http.Request) {
-	in, days, ok := m.need(w, r, lvlView)
+	in, _, ok := m.need(w, r, lvlView)
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, m.view(in, days, m.levelOf(r, in.ID)))
+	v, ok := m.viewFor(currentUser(r).ID, in.ID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown instance")
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
 }
 
 // newCode gives the instance a fresh one-time enrollment code and returns
@@ -672,10 +754,13 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !m.mayAdd(r, req.Group) {
-		writeErr(w, http.StatusForbidden, "you may only add instances to a group you manage")
+		writeErr(w, http.StatusForbidden, "you may only add instances to a customer you manage")
 		return
 	}
 	in := &Instance{ID: randomToken(9), Name: req.Name, Mode: req.Mode, Created: time.Now().UTC(), Group: req.Group}
+	if in.Group != "" {
+		in.GroupSince = &in.Created // nothing of it is from before
+	}
 	switch req.Mode {
 	case "app", "docker":
 	case "direct":
@@ -704,10 +789,10 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 	var key string
 	err := m.store.Update(func(d *Data) error {
 		if in.Group != "" && d.group(in.Group) == nil {
-			return errors.New("unknown group")
+			return errors.New("unknown customer")
 		}
 		if !mayAddTo(d, d.userByID(currentUser(r).ID), in.Group) {
-			return errors.New("you may only add instances to a group you manage")
+			return errors.New("you may only add instances to a customer you manage")
 		}
 		for _, other := range d.Instances {
 			if strings.EqualFold(other.Name, in.Name) {
@@ -770,7 +855,7 @@ func (m *Manager) apiNewKey(w http.ResponseWriter, r *http.Request) {
 }
 
 // apiRenameInstance renames an instance (manage) and/or moves it to
-// another group (admin only, since that changes who can see it).
+// another customer (admin only, since that changes who can see it).
 func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name    *string `json:"name"`
@@ -785,7 +870,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Group != nil && !m.isAdmin(r) {
-		writeErr(w, http.StatusForbidden, "only an admin can move instances between groups")
+		writeErr(w, http.StatusForbidden, "only an admin can move instances between customers")
 		return
 	}
 	var name string
@@ -813,7 +898,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 			return errors.New("unknown instance")
 		}
 		if req.Group != nil && *req.Group != "" && d.group(*req.Group) == nil {
-			return errors.New("unknown group")
+			return errors.New("unknown customer")
 		}
 		old = in.Name
 		if req.Name != nil {
@@ -831,7 +916,8 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 			if g := d.group(*req.Group); g != nil {
 				newGroup = g.Name
 			}
-			in.Group, moved = *req.Group, true
+			in.moveTo(*req.Group, time.Now().UTC())
+			moved = true
 		}
 		if req.OpenURL != nil && *req.OpenURL != in.OpenURL {
 			in.OpenURL, opened = *req.OpenURL, true
@@ -843,6 +929,9 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if moved {
+		m.endOpen([]string{renamed.ID})
+	}
 	if opened {
 		m.audit(r, "info", &renamed, "Home Assistant address set to "+orNone(*req.OpenURL))
 	}
@@ -852,7 +941,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 	if moved {
 		label := func(s string) string {
 			if s == "" {
-				return "no group"
+				return "no customer"
 			}
 			return fmt.Sprintf("%q", s)
 		}
@@ -866,11 +955,11 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	var name string
+	var name, customer string
 	err := m.store.Update(func(d *Data) error {
 		for i, in := range d.Instances {
 			if in.ID == id {
-				name = in.Name
+				name, customer = in.Name, in.Group
 				if in.OpenName != "" {
 					d.RetiredNames = append(d.RetiredNames, in.OpenName)
 				}
@@ -893,7 +982,7 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 	m.removeCopies(id)
 	m.history.remove(id)
 	u := currentUser(r)
-	m.addEvent(Event{Level: "info", Instance: name, InstID: id, Text: "Instance removed", User: u.Name, UserID: u.ID, IP: clientIP(r)})
+	m.addEvent(Event{Level: "info", Instance: name, InstID: id, Customer: customer, Text: "Instance removed", User: u.Name, UserID: u.ID, IP: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -910,12 +999,22 @@ func (m *Manager) apiRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	m.refresh(id)
 	m.refreshSoon(id)
-	in, days, _ := m.findInstance(id)
+	in, _, _ := m.findInstance(id)
 	m.audit(r, "info", &in, "Checked for updates")
+	// That took a while: the rights may be gone by now.
+	u := currentUser(r)
+	v, ok := m.viewFor(u.ID, id)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown instance")
+		return
+	}
+	if u.Role == roleCustomer {
+		note = "" // about the connector or its token
+	}
 	writeJSON(w, http.StatusOK, struct {
 		instanceView
 		CheckNote string `json:"check_note,omitempty"`
-	}{m.view(in, days, m.levelOf(r, id)), note})
+	}{v, note})
 }
 
 // writeNoConnection answers a direct connection that did not work. What the
@@ -1066,7 +1165,7 @@ func (m *Manager) apiSkip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := m.skip(in, req.EntityIDs); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeActionErr(w, r, err)
 		return
 	}
 	what := "an update"
@@ -1092,7 +1191,7 @@ func (m *Manager) apiInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	u := currentUser(r)
 	if err := m.install(r.PathValue("id"), req.EntityIDs, req.Backup, u.Name, u.ID, clientIP(r)); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeActionErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

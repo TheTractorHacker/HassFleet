@@ -187,6 +187,9 @@ type Event struct {
 	Kind string `json:"kind,omitempty"`
 	// Unauth marks what someone who was not signed in caused.
 	Unauth bool `json:"unauth,omitempty"`
+	// Customer is the group the instance, or the customer account, was in
+	// when this happened. A customer sees only lines that say it is theirs.
+	Customer string `json:"customer,omitempty"`
 }
 
 // The activity log keeps sorts of events apart, so that one cannot push out
@@ -389,16 +392,19 @@ func (m *Manager) event(level, instID, text string) {
 
 // addEvent records an event. An event about an instance or a person must come
 // with its ID: a name is never looked up, since it may be another one's by now.
-// Callers must not hold the store lock: the instance's name of now is read here.
+// Callers must not hold the store lock: the instance's name and customer of now
+// are read here.
 func (m *Manager) addEvent(e Event) {
 	e.At = time.Now().UTC()
-	if e.InstID != "" {
-		m.store.View(func(d *Data) {
+	m.store.View(func(d *Data) {
+		if e.InstID != "" {
 			if in := d.instance(e.InstID); in != nil {
-				e.Instance = in.Name
+				e.Instance, e.Customer = in.Name, in.Group
 			}
-		})
-	}
+		} else if e.Instance == "" {
+			e.Customer, _ = d.userByID(e.UserID).customerGrant()
+		}
+	})
 	cleanEvent(&e)
 	level, instance, text := e.Level, e.Instance, e.Text
 	if e.User != "" {
@@ -909,7 +915,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	if in.Mode == "direct" {
 		c, err := m.directClient(in)
 		if err != nil {
-			return err
+			return outside(err)
 		}
 		go func() {
 			if err := c.Install(context.Background(), entityIDs, backup); err != nil {
@@ -917,7 +923,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 			}
 		}()
 	} else if _, err := m.call(id, proto.Request{Op: proto.OpInstall, EntityIDs: entityIDs, Backup: backup}, 30*time.Second); err != nil {
-		return err
+		return outside(err)
 	}
 	m.mu.Lock()
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}

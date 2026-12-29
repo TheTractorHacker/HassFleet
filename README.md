@@ -98,7 +98,7 @@ The guide waits and checks every two seconds until the instance is online.
 The URL of a direct connection has no `?` or `#` part and no user name, and
 HassFleet does not follow redirects, so use the address the browser ends up
 on (`https://…` when `http://` sends you there). Only an admin is told why a
-connection failed; anyone else who manages a group sees that it did, and the
+connection failed; anyone else who manages a customer sees that it did, and the
 HassFleet log says more. What a server answered to a direct connection stays
 in that log; the dashboard shows the status code.
 
@@ -106,7 +106,7 @@ To change the address later, such as when an instance moved or starts to
 redirect, choose **Address and token** in the instance's ⋮ menu and paste a
 token along with it. It takes the rights to add an instance there.
 
-## People and groups
+## People and customers
 
 Admins invite people under **Settings › People** with a one-time link (valid
 48 hours).
@@ -114,18 +114,23 @@ The invited person picks a username and password and sets up two-factor
 sign-in. A link works only while the admin who made it is an admin: removing
 that admin or taking the role away ends their open links.
 
-Put instances in **groups** (for example *Family* or *Customers*) from the
-instance's ⋮ menu, and give each user a level per group or per instance:
+Put instances in **customers** (for example *Family* or *Jansen BV*) from the
+instance's ⋮ menu, and give each user a level per customer or per instance:
 
 | Level | Can |
 |---|---|
 | View | See status, updates, repairs and activity |
 | Update | Also install updates and check now |
-| Manage | Also rename, make connection keys, remove, and add instances to the group |
+| Manage | Also rename, make connection keys, remove, and add instances to the customer |
 
-Admins can do everything, including users, groups and settings. Users only see
-the instances they have a level for. Someone who lost their password or phone
-gets a reset link from an admin.
+Admins can do everything, including users, customers and settings. Users only
+see the instances they have a level for. Someone who lost their password or
+phone gets a reset link from an admin.
+
+A customer's own people can get a **customer** account: they see only that
+customer's instances, can be allowed to install updates, make backups and open
+Home Assistant, and are not shown your staff's names or any network address.
+See the [admin guide](docs/admin-guide.md#customers).
 
 ## Notifications
 

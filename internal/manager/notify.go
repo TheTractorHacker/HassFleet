@@ -2,7 +2,8 @@ package manager
 
 // Notifications: events of chosen kinds are bundled for a short moment and
 // sent through Home Assistant's notify service on a chosen instance, and/or
-// by e-mail.
+// by e-mail. A customer's alert addresses get the offline and backup alerts of
+// that customer's homes by e-mail, and nothing else.
 
 import (
 	"context"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/smtp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +79,7 @@ func (d *Data) notify() *NotifySettings {
 type notifier struct {
 	mu       sync.Mutex
 	pending  []Event
+	theirs   []Event // for the alert addresses of customers
 	timer    *time.Timer
 	lastErr  map[string]string // channel -> last error, for the settings page
 	lastSent map[string]time.Time
@@ -84,27 +87,35 @@ type notifier struct {
 
 var bundleDelay = 20 * time.Second // a var so tests can shorten it
 
-// queue is called for every event. Events without a kind, or of a kind
-// that is switched off, are not sent.
+// queue is called for every event. Events without a kind are not sent. Which
+// kinds go out on the owner's channels is chosen; what a customer's alert
+// addresses get is fixed, and needs the e-mail channel.
 func (m *Manager) queueNotify(e Event) {
 	if e.Kind == "" {
 		return
 	}
-	on := false
+	on, theirs := false, false
 	m.store.View(func(d *Data) {
 		n := d.Notify
 		if n == nil {
 			n = defaultNotify()
 		}
 		on = n.Kinds[e.Kind] && (n.HAEnabled || n.MailEnabled)
+		g := d.group(e.Customer)
+		theirs = n.MailEnabled && (e.Kind == kindOffline || e.Kind == kindBackup) && e.InstID != "" && g != nil && len(g.AlertEmails) > 0
 	})
-	if !on {
+	if !on && !theirs {
 		return
 	}
 	nt := &m.notifier
 	nt.mu.Lock()
 	defer nt.mu.Unlock()
-	nt.pending = append(nt.pending, e)
+	if on {
+		nt.pending = append(nt.pending, e)
+	}
+	if theirs {
+		nt.theirs = append(nt.theirs, e)
+	}
 	if nt.timer == nil {
 		nt.timer = time.AfterFunc(bundleDelay, m.flushNotify)
 	}
@@ -113,14 +124,61 @@ func (m *Manager) queueNotify(e Event) {
 func (m *Manager) flushNotify() {
 	nt := &m.notifier
 	nt.mu.Lock()
-	list := nt.pending
-	nt.pending, nt.timer = nil, nil
+	list, theirs := nt.pending, nt.theirs
+	nt.pending, nt.theirs, nt.timer = nil, nil, nil
 	nt.mu.Unlock()
-	if len(list) == 0 {
+	if len(list) > 0 {
+		title, body := composeNotify(list)
+		m.sendNotify(title, body, "")
+	}
+	m.sendCustomerAlerts(theirs)
+}
+
+const customerFooter = "Sent by HassFleet for your " + itTeam + "."
+
+// sendCustomerAlerts mails each customer what concerns their homes, one mail
+// per customer.
+func (m *Manager) sendCustomerAlerts(events []Event) {
+	if len(events) == 0 {
 		return
 	}
-	title, body := composeNotify(list)
-	m.sendNotify(title, body, "")
+	var n NotifySettings
+	lines, to := map[string][]Event{}, map[string][]string{}
+	var order []string
+	m.store.View(func(d *Data) {
+		n = *d.notify()
+		for _, e := range events {
+			g, in := d.group(e.Customer), d.instance(e.InstID)
+			// The home may have been moved since: then it is nobody's news.
+			if g == nil || in == nil || in.Group != g.ID || len(g.AlertEmails) == 0 {
+				continue
+			}
+			var ok bool
+			if e.Text, ok = customerText(e.Text); !ok {
+				continue
+			}
+			if lines[g.ID] == nil {
+				order, to[g.ID] = append(order, g.ID), slices.Clone(g.AlertEmails)
+			}
+			lines[g.ID] = append(lines[g.ID], e)
+		}
+	})
+	if !n.MailEnabled {
+		return
+	}
+	for _, id := range order {
+		title, body := composeNotify(lines[id])
+		n.MailTo = to[id]
+		if err := m.sendMail(n, message{title: title, body: body, footer: customerFooter}); err != nil {
+			log.Printf("alerts for customer %s not sent: %v", id, err)
+			m.notifier.mu.Lock()
+			if m.notifier.lastErr == nil {
+				m.notifier.lastErr, m.notifier.lastSent = map[string]string{}, map[string]time.Time{}
+			}
+			m.notifier.lastErr["mail"] = "alerts to a customer: " + err.Error()
+			m.notifier.mu.Unlock()
+		}
+	}
 }
 
 // composeNotify turns events into one title and message.
@@ -146,8 +204,8 @@ func composeNotify(list []Event) (string, string) {
 }
 
 // message is what is sent. The mail gets mailText and mailHTML when set, and
-// body otherwise.
-type message struct{ title, body, mailText, mailHTML string }
+// body otherwise; footer is the line under it when it is not for the owner.
+type message struct{ title, body, mailText, mailHTML, footer string }
 
 func (m *Manager) sendNotify(title, body, only string) map[string]error {
 	return m.sendMessage(message{title: title, body: body}, only)
@@ -262,7 +320,11 @@ func (m *Manager) sendMail(n NotifySettings, msg message) error {
 	if msg.mailText != "" {
 		text = msg.mailText
 	}
-	return sendMail(n, pass, msg.title, text+"\n\n--\nSent by HassFleet. Choose what is sent under Settings › Notifications.\n", msg.mailHTML)
+	footer := msg.footer
+	if footer == "" {
+		footer = "Sent by HassFleet. Choose what is sent under Settings › Notifications."
+	}
+	return sendMail(n, pass, msg.title, text+"\n\n--\n"+footer+"\n", msg.mailHTML)
 }
 
 func sendMail(n NotifySettings, pass, subject, body, html string) error {

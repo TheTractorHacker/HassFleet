@@ -460,5 +460,9 @@ func (m *Manager) apiHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "unknown range")
 		return
 	}
-	writeJSON(w, http.StatusOK, m.history.get(in.ID).view(time.Now().In(m.zone()), days))
+	s := m.history.get(in.ID)
+	if currentUser(r).Role == roleCustomer {
+		s = customerHistory(s, in)
+	}
+	writeJSON(w, http.StatusOK, s.view(time.Now().In(m.zone()), days))
 }

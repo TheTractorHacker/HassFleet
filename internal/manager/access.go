@@ -1,18 +1,21 @@
 package manager
 
-// Users, instance groups, rights and invite links.
+// Users, customers (groups of instances), rights and invite links.
 //
-// An admin can do everything. Other users get a level per group or per
-// instance: view, update (install updates, check now) or manage (also
-// rename, connection keys, remove, add instances to the group). The highest
+// An admin can do everything. Staff (role "user") get a level per customer or
+// per instance: view, update (install updates, check now) or manage (also
+// rename, connection keys, remove, add instances to the customer). The highest
 // level that applies to an instance wins. Instances a user has no level for
-// do not exist as far as that user can tell.
+// do not exist as far as that user can tell. Customer accounts have one right,
+// view or update on their own customer: see customer.go.
 
 import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/mail"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,12 +42,22 @@ func parseLevel(s string) int {
 	return lvlNone
 }
 
-// Group is a set of instances, e.g. "Family" or "Customers". An instance is
-// in at most one group.
+// Group is a customer: a set of instances, e.g. "Family" or "Jansen BV". An
+// instance is in at most one. The code and the API still say group.
 type Group struct {
 	ID      string    `json:"id"`
 	Name    string    `json:"name"`
 	Created time.Time `json:"created"`
+	// ExternalID is what another system calls this customer.
+	ExternalID string `json:"external_id,omitempty"`
+	// SSOGroup is the group at the identity provider whose members are this
+	// customer's people, and SSOLevel what they get: view ("") or update.
+	SSOGroup string `json:"sso_group,omitempty"`
+	SSOLevel string `json:"sso_level,omitempty"`
+	// AllowOpen lets the customer's people open their homes through HassFleet.
+	AllowOpen bool `json:"allow_open,omitempty"`
+	// AlertEmails get the offline and backup alerts of this customer's homes.
+	AlertEmails []string `json:"alert_emails,omitempty"`
 }
 
 // Grant gives a level on one group or one instance.
@@ -88,6 +101,12 @@ func (d *Data) level(u *User, in *Instance) int {
 	if u.Role == "admin" {
 		return lvlManage
 	}
+	if u.Role == roleCustomer {
+		if id, lv := u.customerGrant(); id != "" && id == in.Group {
+			return lv
+		}
+		return lvlNone
+	}
 	best := lvlNone
 	for _, g := range u.Access {
 		if (g.Instance != "" && g.Instance == in.ID) || (g.Group != "" && g.Group == in.Group) {
@@ -104,6 +123,12 @@ func (d *Data) groupLevel(u *User, groupID string) int {
 	}
 	if u.Role == "admin" {
 		return lvlManage
+	}
+	if u.Role == roleCustomer {
+		if id, lv := u.customerGrant(); id != "" && id == groupID {
+			return lv
+		}
+		return lvlNone
 	}
 	best := lvlNone
 	for _, g := range u.Access {
@@ -125,9 +150,13 @@ func (d *Data) admins() int {
 }
 
 // inviteLive tells whether a link still works: it has not expired, and whoever
-// made it is still an admin. Removing or demoting someone ends their links.
+// made it is still an admin. Removing or demoting someone ends their links. A
+// link to a new customer account also needs that customer.
 func (d *Data) inviteLive(iv *Invite, now time.Time) bool {
 	by := d.userByID(iv.ByID)
+	if iv.UserID == "" && iv.Role == roleCustomer && (len(iv.Access) != 1 || d.group(iv.Access[0].Group) == nil) {
+		return false
+	}
 	return now.Before(iv.Expires) && by != nil && by.Role == "admin"
 }
 
@@ -157,14 +186,14 @@ func (d *Data) cleanAccess(in []Grant) ([]Grant, error) {
 		switch {
 		case g.Group != "" && g.Instance == "":
 			if d.group(g.Group) == nil {
-				return nil, errors.New("unknown group")
+				return nil, errors.New("unknown customer")
 			}
 		case g.Instance != "" && g.Group == "":
 			if d.instance(g.Instance) == nil {
 				return nil, errors.New("unknown instance")
 			}
 		default:
-			return nil, errors.New("each right is for one group or one instance")
+			return nil, errors.New("each right is for one customer or one instance")
 		}
 		best[key] = max(best[key], lv)
 	}
@@ -238,12 +267,31 @@ func validUsername(s string) (string, error) {
 	return s, nil
 }
 
-// ---- groups -------------------------------------------------------------
+// ---- customers (groups) -------------------------------------------------
 
 type groupView struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	Access string `json:"access,omitempty"` // the caller's level on the whole group
+	*groupSettings
+}
+
+// groupSettings is what only admins are told about a customer.
+type groupSettings struct {
+	ExternalID  string   `json:"external_id"`
+	SSOGroup    string   `json:"sso_group"`
+	SSOLevel    string   `json:"sso_level"`
+	AllowOpen   bool     `json:"allow_open"`
+	AlertEmails []string `json:"alert_emails"`
+}
+
+func settingsOf(g *Group) *groupSettings {
+	level := g.SSOLevel
+	if level == "" {
+		level = levelName[lvlView]
+	}
+	return &groupSettings{ExternalID: g.ExternalID, SSOGroup: g.SSOGroup, SSOLevel: level,
+		AllowOpen: g.AllowOpen, AlertEmails: append([]string{}, g.AlertEmails...)}
 }
 
 func (m *Manager) apiListGroups(w http.ResponseWriter, r *http.Request) {
@@ -258,9 +306,14 @@ func (m *Manager) apiListGroups(w http.ResponseWriter, r *http.Request) {
 					visible = true
 				}
 			}
-			if visible {
-				out = append(out, groupView{ID: g.ID, Name: g.Name, Access: levelName[lv]})
+			if !visible {
+				continue
 			}
+			v := groupView{ID: g.ID, Name: g.Name, Access: levelName[lv]}
+			if u.Role == "admin" {
+				v.groupSettings = settingsOf(g)
+			}
+			out = append(out, v)
 		}
 	})
 	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
@@ -270,95 +323,193 @@ func (m *Manager) apiListGroups(w http.ResponseWriter, r *http.Request) {
 func groupName(s string) (string, error) {
 	s = cleanName(s)
 	if s == "" || len(s) > 40 {
-		return "", errors.New("give the group a name of 1 to 40 characters")
+		return "", errors.New("give the customer a name of 1 to 40 characters")
 	}
 	return s, nil
 }
 
-func (m *Manager) apiAddGroup(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Name string }
-	if err := readJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	name, err := groupName(req.Name)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	g := &Group{ID: randomToken(9), Name: name, Created: time.Now().UTC()}
-	err = m.store.Update(func(d *Data) error {
-		for _, o := range d.Groups {
-			if strings.EqualFold(o.Name, name) {
-				return errors.New("a group with this name already exists")
-			}
-		}
-		d.Groups = append(d.Groups, g)
-		return nil
-	})
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	m.audit(r, "info", nil, fmt.Sprintf("Group %q created", name))
-	writeJSON(w, http.StatusOK, groupView{ID: g.ID, Name: g.Name})
+const (
+	maxExternalID  = 100
+	maxSSOGroup    = 200
+	maxAlertEmails = 20
+)
+
+// groupReq changes a customer. A field that is left out stays as it is.
+type groupReq struct {
+	Name        *string   `json:"name"`
+	ExternalID  *string   `json:"external_id"`
+	SSOGroup    *string   `json:"sso_group"`
+	SSOLevel    *string   `json:"sso_level"`
+	AllowOpen   *bool     `json:"allow_open"`
+	AlertEmails *[]string `json:"alert_emails"`
 }
 
-func (m *Manager) apiRenameGroup(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Name string }
+// apply puts the fields that are there into g, a customer of d or one about to
+// be. g is left alone when one of them is not right.
+func (req *groupReq) apply(d *Data, g *Group) error {
+	next := *g
+	if req.Name != nil {
+		name, err := groupName(*req.Name)
+		if err != nil {
+			return err
+		}
+		next.Name = name
+	}
+	if req.ExternalID != nil {
+		next.ExternalID = cleanName(*req.ExternalID)
+		if len(next.ExternalID) > maxExternalID {
+			return fmt.Errorf("the external ID is at most %d characters", maxExternalID)
+		}
+	}
+	if req.SSOGroup != nil {
+		next.SSOGroup = cleanName(*req.SSOGroup)
+		if len(next.SSOGroup) > maxSSOGroup {
+			return fmt.Errorf("the sign-in group is at most %d characters", maxSSOGroup)
+		}
+		if d.SSO != nil && next.SSOGroup != "" && strings.EqualFold(next.SSOGroup, d.SSO.AdminGroup) {
+			return errors.New("this is the group of the admins; a customer needs a group of its own")
+		}
+	}
+	if req.SSOLevel != nil {
+		switch *req.SSOLevel {
+		case "", levelName[lvlView]:
+			next.SSOLevel = ""
+		case levelName[lvlUpdate]:
+			next.SSOLevel = *req.SSOLevel
+		default:
+			return errors.New("a customer's people can view, or view and update")
+		}
+	}
+	if req.AllowOpen != nil {
+		next.AllowOpen = *req.AllowOpen
+	}
+	if req.AlertEmails != nil {
+		var list []string
+		for _, t := range *req.AlertEmails {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			a, err := mail.ParseAddress(t)
+			if err != nil || len(a.Address) > 254 || strings.IndexFunc(a.Address, breaksLine) >= 0 {
+				return fmt.Errorf("%q is not an e-mail address", trimTo(t, 100))
+			}
+			if !slices.ContainsFunc(list, func(x string) bool { return strings.EqualFold(x, a.Address) }) {
+				list = append(list, a.Address)
+			}
+		}
+		if len(list) > maxAlertEmails {
+			return fmt.Errorf("at most %d alert addresses", maxAlertEmails)
+		}
+		next.AlertEmails = list
+	}
+	for _, o := range d.Groups {
+		switch {
+		case o.ID == next.ID:
+		case strings.EqualFold(o.Name, next.Name):
+			return errors.New("another customer already has that name")
+		case next.ExternalID != "" && o.ExternalID == next.ExternalID:
+			return errors.New("another customer already has that external ID")
+		case next.SSOGroup != "" && strings.EqualFold(o.SSOGroup, next.SSOGroup):
+			return errors.New("another customer already has that sign-in group")
+		}
+	}
+	*g = next
+	return nil
+}
+
+func (m *Manager) apiAddGroup(w http.ResponseWriter, r *http.Request) {
+	var req groupReq
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	name, err := groupName(req.Name)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+	if req.Name == nil {
+		req.Name = new(string) // refused below, as an empty name
 	}
-	var old string
-	err = m.store.Update(func(d *Data) error {
-		g := d.group(r.PathValue("id"))
-		if g == nil {
-			return errors.New("unknown group")
+	g := &Group{ID: randomToken(9), Created: time.Now().UTC()}
+	var out groupView
+	err := m.store.Update(func(d *Data) error {
+		if err := req.apply(d, g); err != nil {
+			return err
 		}
-		for _, o := range d.Groups {
-			if o != g && strings.EqualFold(o.Name, name) {
-				return errors.New("another group already has that name")
-			}
-		}
-		old, g.Name = g.Name, name
+		d.Groups = append(d.Groups, g)
+		out = groupView{ID: g.ID, Name: g.Name, groupSettings: settingsOf(g)}
 		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if old != name {
-		m.audit(r, "info", nil, fmt.Sprintf("Group %q renamed to %q", old, name))
+	m.audit(r, "info", nil, fmt.Sprintf("Customer %q created", out.Name))
+	writeJSON(w, http.StatusOK, out)
+}
+
+// apiRenameGroup changes a customer's name and settings.
+func (m *Manager) apiRenameGroup(w http.ResponseWriter, r *http.Request) {
+	var req groupReq
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var old, now Group
+	err := m.store.Update(func(d *Data) error {
+		g := d.group(r.PathValue("id"))
+		if g == nil {
+			return errors.New("unknown customer")
+		}
+		old = *g
+		if err := req.apply(d, g); err != nil {
+			return err
+		}
+		now = *g
+		return nil
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if old.Name != now.Name {
+		m.audit(r, "info", nil, fmt.Sprintf("Customer %q renamed to %q", old.Name, now.Name))
+	}
+	if old.ExternalID != now.ExternalID || old.SSOGroup != now.SSOGroup || old.SSOLevel != now.SSOLevel ||
+		old.AllowOpen != now.AllowOpen || !slices.Equal(old.AlertEmails, now.AlertEmails) {
+		m.audit(r, "info", nil, fmt.Sprintf("Settings of customer %q changed", now.Name))
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// apiDeleteGroup removes a customer with its accounts and invites. Its homes
+// stay, with no customer.
 func (m *Manager) apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var name string
+	var people, homes []string
 	err := m.store.Update(func(d *Data) error {
 		g := d.group(id)
 		if g == nil {
-			return errors.New("unknown group")
+			return errors.New("unknown customer")
 		}
 		name = g.Name
-		for i, o := range d.Groups {
-			if o == g {
-				d.Groups = append(d.Groups[:i], d.Groups[i+1:]...)
-				break
-			}
-		}
+		d.Groups = slices.DeleteFunc(d.Groups, func(o *Group) bool { return o == g })
 		for _, in := range d.Instances {
 			if in.Group == id {
-				in.Group = ""
+				in.moveTo("", time.Now().UTC())
+				homes = append(homes, in.ID)
 			}
 		}
+		theirs := func(role string, gs []Grant) bool {
+			return role == roleCustomer && slices.ContainsFunc(gs, func(gr Grant) bool { return gr.Group == id })
+		}
+		d.Users = slices.DeleteFunc(d.Users, func(u *User) bool {
+			if !theirs(u.Role, u.Access) {
+				return false
+			}
+			people = append(people, u.ID)
+			return true
+		})
+		d.Invites = slices.DeleteFunc(d.Invites, func(iv *Invite) bool {
+			return theirs(iv.Role, iv.Access) || slices.Contains(people, iv.UserID)
+		})
 		strip := func(gs []Grant) []Grant {
 			out := gs[:0]
 			for _, gr := range gs {
@@ -380,7 +531,15 @@ func (m *Manager) apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	m.audit(r, "info", nil, fmt.Sprintf("Group %q removed; its instances are no longer in a group", name))
+	for _, u := range people {
+		m.dropUser(u, "")
+	}
+	m.endOpen(homes)
+	note := ""
+	if len(people) > 0 {
+		note = " with " + plural(len(people), "account", "accounts")
+	}
+	m.audit(r, "info", nil, fmt.Sprintf("Customer %q removed%s; its instances have no customer now", name, note))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -396,6 +555,11 @@ type userView struct {
 	Created   time.Time  `json:"created"`
 	LastLogin *time.Time `json:"last_login,omitempty"`
 	You       bool       `json:"you"`
+	// Of a customer account: its customer and level there.
+	Customer     string `json:"customer,omitempty"`
+	Level        string `json:"level,omitempty"`
+	SSO          bool   `json:"sso"`
+	ManagedBySSO bool   `json:"managed_by_sso"`
 }
 
 type inviteView struct {
@@ -404,6 +568,8 @@ type inviteView struct {
 	Username string    `json:"username,omitempty"`
 	Role     string    `json:"role,omitempty"`
 	Access   []Grant   `json:"access"`
+	Customer string    `json:"customer,omitempty"`
+	Level    string    `json:"level,omitempty"`
 	Created  time.Time `json:"created"`
 	Expires  time.Time `json:"expires"`
 	By       string    `json:"by"`
@@ -415,17 +581,24 @@ func (m *Manager) apiListUsers(w http.ResponseWriter, r *http.Request) {
 		d.pruneInvites(time.Now())
 		users := make([]userView, 0, len(d.Users))
 		for _, u := range d.Users {
+			id, lv := u.customerGrant()
 			users = append(users, userView{ID: u.ID, Username: u.Username, Role: u.Role, Access: orEmpty(u.Access),
 				TwoFactor: u.TOTPSecret != "", Passkeys: len(u.Passkeys), Created: u.Created, LastLogin: u.LastLogin,
-				You: u.ID == currentUser(r).ID})
+				You: u.ID == currentUser(r).ID, Customer: id, Level: levelName[lv],
+				SSO: u.SSOSubject != "", ManagedBySSO: u.ManagedBySSO})
 		}
 		invites := make([]inviteView, 0, len(d.Invites))
 		for _, iv := range d.Invites {
 			v := inviteView{ID: iv.ID, Kind: "new", Role: iv.Role, Access: orEmpty(iv.Access), Created: iv.Created, Expires: iv.Expires, By: iv.By}
+			if iv.Role == roleCustomer && len(iv.Access) == 1 {
+				v.Customer, v.Level = iv.Access[0].Group, iv.Access[0].Level
+			}
 			if iv.UserID != "" {
 				v.Kind = "reset"
 				if u := d.userByID(iv.UserID); u != nil {
 					v.Username = u.Username
+					id, lv := u.customerGrant()
+					v.Customer, v.Level = id, levelName[lv]
 				}
 			}
 			invites = append(invites, v)
@@ -445,12 +618,14 @@ func orEmpty(g []Grant) []Grant {
 
 type accessReq struct {
 	Role     string  `json:"role"`
-	Access   []Grant `json:"access"`
+	Access   []Grant `json:"access"`   // of staff
+	Customer string  `json:"customer"` // of a customer account
+	Level    string  `json:"level"`    // view or update, there
 	Password string  `json:"password"`
 	Code     string  `json:"code"`
 }
 
-func validRole(s string) bool { return s == "admin" || s == "user" }
+func validRole(s string) bool { return s == "admin" || s == "user" || s == roleCustomer }
 
 // apiCreateInvite makes a one-time link for a new account. Inviting an
 // admin asks for the password and a code again.
@@ -461,7 +636,7 @@ func (m *Manager) apiCreateInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validRole(req.Role) {
-		writeErr(w, http.StatusBadRequest, "choose admin or user")
+		writeErr(w, http.StatusBadRequest, "choose admin, user or customer")
 		return
 	}
 	if req.Role == "admin" && !m.stepUpOK(w, r, req.Password, req.Code) {
@@ -470,13 +645,22 @@ func (m *Manager) apiCreateInvite(w http.ResponseWriter, r *http.Request) {
 	token := randomToken(24)
 	iv := &Invite{ID: randomToken(9), TokenHash: hashToken(token), Role: req.Role, Created: time.Now().UTC(), By: currentUser(r).Name, ByID: currentUser(r).ID}
 	iv.Expires = iv.Created.Add(inviteTTL)
+	what := "a new " + req.Role
 	err := m.store.Update(func(d *Data) error {
-		if req.Role == "user" {
+		switch req.Role {
+		case "user":
 			acc, err := d.cleanAccess(req.Access)
 			if err != nil {
 				return err
 			}
 			iv.Access = acc
+		case roleCustomer:
+			acc, err := d.customerAccess(&req)
+			if err != nil {
+				return err
+			}
+			iv.Access = acc
+			what = fmt.Sprintf("a new account of customer %q", d.group(req.Customer).Name)
 		}
 		d.pruneInvites(time.Now())
 		if len(d.Invites) >= 50 {
@@ -489,7 +673,7 @@ func (m *Manager) apiCreateInvite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", nil, fmt.Sprintf("Invite link made for a new %s (valid 48 hours)", req.Role))
+	m.audit(r, "info", nil, fmt.Sprintf("Invite link made for %s (valid 48 hours)", what))
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "expires": iv.Expires})
 }
 
@@ -525,7 +709,7 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validRole(req.Role) {
-		writeErr(w, http.StatusBadRequest, "choose admin or user")
+		writeErr(w, http.StatusBadRequest, "choose admin, user or customer")
 		return
 	}
 	id := r.PathValue("id")
@@ -556,7 +740,13 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 				return errors.New("HassFleet needs at least one admin")
 			}
 		}
-		acc, err := d.cleanAccess(req.Access)
+		var acc []Grant
+		var err error
+		if req.Role == roleCustomer {
+			acc, err = d.customerAccess(&req)
+		} else {
+			acc, err = d.cleanAccess(req.Access)
+		}
 		if err != nil {
 			return err
 		}
@@ -693,8 +883,12 @@ func (m *Manager) apiInviteCheck(w http.ResponseWriter, r *http.Request) {
 	m.store.View(func(d *Data) {
 		if iv := m.findInvite(d, req.Token); iv != nil {
 			out["kind"], out["role"], out["by"], out["expires"] = "new", iv.Role, iv.By, iv.Expires
+			role := iv.Role
 			if u := d.userByID(iv.UserID); u != nil {
-				out["kind"], out["username"] = "reset", u.Username
+				out["kind"], out["username"], role = "reset", u.Username, u.Role
+			}
+			if role == roleCustomer {
+				out["by"] = itTeam
 			}
 		}
 	})
