@@ -643,7 +643,7 @@ function openWhy(i) {
       ? `Start the connector on ${name} with <span class="mono">HASSFLEET_ALLOW_OPENING=true</span>.`
       : `Turn on <b>Allow opening from HassFleet</b> in the connector's configuration on ${name}, and restart the connector.`}`);
     case "switch_off": return w("Opening is switched off for this home.", can(i, "manage") ? "Switch it on on the home's page." : "Someone who manages it can switch it on on the home's page.");
-    case "offline": return w("It is offline.", "");
+    case "offline": return w(waiting(i) ? "It has not connected yet." : "It is offline.", "");
     default: return w("You may not open this home.", "Opening needs manage rights on this home.");
   }
 }
@@ -667,6 +667,7 @@ function openNote(i) {
     return url ? `Opens through HassFleet. Or use <a href="${esc(url)}" target="_blank" rel="noopener">its own address</a>.` : "";
   }
   const url = haURL(i);
+  if (w.code === "switch_off" && can(i, "manage") && !isCustomer()) w.step = `<a href="#" data-a="jump" data-to="open">Switch it on below</a>.`;
   if (url) return can(i, "manage") && w.code !== "not_allowed" && w.code !== "not_connector" ? `Opens its own address, not through HassFleet. ${w.text} ${w.step}` : "";
   const set = can(i, "manage") && !isCustomer() ? ` <a href="#" data-a="address" data-id="${esc(i.id)}">Set its own address</a> to open it directly.` : "";
   return `${w.text} ${w.step}${set}`;
@@ -691,7 +692,7 @@ function openCard(i) {
   const why = (icon, title, text) => `<div class="li short" style="align-items:flex-start"><span class="avatar-ic">${ic(icon)}</span><div class="txt"><div class="t1">${title}</div><div class="t2">${text}</div></div></div>`;
   if (!o.domain) return card(why("lan", "No domain yet", isAdmin() ? `Set the domain for homes under <a href="#/settings/connectors">Settings › Connectors</a> first. A checklist there shows what else it needs.` : "An admin has to set the domain for homes first, under Settings › Connectors."));
   if (i.mode === "direct") return card(why("lan", "Needs the connector", `${name} is connected directly. HassFleet opens homes over the connector only.`));
-  if (!i.online && !o.on) return card(why("offline", `${name} is offline`, "HassFleet knows whether opening is allowed when the connector is back."));
+  if (!i.online && !o.on) return card(why("offline", waiting(i) ? `${name} has not connected yet` : `${name} is offline`, `HassFleet knows whether opening is allowed when the connector ${waiting(i) ? "connects" : "is back"}.`));
   if (i.online && !o.allowed) {
     const how = i.mode === "docker" ? `Start the connector on ${name} with <span class="mono">HASSFLEET_ALLOW_OPENING=true</span>.` : `Turn on <b>Allow opening from HassFleet</b> in the connector's configuration on ${name}, and restart the connector.`;
     return card(why("lan", "Not allowed on this home", `${before(i.connector_version, "0.12.0") ? "Update the connector to 0.12.0 first. " : ""}${how} HassFleet cannot turn it on itself.`));
@@ -723,7 +724,7 @@ async function loadRouteData() {
   if (r === "settings" && S.settingsTab === "sso") await loadSSO();
   if (r === "customer" && isAdmin()) [S.notify] = await Promise.all([api("GET", "/api/notify").catch(() => null), loadUsers()]);
   if (wantsEvents()) S.events = await api("GET", "/api/events").catch(() => []);
-  if (r === "instance") await loadHistory(S.detailId);
+  if (r === "instance" && S.instances.some((i) => i.id === S.detailId)) await loadHistory(S.detailId);
   if (r === "instance" && isAdmin() && !S.settings) S.settings = await api("GET", "/api/settings").catch(() => null);
 }
 // wantsEvents: the page shows what happened.
@@ -783,16 +784,18 @@ async function signOutPending() {
 }
 
 function renderLogin(error = "") {
+  const was = $("#lu") ? $("#lu").value : "";
   const sso = S.me.sso && S.me.sso.enabled;
   app().innerHTML = onboardCard("login-form", `
       <p class="muted" style="margin-top:0">Log in to see your homes.</p>
       ${error ? `<p class="form-error" role="alert">${esc(error)}</p>` : ""}
       ${sso ? `<div class="sso-first"><a class="btn filled block" href="/api/sso/start?purpose=login">${ic("key", "s")}Sign in with ${esc(ssoLabel())}</a><div class="or">or with a HassFleet account</div></div>` : ""}
-      <div class="field"><label for="lu">Username</label><input id="lu" autocomplete="username" required></div>
+      <div class="field"><label for="lu">Username</label><input id="lu" autocomplete="username" value="${esc(was)}" required></div>
       <div class="field"><label for="lp">Password</label><input id="lp" type="password" autocomplete="current-password" required></div>`,
     `${passkeysAvailable() ? `<button class="btn plain" type="button" id="pk-login">${ic("key", "xs")}Sign in with a passkey</button>` : "<span></span>"}
      <div class="right"><button class="btn ${sso ? "outlined" : "filled"}" type="submit">Log in</button></div>`);
-  if (!sso) $("#lu").focus();
+  if (was) $("#lp").focus();
+  else if (!sso) $("#lu").focus();
   $("#login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -928,7 +931,7 @@ function renderSetup(step, error = "") {
     app().innerHTML = setupFrame(1, "Welcome to HassFleet",
       `<p class="muted">HassFleet shows every Home Assistant you look after on one screen: updates, Repairs and backups, with an Update button. This takes about two minutes.</p>
        <p style="margin:16px 0 12px;font-weight:500">First, create the admin account for this dashboard.</p>
-       ${error ? `<p class="form-error">${esc(error)}</p>` : ""}
+       <p class="form-error" id="s-err" role="alert" hidden></p>
        <div class="field"><label for="sc">Setup code</label><input id="sc" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" style="text-transform:uppercase">
          <span class="hint">Shown in the HassFleet log: the app's <b>Log</b> tab in Home Assistant, or <span class="mono">docker logs hassfleet</span>. It proves you run this server.</span></div>
        <div class="field"><label for="su">Username</label><input id="su" autocomplete="username"></div>
@@ -937,15 +940,17 @@ function renderSetup(step, error = "") {
       `<span class="muted">Step 1 of 5</span><div class="right"><button class="btn plain" id="s-restore">Restore a backup</button><button class="btn filled" id="s-next">Create account</button></div>`);
     $("#sc").focus();
     $("#s-restore").onclick = () => renderRestore($("#sc").value.trim());
+    const fail = (msg) => { const box = $("#s-err"); box.textContent = msg; box.hidden = false; box.scrollIntoView({ block: "nearest" }); };
     $("#s-next").onclick = async () => {
       const c = $("#sc").value.trim(), u = $("#su").value.trim(), p = $("#sp").value, p2 = $("#sp2").value;
-      if (p !== p2) return renderSetup(1, "The passwords do not match.");
+      if (p !== p2) return fail("The passwords do not match.");
       try {
         await api("POST", "/api/setup/admin", { setup_code: c, username: u, password: p });
         await loadMe();
         render();
-      } catch (err) { renderSetup(1, err.message); }
+      } catch (err) { fail(err.message); }
     };
+    ["#sc", "#su", "#sp", "#sp2"].forEach((id) => { $(id).onkeydown = (e) => { if (e.key === "Enter") $("#s-next").click(); }; });
     return;
   }
 
@@ -1316,6 +1321,9 @@ function openDialog(title, bodyHtml, actionsHtml) {
     <div class="db" id="dlg-b">${bodyHtml}</div>
     <div class="da" id="dlg-a">${actionsHtml || ""}</div></div>`;
   document.body.appendChild(scrim);
+  // The cross and Escape close every dialog; some do more besides, and read
+  // the dialog first.
+  scrim.addEventListener("click", (e) => { if (e.target.closest("[data-close]")) setTimeout(() => scrim.remove(), 0); });
   return { body: $("#dlg-b"), actions: $("#dlg-a"), close: closeDialog, el: scrim };
 }
 function closeDialog() { stopWizardTimer(); const d = $("#dialog"); if (d) d.remove(); }
@@ -1358,7 +1366,11 @@ function promptDialog(title, label, value) {
   });
 }
 
-function closeMenu() { document.querySelectorAll(".popmenu").forEach((m) => m.remove()); }
+function closeMenu() {
+  // Also the click that was waiting to close it, or it closes the next menu.
+  document.removeEventListener("click", closeMenu);
+  document.querySelectorAll(".popmenu").forEach((m) => m.remove());
+}
 function openMenu(anchor, items, head = "") {
   closeMenu();
   const m = document.createElement("div");
@@ -1383,7 +1395,7 @@ function counts() {
   for (const i of S.instances) {
     if (i.status) { updates += i.status.updates.length; repairs += problems(i); }
     if (i.backup_overdue) backups++;
-    if (!i.online) offline++;
+    if (!i.online && !waiting(i)) offline++;
   }
   return { updates, repairs, backups, offline };
 }
@@ -1412,7 +1424,7 @@ function renderShell() {
   <header class="appbar"><div class="appbar-in">
     <a class="brand" href="#/fleet"><img src="icon.svg" alt="">HassFleet</a>
     <nav class="navpills" id="nav-main" aria-label="Main">${navHtml()}</nav>
-    <div class="gsearch" role="search">${ic("magnify", "s")}<input id="gsearch" type="search" autocomplete="off" placeholder="${isCustomer() ? "Find a home" : "Find a customer or home"}" aria-label="${isCustomer() ? "Find a home" : "Find a customer or home"}"><div class="gresults" id="gresults" hidden></div></div>
+    <div class="gsearch" role="search">${ic("magnify", "s")}<input id="gsearch" type="search" autocomplete="off" placeholder="Search" aria-label="${isCustomer() ? "Find a home" : "Find a customer or home"}"><div class="gresults" id="gresults" hidden></div></div>
     <button class="icon-btn phone-only" data-a="search" aria-label="Search" style="margin-left:auto">${ic("magnify")}</button>
     <button class="userbtn desk-only" data-a="account" aria-haspopup="menu"><span class="initials">${esc(initials(name))}</span><span><span class="un">${esc(name)}</span><span class="ur">${esc(roleLabel())}</span></span></button>
     <button class="icon-btn phone-only" data-a="account" aria-label="Menu: settings and account" aria-haspopup="menu">${ic("menu")}</button>
@@ -1520,6 +1532,9 @@ function spanText(iso) {
 }
 const batteryText = (b) => b.level >= 0 ? `${b.name} at ${b.level}%` : b.name;
 
+// waiting tells whether a home's connector has never connected.
+const waiting = (i) => i.mode !== "direct" && i.enrolled === false;
+
 // homeState is the one thing to say about a home: how bad, which glyph, a
 // word for a list, a sentence, and what to do about it. The order is the
 // order in which homes are listed.
@@ -1527,7 +1542,8 @@ function homeState(i) {
   const is = (rank, level, icon, short, head, text, action) => ({ rank, level, icon, short, head, text, action });
   const st = i.status;
   const see = (to, label) => ({ to, label });
-  if (i.mode !== "direct" && i.enrolled === false) return is(6, "wait", "wait", "Not connected", "Waiting for the connector", "It has not connected yet. Paste its connection key into the connector.", see("", "See what to do"));
+  if (waiting(i)) return is(6, "wait", "wait", "Not connected", "Waiting for the connector",
+    isCustomer() ? "Your IT team is still setting it up." : "It has not connected yet. Paste its connection key into the connector.", see("", isCustomer() ? "View details" : "See what to do"));
   if (i.restarting) return is(8, "busy", "restart", "Restarting", i.restarting.queued ? "Waiting to restart" : "Restarting", "HassFleet waits until it is running again.", see("", "View home"));
   if (i.backing_up && i.online) return is(8, "busy", "backup", "Backing up", i.backing_up.queued ? "Waiting to back up" : "Making a backup", "You can leave this page; it goes on by itself.", see("backups", "View backups"));
   if (!i.online) return is(0, "bad", "offline", "Offline", i.last_ok ? `Offline for ${spanText(i.last_ok)}` : "Offline",
@@ -1593,7 +1609,7 @@ function homeRow({ i, s }, withCustomer = true) {
     !isCustomer() && i.mode ? MODE_LABEL[i.mode] || i.mode : "",
     !i.online && i.last_ok ? `seen ${whenText(i.last_ok)}` : "",
   ].filter(Boolean).join(" · ");
-  return `<div class="hrow"><a class="main" href="#/instance/${encodeURIComponent(i.id)}">${house(s, 36)}<span class="txt"><span class="t1">${esc(i.name)}</span><span class="t2">${esc(meta)}</span></span>
+  return `<div class="hrow"><a class="main" href="#/instance/${encodeURIComponent(i.id)}">${house(s, 36)}<span class="txt"><span class="t1">${esc(i.name)}</span><span class="t2">${esc(sentence(meta))}</span></span>
     <span class="state lv-${s.level}">${esc(s.short)}</span></a>${menuBtn(i)}</div>`;
 }
 
@@ -1666,7 +1682,7 @@ function overviewPage() {
 function attention(homes) {
   const list = homes.filter((x) => needsLook(x.s));
   const busy = homes.filter((x) => x.s.level === "busy");
-  const shown = S.showAll.attention ? list : list.slice(0, 9);
+  const shown = S.showAll.attention || list.length <= 10 ? list : list.slice(0, 9);
   const card = ({ i, s }, n) => `<article class="att ${s.level === "bad" ? "bad" : ""} ${n ? "fold-phone" : ""}">
     <div class="att-head">${house(s, 60)}<div><h3><a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a></h3><p class="who">${esc(groupName(i.group) || MODE_LABEL[i.mode] || "")}</p><p class="what phone-only lv-${s.level}">${esc(s.head)}</p></div><span class="go">${ic("arrow")}</span></div>
     <div class="att-body"><p class="what wide-only lv-${s.level}">${esc(s.head)}</p><p class="clamp">${esc(s.text)}</p>${actionBtn(i, s, s.level === "bad" ? "filled" : "outlined")}</div></article>`;
@@ -1719,7 +1735,7 @@ function customerCards(list, key) {
   let cards = many ? list.filter((x) => !quiet(x)) : list;
   const rows = many ? list.filter(quiet) : [];
   const total = cards.length;
-  if (!S.showAll[key]) cards = cards.slice(0, 9);
+  if (!S.showAll[key] && cards.length > 10) cards = cards.slice(0, 9);
   const add = isAdmin() ? `<button type="button" class="add-card" data-u="g-add">${ic("plus")}Add a customer<span>Then connect their first home</span></button>` : "";
   return `${cards.length || (add && !many) ? `<div class="grid">${cards.map(customerCard).join("")}${many ? "" : add}</div>` : ""}
     ${total > cards.length ? `<div><button class="btn outlined" data-a="show-all" data-key="${esc(key)}">Show all ${total}</button></div>` : ""}
@@ -1764,7 +1780,7 @@ function homeCard({ i, s }) {
   return `<article class="hcard">
     <div class="band ${s.level}">${house(s, 62)}<div><h3><a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a></h3><p class="lv-${s.level}">${esc(s.head)}</p></div>${menuBtn(i)}</div>
     <div class="hcard-body"><p>${esc(s.text)}</p>
-      <dl class="facts-dl"><div><dt>Connection</dt><dd>${i.online ? "Online" : "Offline"}</dd></div><div><dt>Last backup</dt><dd class="${i.backup_overdue ? "err-text" : ""}">${esc(backup)}</dd></div>${disk === null ? "" : `<div><dt>Disk used</dt><dd>${disk}%</dd></div>`}</dl>
+      <dl class="facts-dl"><div><dt>Connection</dt><dd>${waiting(i) ? "Not yet" : i.online ? "Online" : "Offline"}</dd></div><div><dt>Last backup</dt><dd class="${i.backup_overdue ? "err-text" : ""}">${esc(backup)}</dd></div>${disk === null ? "" : `<div><dt>Disk used</dt><dd>${disk}%</dd></div>`}</dl>
       <div class="btns">${actionBtn(i, s, s.level === "info" || s.level === "bad" ? "filled block" : "outlined block")}${openButton(i, "plain block")}${why ? `<p class="why">${esc(why.text)} ${why.step}</p>` : ""}</div>
     </div></article>`;
 }
@@ -1781,14 +1797,16 @@ function customerPage() {
       <div inert>${myHomesPage(ids, "", theirs || g.sso_level === "update" ? "update" : "view", g)}</div>`;
   }
   const off = homes.filter((x) => category(x.s) === "offline").length, look = homes.filter((x) => needsLook(x.s) && category(x.s) !== "offline").length;
+  const later = homes.filter((x) => waiting(x.i)).length;
   const lead = !homes.length ? "No homes yet." : [
-    off ? `${word(off)} of ${plural(homes.length, "home")} ${off === 1 ? "is" : "are"} offline.` : homes.length === 1 ? "The home is online." : `All ${homes.length} homes are online.`,
+    off ? `${word(off)} of ${plural(homes.length, "home")} ${off === 1 ? "is" : "are"} offline.` :
+      later ? `${word(later)} of ${plural(homes.length, "home")} ${later === 1 ? "has" : "have"} not connected yet.` : homes.length === 1 ? "The home is online." : `All ${homes.length} homes are online.`,
     look ? `${word(look)} ${homes.length > 1 ? "of them " : ""}${look === 1 ? "needs" : "need"} a look.` : "",
   ].join(" ");
   const q = filterText("customer");
   const shown = homes.filter((x) => matches(x.i, q));
-  const big = homes.length <= 6 ? shown : shown.filter((x) => x.s.level !== "ok");
-  const fine = homes.length <= 6 ? [] : shown.filter((x) => x.s.level === "ok");
+  const big = homes.length <= 6 ? shown : shown.filter((x) => x.s.level !== "ok").slice(0, 9);
+  const fine = shown.filter((x) => !big.includes(x));
   const real = !none && isAdmin();
   return `<div class="page">
     <p class="crumbs"><a href="#/customers">Customers</a> / ${esc(g.name)}</p>
@@ -1905,8 +1923,11 @@ function myHomesPage(list, name, level, preview) {
   const inAll = (l) => andList(l.slice(0, 3).map((x) => x.i.name)) + (l.length > 3 ? " and more" : "");
   const ups = homes.filter((x) => x.i.status && !x.i.status.not_running && x.i.status.updates.some((u) => u.can_install));
   const look = homes.filter((x) => x.s.level === "warn" || (x.s.level === "bad" && category(x.s) !== "offline"));
-  const hello = `Hello${name ? ` ${sentence(name)}` : ""}. `;
-  const title = hello + (!homes.length ? "No homes yet." : off.length ? (off.length === 1 ? `${off[0].i.name} is offline.` : `${off.length} of your homes are offline.`) : homes.length === 1 ? "Your home is online." : "All your homes are online.");
+  // An account made by single sign-on may be named after its e-mail address.
+  const hello = `Hello${name ? ` ${sentence(name.split("@")[0])}` : ""}. `;
+  const later = homes.filter((x) => waiting(x.i)).length;
+  const title = hello + (!homes.length ? "No homes yet." : off.length ? (off.length === 1 ? `${off[0].i.name} is offline.` : `${off.length} of your homes are offline.`) :
+    later === homes.length ? (later === 1 ? "Your home is being set up." : "Your homes are being set up.") : later ? "Your connected homes are online." : homes.length === 1 ? "Your home is online." : "All your homes are online.");
   const lead = [
     ups.length ? (mayUpdate ? `You can install updates in ${inAll(ups)}.` : `Updates are ready in ${inAll(ups)}.`) : "",
     look.length ? `There is ${ups.length ? "also " : ""}something to look at in ${inAll(look)}.` : "",
@@ -1914,15 +1935,17 @@ function myHomesPage(list, name, level, preview) {
   ].filter(Boolean).join(" ");
   const q = preview ? "" : filterText("mine");
   const shown = homes.filter((x) => matches(x.i, q));
-  const big = homes.length <= 6 ? shown : shown.filter((x) => x.s.level !== "ok");
-  const fine = homes.length <= 6 ? [] : shown.filter((x) => x.s.level === "ok");
+  // Many homes: cards for the most urgent ones, one line for each of the rest.
+  const big = homes.length <= 6 ? shown : shown.filter((x) => x.s.level !== "ok").slice(0, 6);
+  const fine = shown.filter((x) => !big.includes(x));
   const card = ({ i, s }) => {
-    const install = mayUpdate && s.level === "info" && i.status.updates.some((u) => u.can_install && !u.in_progress);
+    // Also next to something else to look at: the headline offers it.
+    const install = mayUpdate && (s.level === "info" || s.level === "warn") && !i.status.not_running && i.status.updates.some((u) => u.can_install && !u.in_progress);
     // In the preview, what an admin can open is what they can when it is allowed for them.
     const open = preview ? !!preview.allow_open && canOpenThrough(i) : canOpenThrough(i);
     const why = preview || open ? null : openWhy(i);
     return `<article class="home-wide ${s.level}">${house(s, 80)}
-      <div class="mid"><h2><a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a></h2><p class="what lv-${s.level}">${esc(s.head)}</p><p>${esc(s.text)}${s.level === "warn" ? " Your IT team can see this too." : ""}</p></div>
+      <div class="mid"><h2><a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a></h2><p class="what lv-${s.level}">${esc(s.head)}</p><p>${esc(s.level !== "warn" ? s.text : `${/[.!?]$/.test(s.text) ? s.text : `${s.text}.`} Your IT team can see this too.`)}</p></div>
       <div class="side">
         ${install ? `<button class="btn filled block" data-a="install" data-id="${esc(i.id)}" ${i.online ? "" : "disabled"}>${ic("up", "s")}Install updates</button>` : ""}
         ${gotoBtn(i, { to: s.action.to, label: install ? "See what changes" : "View details" }, install ? "plain block" : "outlined block")}
@@ -1939,7 +1962,7 @@ function myHomesPage(list, name, level, preview) {
         ${q && !shown.length ? `<div class="card"><div class="nomatch">No home matches "${esc(q)}".</div></div>` : ""}
       </div>
       <div class="stack">
-        ${happened(list, 4, false)}
+        ${preview ? `<section class="card"><h2>What happened lately</h2><div class="empty">Their own history shows here, without staff names or addresses.</div></section>` : happened(list, 4, false)}
         <section class="help"><h2>Need a hand?</h2><p>Your IT team looks after these homes with you. Get in touch with them for help, or to add or remove people.</p></section>
       </div>
     </div></div>`;
@@ -1951,7 +1974,7 @@ function updatesCard(i, titlePrefix) {
   const title = `${titlePrefix ? esc(i.name) + " · " : ""}Updates`;
   const onPage = titlePrefix === undefined; // the home's own page has a heading with its house
   if (!st) {
-    return `<section class="card wide"><h2>${title}</h2><div class="empty">${i.online ? "Reading status…" : "Shown again when the home is online."}</div></section>`;
+    return `<section class="card wide"><h2>${title}</h2><div class="empty">${i.online ? "Reading status…" : waiting(i) ? "Shown once the home has connected." : "Shown again when the home is online."}</div></section>`;
   }
   if (st.not_running) {
     return `<section class="card wide"><h2>${title}</h2><div class="empty">Shown when Home Assistant is running.</div></section>`;
@@ -1997,8 +2020,11 @@ function updatesCard(i, titlePrefix) {
   }
   if (!onPage) return `<section class="card wide"><h2>${title}</h2>${head}${block}</section>`;
   const count = st.updates.length;
-  return `<section class="card wide ring"><div class="ready-head">${house({ level: "info", icon: "up" }, 60)}<div><h2>${here.length ? `${plural(count, "update")} ${count === 1 ? "is" : "are"} ready` : `${plural(count, "update")} to install on the device`}</h2>
-    <p>${i.online ? "The home is working normally. Pick a quiet moment if it has to restart." : "They can be installed when the home is back online."}</p></div></div>${head}${block}</section>`;
+  const [ready, about] = i.updating ? ["Installing updates…", "Home Assistant may restart while it does. You can leave this page; it goes on by itself."]
+    : [here.length ? `${plural(count, "update")} ${count === 1 ? "is" : "are"} ready` : `${plural(count, "update")} to install on the device`,
+      i.online ? "The home is working normally. Pick a quiet moment if it has to restart." : "They can be installed when the home is back online."];
+  return `<section class="card wide ring"><div class="ready-head">${house({ level: i.updating ? "busy" : "info", icon: "up" }, 60)}<div><h2>${ready}</h2>
+    <p>${about}</p></div></div>${head}${block}</section>`;
 }
 
 // problems counts open repairs plus integrations that failed to set up.
@@ -2087,7 +2113,7 @@ function gb(n) { return n >= 100 ? `${Math.round(n)} GB` : `${(+n).toFixed(1)} G
 
 // statusWord is the connection in a chip next to a home's name.
 function statusWord(i) {
-  if (i.mode !== "direct" && i.enrolled === false) return ["wait", "Waiting for connector"];
+  if (waiting(i)) return ["wait", "Waiting for connector"];
   if (i.restarting) return ["busy", i.restarting.queued ? "Waiting to restart" : "Restarting"];
   if (i.backing_up && i.online) return ["busy", i.backing_up.queued ? "Waiting to back up" : "Backing up"];
   if (!i.online) return ["bad", "Offline"];
@@ -2147,7 +2173,8 @@ function instancePage() {
     ${restartBanner(i)}${notRunningBanner(i)}${backupBanner(i)}
     ${i.last_error ? `<div class="banner bad">${ic("alert")}<span class="grow">${esc(i.last_error)}</span></div>` : ""}
     ${st && st.warnings && st.warnings.length ? `<div class="banner">${ic("info")}<span class="grow">${esc(st.warnings.join(" "))}</span></div>` : ""}
-    ${!i.online && staff ? `<div class="banner bad">${ic("offline")}<span class="grow"><b>${esc(i.name)} is offline.</b> Check that the machine has power and internet${i.mode === "direct" ? " and that its address still answers" : " and that the connector is running"}. What you see below was read earlier.</span></div>` : ""}
+    ${waiting(i) ? `<div class="banner info">${ic("info")}<span class="grow">${staff ? `<b>${esc(i.name)} has not connected yet.</b> Paste its connection key into the connector.` : `Your IT team is still setting ${esc(i.name)} up.`}</span>${staff && can(i, "manage") ? `<button class="btn outlined" data-a="rekey" data-id="${esc(i.id)}">New connection key</button>` : ""}</div>` : ""}
+    ${!i.online && staff && !waiting(i) ? `<div class="banner bad">${ic("offline")}<span class="grow"><b>${esc(i.name)} is offline.</b> Check that the machine has power and internet${i.mode === "direct" ? " and that its address still answers" : " and that the connector is running"}. What you see below was read earlier.</span></div>` : ""}
     ${facts}
     <div class="detail">
       <div class="stack">
@@ -3327,12 +3354,12 @@ async function renderInvite(token) {
     return;
   }
   const reset = iv.kind === "reset";
-  const draw = (error = "") => {
+  const draw = () => {
     app().innerHTML = onboardCard("inv-form", `
       <h2 style="margin:0 0 8px;font-size:24px;font-weight:400">${reset ? "Set a new password" : "Join HassFleet"}</h2>
       <p class="muted" style="margin-top:0">${reset ? `For <b>${esc(iv.username)}</b>. Afterwards you set up your authenticator app again; your passkeys are removed.`
         : `${esc(iv.by)} invited you${iv.role === "admin" ? " as an <b>admin</b>" : ""}. Choose a username and password; next you set up an authenticator app.`}</p>
-      ${error ? `<p class="form-error">${esc(error)}</p>` : ""}
+      <p class="form-error" id="inv-err" role="alert" hidden></p>
       ${reset ? `<input type="text" autocomplete="username" value="${esc(iv.username)}" hidden>` : `<div class="field"><label for="iu">Username</label><input id="iu" autocomplete="username" maxlength="40" required></div>`}
       <div class="field"><label for="ip">Password</label><input id="ip" type="password" autocomplete="new-password" required><span class="hint">At least 10 characters.</span></div>
       <div class="field"><label for="ip2">Repeat password</label><input id="ip2" type="password" autocomplete="new-password" required></div>`,
@@ -3340,13 +3367,14 @@ async function renderInvite(token) {
     ($("#iu") || $("#ip")).focus();
     $("#inv-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      if ($("#ip").value !== $("#ip2").value) return draw("The passwords do not match.");
+      const fail = (msg) => { const box = $("#inv-err"); box.textContent = msg; box.hidden = false; box.scrollIntoView({ block: "nearest" }); };
+      if ($("#ip").value !== $("#ip2").value) return fail("The passwords do not match.");
       try {
         await api("POST", "/api/invite/accept", { token, username: reset ? "" : $("#iu").value.trim(), password: $("#ip").value });
         history.replaceState(null, "", location.pathname + "#/fleet");
         await loadMe();
         render();
-      } catch (err) { draw(err.message); }
+      } catch (err) { fail(err.message); }
     });
   };
   draw();
@@ -3384,6 +3412,7 @@ function assertionJSON(c) {
 // ---- events ------------------------------------------------------------------------------
 
 async function refreshAll(poll = false) {
+  if (!S.me || !S.me.logged_in) return; // a check that was due after logging out
   try {
     await loadInstances(poll);
     if (wantsEvents()) S.events = await api("GET", "/api/events", undefined, poll);
@@ -3762,7 +3791,7 @@ setInterval(() => {
       if (sso.error) toast(sso.error);
       else if (sso.purpose === "link") toast(S.security && S.security.sso && S.security.sso.linked ? `${sentence(ssoLabel())} is connected to your account.` : "Not connected.");
       else if (sso.purpose === "confirm") toast("Confirmed. Now do that once more.");
-      showWhatsNew();
+      if (route() !== "invite") showWhatsNew();
     }
   } catch (err) {
     app().innerHTML = `<div class="boot">Cannot reach HassFleet: ${esc(err.message)}</div>`;

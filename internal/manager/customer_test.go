@@ -832,6 +832,14 @@ func TestCustomerOpens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Why the home does not answer can name its network: not for a customer.
+	f.fake.CloseClientConnections()
+	f.fake.Listener.Close()
+	f.m.opener.proxy.Transport.(*http.Transport).CloseIdleConnections()
+	code, body, _ := b.do("GET", f.base+"/", nil, "Accept", "text/html")
+	if code != 502 || !strings.Contains(body, "Your IT team can look into it") || strings.Contains(body, "127.0.0.1") {
+		t.Errorf("home gone: %d %s", code, body)
+	}
 	if code, _ := f.api.send("PATCH", "/api/groups/"+a, `{"allow_open":false}`); code != 200 {
 		t.Fatal("disallow")
 	}

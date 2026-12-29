@@ -107,6 +107,10 @@ func (m *Manager) newOpener() *opener {
 			if !errors.As(err, &why) {
 				why = "the connection to the instance was lost"
 			}
+			// The connector's reason can name addresses in the home's network.
+			if r.Context().Value(openCustomerKey) != nil && why != errOpenOffline {
+				why = "the home did not answer. Your IT team can look into it"
+			}
 			openRefuse(w, r, http.StatusBadGateway, "Home Assistant cannot be opened", sentence(string(why)))
 		},
 	}
@@ -115,10 +119,15 @@ func (m *Manager) newOpener() *opener {
 
 const openKey ctxKey = 2
 
+// openCustomerKey marks a request of a customer's own person.
+const openCustomerKey ctxKey = 3
+
 // openError is a reason to show to the person.
 type openError string
 
 func (e openError) Error() string { return string(e) }
+
+const errOpenOffline openError = "the instance is offline"
 
 func sentence(s string) string {
 	if s == "" {
@@ -148,7 +157,7 @@ func (m *Manager) dialInstance(ctx context.Context, _, addr string) (net.Conn, e
 	}
 	m.mu.Unlock()
 	if sess == nil {
-		return nil, openError("the instance is offline")
+		return nil, errOpenOffline
 	}
 	stream, err := sess.Open()
 	if err != nil {
@@ -495,7 +504,13 @@ func (m *Manager) serveOpen(w http.ResponseWriter, r *http.Request, name string)
 		s.seen = time.Now()
 		o.mu.Unlock()
 	}()
-	ctx, cancel := context.WithDeadline(context.WithValue(r.Context(), openKey, id), s.started.Add(absTimeout))
+	base := context.WithValue(r.Context(), openKey, id)
+	m.store.View(func(d *Data) {
+		if u := d.userByID(s.user); u != nil && u.Role == roleCustomer {
+			base = context.WithValue(base, openCustomerKey, true)
+		}
+	})
+	ctx, cancel := context.WithDeadline(base, s.started.Add(absTimeout))
 	defer cancel()
 	defer context.AfterFunc(s.ctx, cancel)()
 	// Home Assistant decides how long a request takes: uploads, downloads,
