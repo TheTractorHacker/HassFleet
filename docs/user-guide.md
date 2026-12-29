@@ -229,7 +229,8 @@ passkeys are removed.
 
 1. Go to **Settings** › **Security**.
 2. Click **Log out other sessions**, if that button is shown.
-3. Change your password under **Password** with **Change password**.
+3. Change your password under **Password** with **Change password**. This also
+   disconnects single sign-on, if you had connected it.
 4. Click **Replace authenticator**.
 5. If the **Security** page lists a passkey you do not know, click **Remove**
    next to it.

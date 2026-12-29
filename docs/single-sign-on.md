@@ -158,8 +158,13 @@ session already open lasts up to 12 hours (30 minutes without use). **To cut
 someone off at once**, remove them at the provider *and* remove the account
 under **Settings › People**.
 
-HassFleet never takes admin away from the last admin who can sign in, even when
-the groups say so; the activity log then has a warning.
+HassFleet keeps at least one admin with a password: the last one cannot be
+removed or lose the admin role. Should there be none, HassFleet does not take
+admin away from anyone because of the groups, and the activity log has a
+warning.
+
+If the groups are not in the ID token and HassFleet cannot read them from the
+userinfo endpoint, the sign-in is refused and the account stays as it was.
 
 Where HassFleet asks for your password and a code before a sensitive change, such
 an account is sent to the provider to sign in once more. That counts for 5
@@ -167,14 +172,17 @@ minutes.
 
 ### Connect an existing account
 
-Someone with a HassFleet account signs in with it, goes to **Security** and
-chooses **Connect Authentik**. From then on both ways of signing in reach the
-same account. Its role and rights stay as you set them in HassFleet; groups do
+Someone with a HassFleet account signs in with it, goes to **Security**,
+chooses **Connect Authentik** and gives their password and a code. Then they
+sign in at the provider. From then on both ways of signing in reach the same
+account. Its role and rights stay as you set them in HassFleet; groups do
 not change them, and removing the person from a group does not end their
 access. Remove or change the HassFleet account for that.
 
-Connecting can be undone under **Security**. A sign-in reset link also undoes
-it.
+Connecting can be undone under **Security**, again with password and code.
+Changing the password and a sign-in reset link also undo it: connect again
+afterwards. **Log out other sessions** does not. The security notification says
+which account at the provider was connected.
 
 Accounts are told apart by the provider's issuer and subject only. A username or
 e-mail address that matches never gives access to an existing account.
@@ -182,8 +190,9 @@ e-mail address that matches never gives access to an existing account.
 ### Switching it off
 
 Switching single sign-on off, or changing the issuer or client ID, ends the
-sessions of connected accounts. HassFleet refuses to switch it off or change the
-issuer while no admin has a password.
+sessions of connected accounts. While it is on and no admin has a password,
+HassFleet refuses to switch it off or to change how it is set up (issuer, client
+ID and secret, address, admin group, groups claim or scopes).
 
 ## What HassFleet needs
 

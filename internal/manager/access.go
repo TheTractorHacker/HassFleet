@@ -730,8 +730,8 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 			if u.ID == currentUser(r).ID {
 				return errors.New("you cannot take away your own admin role; ask another admin")
 			}
-			if !d.otherAdminCanSignIn(u.ID) {
-				return errors.New("HassFleet needs at least one admin who can sign in")
+			if err := d.adminNeeded(u); err != nil {
+				return err
 			}
 		}
 		var acc []Grant
@@ -770,8 +770,10 @@ func (m *Manager) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
 		if u.ID == currentUser(r).ID {
 			return errors.New("you cannot remove your own account")
 		}
-		if u.Role == "admin" && !d.otherAdminCanSignIn(u.ID) {
-			return errors.New("HassFleet needs at least one admin who can sign in")
+		if u.Role == "admin" {
+			if err := d.adminNeeded(u); err != nil {
+				return err
+			}
 		}
 		name = u.Username
 		for i, o := range d.Users {

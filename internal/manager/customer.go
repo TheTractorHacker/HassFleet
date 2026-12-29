@@ -36,6 +36,7 @@ var customerRoutes = map[string]bool{
 	"POST /api/passkeys/finish":        true,
 	"DELETE /api/passkeys/{id}":        true,
 	"POST /api/password":               true,
+	"POST /api/sso/link":               true,
 	"DELETE /api/sso/link":             true,
 
 	"GET /api/groups":                  true, // their own only
@@ -146,10 +147,17 @@ func noAddresses(s string) string {
 		if !strings.HasSuffix(bare, "::") {
 			bare = strings.TrimSuffix(bare, ":")
 		}
-		if _, err := netip.ParseAddr(bare); err != nil {
-			return a
+		if _, err := netip.ParseAddr(bare); err == nil {
+			return "…"
 		}
-		return "…"
+		// The end of a label may have come along, as in host:fe80::1 and
+		// IPv6:2001:db8::1: what is before the first colon stays.
+		if label, rest, ok := strings.Cut(bare, ":"); ok {
+			if _, err := netip.ParseAddr(rest); err == nil {
+				return label + ":…"
+			}
+		}
+		return a
 	})
 }
 

@@ -211,6 +211,60 @@ func TestStatusChanges(t *testing.T) {
 	}
 }
 
+// A home that moved while offline: its new customer hears nothing of the time
+// before.
+func TestMovedHomeIsWatchedAnew(t *testing.T) {
+	m := newTestManager(t)
+	h := m.Handler()
+	boss := addUser(t, m, "boss", "admin", true)
+	a, b := addGroup(m, "Customer A"), addGroup(m, "Customer B")
+	id := addHome(m, "House", "direct", a)
+	bert := addCustomerUser(t, m, "bert", b, "view")
+	move := func(group string) {
+		t.Helper()
+		w := from(h, "192.0.2.1", "PATCH", "/api/instances/"+id, `{"group":"`+group+`"}`, "Cookie", cookieOf(m, boss, stateFull))
+		if w.Code != 200 {
+			t.Fatalf("move: %d %s", w.Code, w.Body)
+		}
+	}
+	offline := func() (n int) { return m.countEvents(func(e Event) bool { return e.Kind == kindOffline }) }
+	m.mu.Lock()
+	m.getLive(id).lastError = "connection refused"
+	m.mu.Unlock()
+	// Offline for 20 days, and reported.
+	before := time.Now().Add(-20 * 24 * time.Hour)
+	m.checkOffline(before)
+	m.checkOffline(before.Add(6 * time.Minute))
+	if offline() != 1 {
+		t.Fatalf("%d offline events", offline())
+	}
+	move(b)
+	m.mu.Lock()
+	l := m.getLive(id)
+	l.lastError, l.lastOK = "", time.Now()
+	m.mu.Unlock()
+	m.checkOffline(time.Now().Add(time.Second))
+	if n := offline(); n != 1 {
+		t.Fatalf("told of the time before: %d events", n)
+	}
+	for _, e := range m.customerEvents(bert.ID) {
+		if e.Kind == kindOffline {
+			t.Fatalf("the new customer reads %q", e.Text)
+		}
+	}
+	// What happens from now on is theirs.
+	m.mu.Lock()
+	l.lastError, l.lastOK = "connection refused", time.Time{}
+	m.mu.Unlock()
+	now := time.Now().Add(time.Minute)
+	m.checkOffline(now)
+	m.checkOffline(now.Add(6 * time.Minute))
+	got := m.customerEvents(bert.ID)
+	if offline() != 2 || len(got) == 0 || got[0].Text != "Offline for 6 minutes" {
+		t.Fatalf("%d offline events, %+v", offline(), got)
+	}
+}
+
 // runConnector runs c until the test ends, and waits for it to stop before
 // the test's temporary directories are removed.
 func runConnector(t *testing.T, c *connector.Connector) {

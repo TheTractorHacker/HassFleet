@@ -131,7 +131,8 @@ func (m *Manager) routes() []route {
 
 		{"GET /api/sso/start", m.apiSSOStart},
 		{"GET /api/sso/callback", m.apiSSOCallback},
-		{"DELETE /api/sso/link", m.guard(m.apiSSOUnlink)},
+		{"POST /api/sso/link", m.guard(m.ownPassword(m.apiSSOLink))},
+		{"DELETE /api/sso/link", m.guard(m.ownPassword(m.apiSSOUnlink))},
 		{"GET /api/settings/sso", m.admin(m.apiGetSSO)},
 		{"PUT /api/settings/sso", m.admin(m.apiPutSSO)},
 		{"POST /api/settings/sso/test", m.admin(m.apiTestSSO)},

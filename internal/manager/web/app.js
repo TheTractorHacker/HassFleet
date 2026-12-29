@@ -2880,7 +2880,7 @@ function securitySettings() {
       <input type="text" autocomplete="username" value="${esc(S.me.user.username)}" hidden>
       <div class="field"><label for="pc">Current password</label><input id="pc" type="password" autocomplete="current-password"></div>
       <div class="field"><label for="pk">Code from your authenticator app</label><input id="pk" inputmode="numeric" autocomplete="one-time-code" maxlength="9"><span class="hint">Or a recovery code.</span></div>
-      <div class="field"><label for="pn">New password</label><input id="pn" type="password" autocomplete="new-password"><span class="hint">At least 10 characters. Other sessions are logged out.</span></div>
+      <div class="field"><label for="pn">New password</label><input id="pn" type="password" autocomplete="new-password"><span class="hint">At least 10 characters. Other sessions are logged out${sec && sec.sso && sec.sso.linked ? ` and ${esc(ssoLabel())} is disconnected` : ""}.</span></div>
     </div><div class="card-actions"><span></span><div class="right"><button class="btn filled" type="submit">Change password</button></div></div></form>`}`;
 }
 
@@ -3011,10 +3011,14 @@ function showCodesDialog(title, text, codes) {
 async function securityAction(kind, el) {
   try {
     if (kind === "sso-link") {
+      const v = await stepUpDialog(`Connect ${esc(ssoLabel())}`, "Who signs in there gets into this account. Confirm it's you.", "Continue");
+      if (!v) return;
+      await api("POST", "/api/sso/link", { password: v.password, code: v.code });
       return goSSO("/api/sso/start?purpose=link", "#/settings/security", "link");
     } else if (kind === "sso-unlink") {
-      if (!(await confirmDialog(`Disconnect ${ssoLabel()}?`, "You sign in with your password and authenticator app again.", "Disconnect"))) return;
-      await api("DELETE", "/api/sso/link");
+      const v = await stepUpDialog(`Disconnect ${esc(ssoLabel())}?`, "You sign in with your password and authenticator app again. Confirm it's you.", "Disconnect");
+      if (!v) return;
+      await api("DELETE", "/api/sso/link", { password: v.password, code: v.code });
       toast("Disconnected");
     } else if (kind === "others") {
       await api("POST", "/api/security/logout-others");
@@ -3680,6 +3684,8 @@ document.addEventListener("submit", async (e) => {
       await api("POST", "/api/password", { current: $("#pc").value, code: $("#pk").value.trim(), new: $("#pn").value });
       toast("Password changed");
       $("#pc").value = ""; $("#pk").value = ""; $("#pn").value = "";
+      S.security = await api("GET", "/api/security").catch(() => S.security);
+      renderPage();
     } catch (err) { toast(err.message); }
   }
 });

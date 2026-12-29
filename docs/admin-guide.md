@@ -633,7 +633,8 @@ details and cautions.
 - You get 10 recovery codes; each works once. **New recovery codes** replaces
   them.
 - **Replace authenticator** moves you to a new phone or app.
-- **Change password** logs out your other sessions.
+- **Change password** logs out your other sessions and disconnects
+  [single sign-on](single-sign-on.md).
 - **Log out other sessions** appears when you are signed in more than once.
 - You are logged out after 30 minutes without activity, and after 12 hours at
   most.

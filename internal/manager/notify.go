@@ -440,14 +440,21 @@ func (m *Manager) watchOffline() {
 }
 
 func (m *Manager) checkOffline(now time.Time) {
-	type inst struct{ id, name, mode string }
+	type inst struct {
+		id, name, mode string
+		joined         time.Time // its customer, if it has one
+	}
 	var list []inst
 	minutes := 5
 	m.store.View(func(d *Data) {
 		minutes = d.notify().OfflineMinutes
 		for _, in := range d.Instances {
 			if in.Enrolled || in.Mode == "direct" {
-				list = append(list, inst{in.ID, in.Name, in.Mode})
+				i := inst{id: in.ID, name: in.Name, mode: in.Mode}
+				if in.GroupSince != nil {
+					i.joined = *in.GroupSince
+				}
+				list = append(list, i)
 			}
 		}
 	})
@@ -456,6 +463,11 @@ func (m *Manager) checkOffline(now time.Time) {
 	for _, in := range list {
 		l := m.getLive(in.id)
 		online := l.isOnline(in.mode)
+		// What was seen before it joined its customer is not theirs to hear
+		// of: the watch starts anew.
+		if l.offlineSince.Before(in.joined) {
+			l.offlineSince, l.offlineNotified = time.Time{}, false
+		}
 		switch {
 		case !l.restartAt.IsZero():
 			// Restarting: being away for a while is expected, and

@@ -47,6 +47,7 @@ type fakeIDP struct {
 	// What a test changes to make it misbehave.
 	algs      []string                    // of the discovery document
 	noKeys    bool                        // publishes no signing key
+	noInfo    bool                        // user info answers with an error
 	reuseCode bool                        // takes a code more than once
 	alg       string                      // of the ID token: RS256, HS256 or none
 	wrongKey  bool                        // signs with a key it does not publish
@@ -118,6 +119,10 @@ func (p *fakeIDP) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{"access_token": access, "token_type": "Bearer", "id_token": p.sign(claims)})
 	case "/userinfo":
+		if p.noInfo {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
 		claims := p.tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
 		info, _ := claims["userinfo"].(map[string]any)
 		out := map[string]any{"sub": claims["sub"]}

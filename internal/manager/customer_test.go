@@ -183,6 +183,7 @@ var routeDecisions = map[string]string{
 	"POST /api/passkeys/finish":        "own",
 	"DELETE /api/passkeys/{id}":        "own",
 	"POST /api/password":               "own",
+	"POST /api/sso/link":               "own",
 	"DELETE /api/sso/link":             "own",
 	"GET /api/groups":                  "own",
 	"GET /api/events":                  "own",
@@ -1008,6 +1009,17 @@ func TestCustomerText(t *testing.T) {
 		"host ::ffff:10.0.0.1 is down": "host … is down",
 		"see https://u:p@nas/x, ok":    "see … ok",
 		"fe80::1%eth0 and 1.2.3.4:80":  "… and …",
+
+		// An address right after a label and a colon.
+		"host:fe80::1234":                "host:…",
+		"IP:fd12:3456::5":                "IP:…",
+		"server:2001:db8::1 down":        "server:… down",
+		"gateway:fd00::1":                "gateway:…",
+		"IPv6:2001:db8:0:0:0:0:0:1":      "IPv6:…",
+		"added:fe80::1%eth0, then":       "added:…, then",
+		"addr:::ffff:10.0.0.1":           "addr:…",
+		"at:12:30:00 it failed":          "at:12:30:00 it failed",
+		"MAC:aa:bb:cc:dd:ee:ff is known": "MAC:aa:bb:cc:dd:ee:ff is known",
 	} {
 		if got := noAddresses(in); got != want {
 			t.Errorf("noAddresses(%q) = %q, want %q", in, got, want)

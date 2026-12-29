@@ -12,7 +12,8 @@ package manager
 //   - the session token changes whenever the session gains rights
 //   - changing a password, the authenticator, recovery codes or passkeys needs
 //     the password and a current code again; without a password, a new sign-in
-//     at the provider stands in for them
+//     at the provider stands in for them. So does connecting or disconnecting
+//     single sign-on, and a new password disconnects it
 //   - TOTP codes can be used once; recovery codes are stored hashed
 //   - passkeys require user verification (PIN or biometrics) and are bound to
 //     the HTTPS origin (or localhost) they were made on
@@ -150,6 +151,7 @@ type session struct {
 	waPending   *webauthn.SessionData // passkey registration in progress
 	pwHash      string                // the password it was signed in with: see stillValid
 	confirmed   time.Time             // when it was last confirmed at the sign-in provider
+	linkAsked   time.Time             // when password and code were given to connect one
 }
 
 // passkeyLogin is the challenge of a passkey sign-in. Anyone may ask for one,
@@ -1279,6 +1281,7 @@ func (m *Manager) apiPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
+	unlinked := false
 	if err := m.store.Update(func(d *Data) error {
 		x := d.userByID(u.ID)
 		if x == nil {
@@ -1288,15 +1291,24 @@ func (m *Manager) apiPassword(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		x.PasswordHash = string(nh)
+		// Whoever connected it may be why the password changes.
+		unlinked = x.SSOSubject != ""
+		x.SSOIssuer, x.SSOSubject = "", ""
 		return nil
 	}); err != nil {
 		writeCredentialError(w, err)
 		return
 	}
 	// This session goes on; anything it had half set up does not.
-	m.sessions.with(u.Token, func(s *session) { s.pwHash, s.totpPending, s.waPending = string(nh), nil, nil })
+	m.sessions.with(u.Token, func(s *session) {
+		s.pwHash, s.totpPending, s.waPending, s.linkAsked = string(nh), nil, nil, time.Time{}
+	})
 	m.dropUser(u.ID, u.Token)
-	m.audit(r, "info", nil, "Password changed (other sessions logged out)")
+	what := "Password changed (other sessions logged out)"
+	if unlinked {
+		what = "Password changed (other sessions logged out, single sign-on disconnected)"
+	}
+	m.audit(r, "info", nil, what)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

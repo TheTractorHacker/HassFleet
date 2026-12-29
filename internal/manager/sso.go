@@ -8,6 +8,8 @@ package manager
 // password, passkey or second factor of HassFleet's own: the provider is the
 // only way in, and its groups say at every sign-in what the account is. An
 // account with a password that was connected afterwards keeps its own rights.
+// Connecting and disconnecting ask for its password and a code, and changing
+// the password disconnects.
 //
 // What the provider says is logged here and never put into a page; the browser
 // only learns one of the codes of ssoFail.
@@ -412,13 +414,13 @@ func (m *Manager) ssoIdentity(ctx context.Context, c SSOSettings, f *ssoFlow, co
 		if err == nil {
 			err = info.Claims(&more)
 		}
+		// Going on would read as being in no group, which takes rights away.
 		if err != nil {
-			log.Printf("single sign-on: user info not used: %s", oneLine(err.Error(), 300))
-		} else {
-			for k, v := range more {
-				if _, ok := claims[k]; !ok {
-					claims[k] = v
-				}
+			return nil, fmt.Errorf("the groups could not be read from user info: %w", err)
+		}
+		for k, v := range more {
+			if _, ok := claims[k]; !ok {
+				claims[k] = v
 			}
 		}
 	}
@@ -482,6 +484,24 @@ func (d *Data) otherAdminCanSignIn(id string) bool {
 	return slices.ContainsFunc(d.Users, func(u *User) bool { return u.ID != id && u.Role == "admin" && d.canSignIn(u) })
 }
 
+// otherPasswordAdmin tells whether there is an admin with a password besides
+// this one. Only that way in is sure to work: HassFleet cannot know whether
+// someone is still there at the provider, or whether its settings are right.
+func (d *Data) otherPasswordAdmin(id string) bool {
+	return slices.ContainsFunc(d.Users, func(u *User) bool { return u.ID != id && u.Role == "admin" && u.PasswordHash != "" })
+}
+
+// adminNeeded says why u, an admin, must stay one; nil when it need not.
+func (d *Data) adminNeeded(u *User) error {
+	switch {
+	case !d.otherAdminCanSignIn(u.ID):
+		return errors.New("HassFleet needs at least one admin who can sign in")
+	case u.PasswordHash != "" && !d.otherPasswordAdmin(u.ID):
+		return errors.New("HassFleet needs at least one admin with a password: it is the way in when single sign-on does not work")
+	}
+	return nil
+}
+
 // ssoRole is what the provider's groups make of someone: an admin, or the
 // person of one customer. ok is false for no group that may use HassFleet, or
 // those of more than one customer. Names must be written exactly.
@@ -540,7 +560,7 @@ func (m *Manager) signInSSO(id *ssoIdentity) (ssoAccount, error) {
 		} else if u.ManagedBySSO {
 			role, access, ok := d.ssoRole(id.groups)
 			switch {
-			case u.Role == "admin" && role != "admin" && !d.otherAdminCanSignIn(u.ID):
+			case u.Role == "admin" && role != "admin" && !d.otherPasswordAdmin(u.ID):
 				// A mistake in the groups must not lock everyone out.
 				out.kept = true
 			case !ok:
@@ -642,6 +662,15 @@ func (m *Manager) apiSSOStart(w http.ResponseWriter, r *http.Request) {
 		if !fits {
 			ssoFail(w, r, "denied")
 			return
+		}
+		if f.purpose == purposeLink {
+			// Password and code, given just before (apiSSOLink). Good once.
+			asked := false
+			m.sessions.with(tok, func(s *session) { asked, s.linkAsked = time.Since(s.linkAsked) < ssoConfirmLife, time.Time{} })
+			if !asked {
+				ssoFail(w, r, "state")
+				return
+			}
 		}
 		f.session, f.userID = tok, ss.userID
 	default:
@@ -768,7 +797,7 @@ func (m *Manager) ssoAccountFor(w http.ResponseWriter, r *http.Request, id *ssoI
 	case a.changed:
 		note("info", fmt.Sprintf("Rights of %q changed by single sign-on (%s)", a.name, a.role))
 	case a.kept:
-		note("warning", fmt.Sprintf("%q stays admin although the groups at the sign-in provider do not say so: there is no other admin who can sign in", a.name))
+		note("warning", fmt.Sprintf("%q stays admin although the groups at the sign-in provider do not say so: there is no admin with a password", a.name))
 	}
 	m.sweepOpen(time.Now()) // the groups may have taken rights away
 	return a, true
@@ -834,7 +863,8 @@ func (m *Manager) ssoLink(w http.ResponseWriter, r *http.Request, f *ssoFlow, id
 		logSSO("not saved", err)
 		ssoFail(w, r, "provider")
 	default:
-		m.addEvent(Event{Level: "info", Text: "Single sign-on connected to the account", User: name, UserID: f.userID, IP: clientIP(r), Kind: kindSecurity})
+		m.addEvent(Event{Level: "info", Text: fmt.Sprintf("Single sign-on connected to the account (%q at the provider)", id.username),
+			User: name, UserID: f.userID, IP: clientIP(r), Kind: kindSecurity})
 		http.Redirect(w, r, "/", http.StatusFound)
 	}
 }
@@ -870,9 +900,33 @@ func (m *Manager) ssoConfirm(w http.ResponseWriter, r *http.Request, f *ssoFlow,
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
+// apiSSOLink checks the password and a code before the provider can be
+// connected: whoever is connected gets in without either. The session then may
+// leave for the provider once, within ssoConfirmLife.
+func (m *Manager) apiSSOLink(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Password, Code string }
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !m.stepUpOK(w, r, req.Password, req.Code) {
+		return
+	}
+	m.sessions.with(currentUser(r).Token, func(s *session) { s.linkAsked = time.Now() })
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 // apiSSOUnlink disconnects the provider from the caller's account, which then
 // has only its password.
 func (m *Manager) apiSSOUnlink(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Password, Code string }
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !m.stepUpOK(w, r, req.Password, req.Code) {
+		return
+	}
 	u := currentUser(r)
 	had := false
 	err := m.store.Update(func(d *Data) error {
@@ -882,6 +936,9 @@ func (m *Manager) apiSSOUnlink(w http.ResponseWriter, r *http.Request) {
 		}
 		if x.PasswordHash == "" {
 			return errNoOwnPassword
+		}
+		if err := m.stillValid(u.Token, x); err != nil {
+			return err
 		}
 		had = x.SSOSubject != ""
 		x.SSOIssuer, x.SSOSubject = "", ""

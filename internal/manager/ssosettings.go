@@ -137,11 +137,13 @@ func (req *ssoReq) settings(d *Data) (next SSOSettings, newSecret bool, err erro
 	if next.Enabled && (next.Issuer == "" || next.ClientID == "" || next.BaseURL == "" || next.EncSecret == "" && !newSecret) {
 		return fail("to switch it on, fill in the issuer, client ID, client secret and the address of HassFleet")
 	}
-	// Accounts that single sign-on made cannot get in once it is off or
-	// points elsewhere.
-	if old.Enabled && (!next.Enabled || next.Issuer != old.Issuer) &&
-		!slices.ContainsFunc(d.Users, func(u *User) bool { return u.Role == "admin" && u.PasswordHash != "" }) {
-		return fail("first invite an admin with a password: without single sign-on no admin could get in")
+	// Accounts that single sign-on made cannot get in once it is off, points
+	// elsewhere or is set up wrong.
+	changed := !next.Enabled || next.Issuer != old.Issuer || next.ClientID != old.ClientID || newSecret ||
+		next.BaseURL != old.BaseURL || next.AdminGroup != old.AdminGroup || next.GroupsClaim != old.groupsClaim() ||
+		!slices.Equal(next.ExtraScopes, old.ExtraScopes)
+	if old.Enabled && changed && !d.otherPasswordAdmin("") {
+		return fail("first invite an admin with a password: without working single sign-on no admin could get in")
 	}
 	return next, newSecret, nil
 }
