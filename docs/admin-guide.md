@@ -461,7 +461,8 @@ For each customer an admin can set:
 - **External ID**: what another system of yours calls this customer.
 - **Sign-in group** and **level**: for single sign-on, the group at your
   identity provider whose members are this customer's people. It must differ
-  from every other customer's and from the admin group.
+  from every other customer's and from the admin group. See
+  [Single sign-on](single-sign-on.md).
 - **Allow opening**: the customer's own people may open their Home Assistant
   through HassFleet. The connector there must still allow it, opening must be
   switched on for the instance, and Home Assistant still asks for its login.

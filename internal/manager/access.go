@@ -139,16 +139,6 @@ func (d *Data) groupLevel(u *User, groupID string) int {
 	return best
 }
 
-func (d *Data) admins() int {
-	n := 0
-	for _, u := range d.Users {
-		if u.Role == "admin" {
-			n++
-		}
-	}
-	return n
-}
-
 // inviteLive tells whether a link still works: it has not expired, and whoever
 // made it is still an admin. Removing or demoting someone ends their links. A
 // link to a new customer account also needs that customer.
@@ -253,7 +243,7 @@ func (m *Manager) need(w http.ResponseWriter, r *http.Request, want int) (Instan
 // when they are wrong.
 func (m *Manager) stepUpOK(w http.ResponseWriter, r *http.Request, password, code string) bool {
 	if err := m.stepUp(r, password, code); err != nil {
-		writeErr(w, http.StatusForbidden, err.Error())
+		writeStepUpErr(w, err)
 		return false
 	}
 	return true
@@ -713,15 +703,19 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	var wasAdmin bool
+	var wasAdmin, managed bool
 	var name string
 	m.store.View(func(d *Data) {
 		if u := d.userByID(id); u != nil {
-			wasAdmin, name = u.Role == "admin", u.Username
+			wasAdmin, managed, name = u.Role == "admin", u.ManagedBySSO, u.Username
 		}
 	})
 	if name == "" {
 		writeErr(w, http.StatusNotFound, "unknown user")
+		return
+	}
+	if managed {
+		writeErr(w, http.StatusBadRequest, "what this account may do comes from its groups at the sign-in provider; change them there")
 		return
 	}
 	if req.Role == "admin" && !wasAdmin && !m.stepUpOK(w, r, req.Password, req.Code) {
@@ -736,8 +730,8 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 			if u.ID == currentUser(r).ID {
 				return errors.New("you cannot take away your own admin role; ask another admin")
 			}
-			if d.admins() <= 1 {
-				return errors.New("HassFleet needs at least one admin")
+			if !d.otherAdminCanSignIn(u.ID) {
+				return errors.New("HassFleet needs at least one admin who can sign in")
 			}
 		}
 		var acc []Grant
@@ -776,8 +770,8 @@ func (m *Manager) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
 		if u.ID == currentUser(r).ID {
 			return errors.New("you cannot remove your own account")
 		}
-		if u.Role == "admin" && d.admins() <= 1 {
-			return errors.New("HassFleet needs at least one admin")
+		if u.Role == "admin" && !d.otherAdminCanSignIn(u.ID) {
+			return errors.New("HassFleet needs at least one admin who can sign in")
 		}
 		name = u.Username
 		for i, o := range d.Users {
@@ -817,6 +811,10 @@ func (m *Manager) apiResetUser(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if id == currentUser(r).ID {
 		writeErr(w, http.StatusBadRequest, "change your own password and authenticator under Settings")
+		return
+	}
+	if m.managedBySSO(id) {
+		writeErr(w, http.StatusBadRequest, "this account signs in with single sign-on; there is nothing to reset here")
 		return
 	}
 	if !m.stepUpOK(w, r, req.Password, req.Code) {
@@ -960,6 +958,7 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 			}
 			reset = true
 			u.PasswordHash, u.TOTPSecret, u.TOTPLastStep, u.RecoveryHashes, u.Passkeys = string(hash), "", 0, nil, nil
+			u.SSOIssuer, u.SSOSubject = "", "" // a way in too
 		} else {
 			name, err := validUsername(req.Username)
 			if err != nil {

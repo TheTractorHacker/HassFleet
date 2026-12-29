@@ -324,6 +324,7 @@ type Manager struct {
 	wrongCodes refusalLog
 
 	sessions  *sessions
+	sso       ssoState
 	notifier  notifier
 	setupCode string        // printed in the log until the first account exists
 	dummyHash []byte        // compared against for unknown usernames

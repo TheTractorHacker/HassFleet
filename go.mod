@@ -3,17 +3,20 @@ module github.com/TheTractorHacker/HassFleet
 go 1.26.9
 
 require (
+	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/fxamacker/cbor/v2 v2.9.4
 	github.com/go-webauthn/webauthn v0.18.2
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/yamux v0.1.2
 	github.com/pires/go-proxyproto v0.16.0
 	golang.org/x/crypto v0.61.0
+	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sys v0.51.0
 	rsc.io/qr v0.2.0
 )
 
 require (
+	github.com/go-jose/go-jose/v4 v4.1.8 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/go-webauthn/x v0.3.1 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect

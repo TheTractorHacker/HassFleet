@@ -4,12 +4,15 @@ package manager
 // codes), passkeys, the first-run setup code and the audit trail.
 //
 // Rules this file keeps (OWASP ASVS, NIST SP 800-63B):
-//   - every account has a second factor; a password alone never gives access
+//   - every account has a second factor; a password alone never gives access.
+//     Signing in through an identity provider leaves that to the provider, and
+//     an account it manages has no password here at all (sso.go)
 //   - sessions end after 30 minutes idle or 12 hours, whichever comes first;
 //     background refreshes do not count as activity
 //   - the session token changes whenever the session gains rights
 //   - changing a password, the authenticator, recovery codes or passkeys needs
-//     the password and a current code again
+//     the password and a current code again; without a password, a new sign-in
+//     at the provider stands in for them
 //   - TOTP codes can be used once; recovery codes are stored hashed
 //   - passkeys require user verification (PIN or biometrics) and are bound to
 //     the HTTPS origin (or localhost) they were made on
@@ -146,6 +149,7 @@ type session struct {
 	totpPending []byte                // secret being set up
 	waPending   *webauthn.SessionData // passkey registration in progress
 	pwHash      string                // the password it was signed in with: see stillValid
+	confirmed   time.Time             // when it was last confirmed at the sign-in provider
 }
 
 // passkeyLogin is the challenge of a passkey sign-in. Anyone may ask for one,
@@ -673,7 +677,7 @@ func (m *Manager) audit(r *http.Request, level string, in *Instance, text string
 
 // auditKind marks account and access changes as security notifications.
 func auditKind(text string) string {
-	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup"} {
+	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "Single sign-on", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup"} {
 		if strings.HasPrefix(text, p) {
 			return kindSecurity
 		}
@@ -826,6 +830,14 @@ func (m *Manager) checkSecondFactor(userID, code string) (recovery bool, left in
 func (m *Manager) stepUp(r *http.Request, password, code string) error {
 	u := currentUser(r)
 	ip := clientIP(r)
+	if m.managedBySSO(u.ID) {
+		confirmed := false
+		m.sessions.with(u.Token, func(s *session) { confirmed = time.Since(s.confirmed) < ssoConfirmLife })
+		if !confirmed {
+			return errSSOConfirm
+		}
+		return nil
+	}
 	// Counted apart from signing in: wrong passwords on the login page must
 	// not keep someone who is signed in from making changes.
 	release, ok := m.sessions.reserve(limit{"stepup:" + u.ID, maxAttempts})
@@ -1063,6 +1075,10 @@ func (m *Manager) apiTOTPBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "please log in")
 		return
 	}
+	if m.managedBySSO(ss.userID) {
+		writeErr(w, http.StatusBadRequest, errNoOwnPassword.Error())
+		return
+	}
 	if ss.state == stateFull {
 		var req struct{ Password, Code string }
 		if err := readJSON(r, &req); err != nil {
@@ -1076,7 +1092,7 @@ func (m *Manager) apiTOTPBegin(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 		if err := m.stepUp(r.WithContext(context.WithValue(r.Context(), userKey, ru)), req.Password, req.Code); err != nil {
-			writeErr(w, http.StatusForbidden, err.Error())
+			writeStepUpErr(w, err)
 			return
 		}
 	}
@@ -1183,7 +1199,7 @@ func (m *Manager) apiRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := m.stepUp(r, req.Password, req.Code); err != nil {
-		writeErr(w, http.StatusForbidden, err.Error())
+		writeStepUpErr(w, err)
 		return
 	}
 	codes, hashes := newRecoveryCodes()
@@ -1222,6 +1238,13 @@ func (m *Manager) apiSecurity(w http.ResponseWriter, r *http.Request) {
 			pks = append(pks, map[string]any{"id": p.ID, "name": p.Name, "rp_id": p.RPID, "created": p.Created, "last_used": p.LastUsed})
 		}
 		out["passkeys"] = pks
+		sso := map[string]any{"available": false, "label": "", "linked": x.SSOSubject != "", "has_password": x.PasswordHash != ""}
+		if s := d.SSO; s != nil {
+			sso["available"], sso["label"] = s.Enabled, s.Label
+			// A connection to a provider that was replaced is none.
+			sso["linked"] = x.SSOSubject != "" && x.SSOIssuer == s.Issuer
+		}
+		out["sso"] = sso
 	})
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1247,7 +1270,7 @@ func (m *Manager) apiPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := m.stepUp(r, req.Current, req.Code); err != nil {
-		writeErr(w, http.StatusForbidden, err.Error())
+		writeStepUpErr(w, err)
 		return
 	}
 	nh, err := bcrypt.GenerateFromPassword([]byte(req.New), bcryptCost)
@@ -1309,7 +1332,7 @@ func (m *Manager) apiPasskeyRegisterBegin(w http.ResponseWriter, r *http.Request
 	}
 	u := currentUser(r)
 	if err := m.stepUp(r, req.Password, req.Code); err != nil {
-		writeErr(w, http.StatusForbidden, err.Error())
+		writeStepUpErr(w, err)
 		return
 	}
 	var wu waUser
@@ -1399,7 +1422,7 @@ func (m *Manager) apiPasskeyDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := m.stepUp(r, req.Password, req.Code); err != nil {
-		writeErr(w, http.StatusForbidden, err.Error())
+		writeStepUpErr(w, err)
 		return
 	}
 	u, id := currentUser(r), r.PathValue("id")
@@ -1527,7 +1550,7 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 	})
 	// The passkey must still be theirs: a reset removes it.
 	next, ok := m.newSession(userID, stateFull, ip, func(u *User) bool {
-		return slices.ContainsFunc(u.Passkeys, func(p Passkey) bool { return p.ID == id })
+		return !u.ManagedBySSO && slices.ContainsFunc(u.Passkeys, func(p Passkey) bool { return p.ID == id })
 	})
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "the passkey was not accepted")

@@ -36,6 +36,7 @@ var customerRoutes = map[string]bool{
 	"POST /api/passkeys/finish":        true,
 	"DELETE /api/passkeys/{id}":        true,
 	"POST /api/password":               true,
+	"DELETE /api/sso/link":             true,
 
 	"GET /api/groups":                  true, // their own only
 	"GET /api/events":                  true,
@@ -330,6 +331,9 @@ var customerLines = []struct{ start, show string }{
 	{start: "New recovery codes"},
 	{start: "Passkey "},
 	{start: "Password changed"},
+	{start: "Single sign-on connected"},
+	{start: "Single sign-on disconnected"},
+	{start: "Account created by single sign-on", show: "Account created by single sign-on"},
 	{start: "Account created with an invite", show: "Account created with an invite from the " + itTeam},
 	{start: "New password set with a reset link", show: "New password set with a reset link; two-factor and passkeys cleared"},
 }

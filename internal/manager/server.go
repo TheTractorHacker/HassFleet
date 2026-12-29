@@ -129,11 +129,18 @@ func (m *Manager) routes() []route {
 		{"POST /api/2fa/begin", m.apiTOTPBegin},
 		{"POST /api/2fa/confirm", m.apiTOTPConfirm},
 
+		{"GET /api/sso/start", m.apiSSOStart},
+		{"GET /api/sso/callback", m.apiSSOCallback},
+		{"DELETE /api/sso/link", m.guard(m.apiSSOUnlink)},
+		{"GET /api/settings/sso", m.admin(m.apiGetSSO)},
+		{"PUT /api/settings/sso", m.admin(m.apiPutSSO)},
+		{"POST /api/settings/sso/test", m.admin(m.apiTestSSO)},
+
 		{"GET /api/security", m.guard(m.apiSecurity)},
-		{"POST /api/security/recovery", m.guard(m.apiRecoveryCodes)},
+		{"POST /api/security/recovery", m.guard(m.ownPassword(m.apiRecoveryCodes))},
 		{"POST /api/security/logout-others", m.guard(m.apiLogoutOthers)},
-		{"POST /api/passkeys/begin", m.guard(m.apiPasskeyRegisterBegin)},
-		{"POST /api/passkeys/finish", m.guard(m.apiPasskeyRegisterFinish)},
+		{"POST /api/passkeys/begin", m.guard(m.ownPassword(m.apiPasskeyRegisterBegin))},
+		{"POST /api/passkeys/finish", m.guard(m.ownPassword(m.apiPasskeyRegisterFinish))},
 		{"DELETE /api/passkeys/{id}", m.guard(m.apiPasskeyDelete)},
 
 		{"POST /api/invite/check", m.apiInviteCheck},
@@ -162,7 +169,7 @@ func (m *Manager) routes() []route {
 		{"POST /api/groups", m.admin(m.apiAddGroup)},
 		{"PATCH /api/groups/{id}", m.admin(m.apiRenameGroup)},
 		{"DELETE /api/groups/{id}", m.admin(m.apiDeleteGroup)},
-		{"POST /api/password", m.guard(m.apiPassword)},
+		{"POST /api/password", m.guard(m.ownPassword(m.apiPassword))},
 		{"GET /api/events", m.guard(m.apiEvents)},
 
 		{"GET /api/instances", m.guard(m.apiListInstances)},

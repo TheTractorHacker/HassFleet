@@ -173,6 +173,8 @@ var routeDecisions = map[string]string{
 	"POST /api/invite/check":         "open",
 	"POST /api/invite/accept":        "open",
 	"GET /connect":                   "open",
+	"GET /api/sso/start":             "open",
+	"GET /api/sso/callback":          "open",
 
 	"GET /api/security":                "own",
 	"POST /api/security/recovery":      "own",
@@ -181,6 +183,7 @@ var routeDecisions = map[string]string{
 	"POST /api/passkeys/finish":        "own",
 	"DELETE /api/passkeys/{id}":        "own",
 	"POST /api/password":               "own",
+	"DELETE /api/sso/link":             "own",
 	"GET /api/groups":                  "own",
 	"GET /api/events":                  "own",
 	"GET /api/instances":               "own",
@@ -226,6 +229,9 @@ var routeDecisions = map[string]string{
 	"DELETE /api/instances/{id}/open":         "staff",
 	"DELETE /api/instances/{id}":              "staff",
 	"POST /api/instances/{id}/key":            "staff",
+	"GET /api/settings/sso":                   "staff",
+	"PUT /api/settings/sso":                   "staff",
+	"POST /api/settings/sso/test":             "staff",
 }
 
 // targets fills in the path of a route with things a customer of a might try.

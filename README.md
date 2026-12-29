@@ -132,6 +132,10 @@ customer's instances, can be allowed to install updates, make backups and open
 Home Assistant, and are not shown your staff's names or any network address.
 See the [admin guide](docs/admin-guide.md#customers).
 
+People can also sign in through Authentik or another OpenID Connect provider,
+with its groups deciding who is an admin or a customer's person:
+[single sign-on](docs/single-sign-on.md).
+
 ## Notifications
 
 Under **Settings › Notifications** an admin chooses what to be told about:

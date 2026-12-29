@@ -5,6 +5,7 @@
 Customer accounts, and security fixes. Connectors need no update.
 
 - Groups are now called customers. A customer can have an external ID, a single sign-on group and level, **allow opening** and alert e-mail addresses.
+- Single sign-on through OpenID Connect, written for Authentik: groups at the provider make admins and customer accounts, existing accounts can be connected, and signing in with a password keeps working. See [docs/single-sign-on.md](docs/single-sign-on.md).
 - New role **customer**: an account for a customer's own people, at view or update on that customer only. It sees that customer's instances and may use only a fixed list of things; staff names, network addresses and the state of keys and tokens are left out of what it is sent. It reads activity and trends only of the time an instance has been its customer's; lines from before this update are not shown to it.
 - Alert addresses get the offline, back online and backup alerts of their own customer's instances, through the e-mail notification channel.
 - Moving an instance to another customer ends an unused connection key and what is open of it through HassFleet. Removing a customer also removes its customer accounts and invite links.

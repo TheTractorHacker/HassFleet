@@ -83,6 +83,15 @@ type SSOSettings struct {
 	Enabled    bool   `json:"enabled"`
 	Label      string `json:"label,omitempty"`       // on the sign-in button
 	AdminGroup string `json:"admin_group,omitempty"` // whose members are admins
+	// The provider and HassFleet's client there, see sso.go.
+	Issuer      string   `json:"issuer,omitempty"`
+	ClientID    string   `json:"client_id,omitempty"`
+	EncSecret   string   `json:"enc_secret,omitempty"`   // the client secret, AES-GCM
+	GroupsClaim string   `json:"groups_claim,omitempty"` // "groups" when empty
+	ExtraScopes []string `json:"extra_scopes,omitempty"`
+	// BaseURL is HassFleet's address as people use it: the provider sends
+	// them back below it. It is never taken from a request.
+	BaseURL string `json:"base_url,omitempty"`
 }
 
 // Store guards Data and writes it atomically.

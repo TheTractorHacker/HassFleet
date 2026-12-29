@@ -164,7 +164,7 @@ func (m *Manager) apiSelfBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := m.stepUp(r, req.Password, req.Code); err != nil {
-		writeErr(w, http.StatusForbidden, err.Error())
+		writeStepUpErr(w, err)
 		return
 	}
 	now := time.Now().UTC()
