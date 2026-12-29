@@ -11,6 +11,11 @@ package manager
 // Connecting and disconnecting ask for its password and a code, and changing
 // the password disconnects.
 //
+// The way back from the provider takes a while, and much can change in it. What
+// it brought is only applied, in the same locked step, while single sign-on is
+// still set up as it was (ssoStill) and, to connect, while the password is still
+// the one that was given.
+//
 // What the provider says is logged here and never put into a page; the browser
 // only learns one of the codes of ssoFail.
 
@@ -91,6 +96,8 @@ type ssoFlow struct {
 	issuer, clientID string // the settings it was started with
 	session          string // the session of that browser then, if any
 	userID           string // whose it is, to link and to confirm
+	pwHash           string // to link: the password that was given for it
+	epoch            int    // to link: see callOff
 	source           string
 	created          time.Time
 }
@@ -107,6 +114,24 @@ type ssoState struct {
 	mu       sync.Mutex
 	flows    map[string]*ssoFlow // by state
 	provider *ssoProvider
+	epochs   map[string]int // by user: how often connecting was called off
+}
+
+// epoch and callOff end what was asked for before an account was disconnected,
+// also a way back that is being handled right now.
+func (s *ssoState) epoch(userID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.epochs[userID]
+}
+
+func (s *ssoState) callOff(userID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epochs == nil {
+		s.epochs = map[string]int{}
+	}
+	s.epochs[userID]++
 }
 
 // add keeps a flow. Flows that are over are dropped, and when there are too
@@ -529,7 +554,15 @@ var (
 	errSSODenied    = errors.New("not in a group that may use HassFleet, or in those of more than one customer")
 	errSSONameTaken = errors.New("a HassFleet account with that username already exists")
 	errSSOElsewhere = errors.New("that sign-in is connected to another account")
+	errSSOChanged   = errors.New("single sign-on was switched off or set up anew during the sign-in")
+	errSSOCalledOff = errors.New("the password or the connection changed since connecting was asked for")
 )
+
+// ssoStill tells whether single sign-on is still on, with the provider and
+// client that f left for. An admin may change that while the code is traded.
+func (d *Data) ssoStill(f *ssoFlow) bool {
+	return d.SSO != nil && d.SSO.Enabled && d.SSO.Issuer == f.issuer && d.SSO.ClientID == f.clientID
+}
 
 // ssoAccount is what became of an account at a sign-in.
 type ssoAccount struct {
@@ -540,10 +573,13 @@ type ssoAccount struct {
 
 // signInSSO finds or makes the account of id, and brings one that single
 // sign-on manages up to date with the groups.
-func (m *Manager) signInSSO(id *ssoIdentity) (ssoAccount, error) {
+func (m *Manager) signInSSO(f *ssoFlow, id *ssoIdentity) (ssoAccount, error) {
 	var out ssoAccount
 	err := m.store.Update(func(d *Data) error {
 		out = ssoAccount{}
+		if !d.ssoStill(f) {
+			return errSSOChanged
+		}
 		u := d.userBySSO(id.issuer, id.subject)
 		if u == nil {
 			role, access, ok := d.ssoRole(id.groups)
@@ -607,7 +643,7 @@ func (c SSOSettings) groupsClaim() string {
 }
 
 // ssoFail sends the browser back to the page with why: off, provider, state,
-// denied, name_taken or linked_elsewhere.
+// denied, name_taken, linked_elsewhere or no_auth_time.
 func ssoFail(w http.ResponseWriter, r *http.Request, code string) {
 	http.Redirect(w, r, "/?sso_error="+code, http.StatusFound)
 }
@@ -666,7 +702,10 @@ func (m *Manager) apiSSOStart(w http.ResponseWriter, r *http.Request) {
 		if f.purpose == purposeLink {
 			// Password and code, given just before (apiSSOLink). Good once.
 			asked := false
-			m.sessions.with(tok, func(s *session) { asked, s.linkAsked = time.Since(s.linkAsked) < ssoConfirmLife, time.Time{} })
+			m.sessions.with(tok, func(s *session) {
+				asked, s.linkAsked = time.Since(s.linkAsked) < ssoConfirmLife, time.Time{}
+				f.pwHash, f.epoch = s.linkHash, s.linkEpoch
+			})
 			if !asked {
 				ssoFail(w, r, "state")
 				return
@@ -760,6 +799,9 @@ func (m *Manager) apiSSOCallback(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) ssoRefused(w http.ResponseWriter, r *http.Request, id *ssoIdentity, err error) {
 	code, why := "provider", ""
 	switch {
+	case errors.Is(err, errSSOChanged):
+		m.ssoOutdated(w, r)
+		return
 	case errors.Is(err, errSSODenied):
 		code, why = "denied", "not in a group that may use HassFleet"
 	case errors.Is(err, errSSONameTaken):
@@ -774,10 +816,20 @@ func (m *Manager) ssoRefused(w http.ResponseWriter, r *http.Request, id *ssoIden
 	ssoFail(w, r, code)
 }
 
+// ssoOutdated answers a way back that the settings no longer allow.
+func (m *Manager) ssoOutdated(w http.ResponseWriter, r *http.Request) {
+	logSSO("nothing was done", errSSOChanged)
+	if _, on := m.ssoConfig(); !on {
+		ssoFail(w, r, "off")
+		return
+	}
+	ssoFail(w, r, "state")
+}
+
 // ssoAccountFor signs id in to its account, records what that changed and ends
 // what a refused one had open. ok is false when it answered the request.
-func (m *Manager) ssoAccountFor(w http.ResponseWriter, r *http.Request, id *ssoIdentity) (ssoAccount, bool) {
-	a, err := m.signInSSO(id)
+func (m *Manager) ssoAccountFor(w http.ResponseWriter, r *http.Request, f *ssoFlow, id *ssoIdentity) (ssoAccount, bool) {
+	a, err := m.signInSSO(f, id)
 	if err != nil {
 		m.ssoRefused(w, r, id, err)
 		return a, false
@@ -804,14 +856,12 @@ func (m *Manager) ssoAccountFor(w http.ResponseWriter, r *http.Request, id *ssoI
 }
 
 func (m *Manager) ssoLogin(w http.ResponseWriter, r *http.Request, f *ssoFlow, id *ssoIdentity) {
-	a, ok := m.ssoAccountFor(w, r, id)
+	a, ok := m.ssoAccountFor(w, r, f, id)
 	if !ok {
 		return
 	}
 	ip := clientIP(r)
-	token, ok := m.newSession(a.id, stateFull, ip, func(u *User) bool {
-		return u.SSOIssuer == id.issuer && u.SSOSubject == id.subject && u.Role == a.role
-	})
+	token, ok := m.ssoSession(f, id, a, ip)
 	if !ok {
 		ssoFail(w, r, "state")
 		return
@@ -823,6 +873,15 @@ func (m *Manager) ssoLogin(w http.ResponseWriter, r *http.Request, f *ssoFlow, i
 	m.signedIn(a.id)
 	m.addEvent(Event{Level: "info", Text: "Logged in with single sign-on", User: a.name, UserID: a.id, IP: ip})
 	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+// ssoSession signs a in, unless the account or the settings changed since
+// signInSSO. It is checked while the store is locked, as newSession says: a
+// change made later ends the session.
+func (m *Manager) ssoSession(f *ssoFlow, id *ssoIdentity, a ssoAccount, ip string) (string, bool) {
+	return m.newSessionIf(a.id, stateFull, ip, func(d *Data, u *User) bool {
+		return d.ssoStill(f) && u.SSOIssuer == id.issuer && u.SSOSubject == id.subject && u.Role == a.role
+	})
 }
 
 // flowSession tells whether the session a flow was started from is still
@@ -839,10 +898,19 @@ func (m *Manager) ssoLink(w http.ResponseWriter, r *http.Request, f *ssoFlow, id
 		return
 	}
 	var name string
+	replaced := false
 	err := m.store.Update(func(d *Data) error {
+		if !d.ssoStill(f) {
+			return errSSOChanged
+		}
 		u := d.userByID(f.userID)
 		if u == nil || u.PasswordHash == "" {
 			return errSessionEnded
+		}
+		// The session's own password follows a change made in it, so what was
+		// given to connect is compared as well.
+		if u.PasswordHash != f.pwHash || m.sso.epoch(u.ID) != f.epoch {
+			return errSSOCalledOff
 		}
 		if err := m.stillValid(f.session, u); err != nil {
 			return err
@@ -850,10 +918,16 @@ func (m *Manager) ssoLink(w http.ResponseWriter, r *http.Request, f *ssoFlow, id
 		if other := d.userBySSO(id.issuer, id.subject); other != nil && other != u {
 			return errSSOElsewhere
 		}
+		replaced = u.SSOSubject != "" && (u.SSOIssuer != id.issuer || u.SSOSubject != id.subject)
 		u.SSOIssuer, u.SSOSubject, name = id.issuer, id.subject, u.Username
 		return nil
 	})
 	switch {
+	case errors.Is(err, errSSOChanged):
+		m.ssoOutdated(w, r)
+	case errors.Is(err, errSSOCalledOff):
+		logSSO("not connected", err)
+		ssoFail(w, r, "state")
 	case errors.Is(err, errSSOElsewhere):
 		logSSO("not connected", err)
 		ssoFail(w, r, "linked_elsewhere")
@@ -863,8 +937,13 @@ func (m *Manager) ssoLink(w http.ResponseWriter, r *http.Request, f *ssoFlow, id
 		logSSO("not saved", err)
 		ssoFail(w, r, "provider")
 	default:
-		m.addEvent(Event{Level: "info", Text: fmt.Sprintf("Single sign-on connected to the account (%q at the provider)", id.username),
-			User: name, UserID: f.userID, IP: clientIP(r), Kind: kindSecurity})
+		text := fmt.Sprintf("Single sign-on connected to the account (%q at the provider)", id.username)
+		if replaced {
+			// Who got in through the one before is not to stay.
+			m.dropUser(f.userID, f.session)
+			text = fmt.Sprintf("Single sign-on connected to the account (%q at the provider) in place of another (other sessions logged out)", id.username)
+		}
+		m.addEvent(Event{Level: "info", Text: text, User: name, UserID: f.userID, IP: clientIP(r), Kind: kindSecurity})
 		http.Redirect(w, r, "/", http.StatusFound)
 	}
 }
@@ -886,18 +965,41 @@ func (m *Manager) ssoConfirm(w http.ResponseWriter, r *http.Request, f *ssoFlow,
 		ssoFail(w, r, "denied")
 		return
 	}
-	// The provider was asked for a new sign-in. When it says when that was,
-	// it must have been now.
-	if !id.authTime.IsZero() && id.authTime.Before(f.created.Add(-ssoSkew)) {
+	// The provider was asked for a new sign-in with max_age=0, so it has to say
+	// when that was (OpenID Connect Core, auth_time). Without it an old sign-in
+	// that it simply passed on would look the same.
+	if id.authTime.IsZero() {
+		logSSO("not confirmed", errors.New("the ID token has no auth_time, so there is no telling whether the person signed in again; "+
+			"the provider has to send it when asked with max_age (Authentik does, Dex does not)"))
+		ssoFail(w, r, "no_auth_time")
+		return
+	}
+	if id.authTime.Before(f.created.Add(-ssoSkew)) {
 		logSSO("not confirmed", fmt.Errorf("the provider did not ask to sign in again: that was at %s", id.authTime.UTC().Format(time.RFC3339)))
 		ssoFail(w, r, "provider")
 		return
 	}
-	if _, ok := m.ssoAccountFor(w, r, id); !ok {
+	if _, ok := m.ssoAccountFor(w, r, f, id); !ok {
 		return
 	}
-	m.sessions.with(f.session, func(s *session) { s.confirmed = time.Now() })
+	if !m.markConfirmed(f, id) {
+		ssoFail(w, r, "state")
+		return
+	}
 	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+// markConfirmed marks the session of f as confirmed, unless the account or the
+// settings changed meanwhile.
+func (m *Manager) markConfirmed(f *ssoFlow, id *ssoIdentity) (done bool) {
+	m.store.View(func(d *Data) {
+		u := d.userByID(f.userID)
+		if u == nil || !d.ssoStill(f) || u.PasswordHash != "" || u.SSOIssuer != id.issuer || u.SSOSubject != id.subject {
+			return
+		}
+		done = m.sessions.with(f.session, func(s *session) { s.confirmed = time.Now() })
+	})
+	return done
 }
 
 // apiSSOLink checks the password and a code before the provider can be
@@ -909,15 +1011,26 @@ func (m *Manager) apiSSOLink(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Read before the password is checked: whatever changes from here on calls
+	// the connecting off.
+	u := currentUser(r)
+	var hash string
+	m.store.View(func(d *Data) {
+		if x := d.userByID(u.ID); x != nil {
+			hash = x.PasswordHash
+		}
+	})
+	epoch := m.sso.epoch(u.ID)
 	if !m.stepUpOK(w, r, req.Password, req.Code) {
 		return
 	}
-	m.sessions.with(currentUser(r).Token, func(s *session) { s.linkAsked = time.Now() })
+	m.sessions.with(u.Token, func(s *session) { s.linkAsked, s.linkHash, s.linkEpoch = time.Now(), hash, epoch })
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // apiSSOUnlink disconnects the provider from the caller's account, which then
-// has only its password.
+// has only its password. The account's other sessions end: any of them may have
+// come in that way.
 func (m *Manager) apiSSOUnlink(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Password, Code string }
 	if err := readJSON(r, &req); err != nil {
@@ -942,6 +1055,7 @@ func (m *Manager) apiSSOUnlink(w http.ResponseWriter, r *http.Request) {
 		}
 		had = x.SSOSubject != ""
 		x.SSOIssuer, x.SSOSubject = "", ""
+		m.sso.callOff(x.ID)
 		return nil
 	})
 	switch {
@@ -951,7 +1065,8 @@ func (m *Manager) apiSSOUnlink(w http.ResponseWriter, r *http.Request) {
 		writeCredentialError(w, err)
 	default:
 		if had {
-			m.audit(r, "info", nil, "Single sign-on disconnected from the account")
+			m.dropUser(u.ID, u.Token)
+			m.audit(r, "info", nil, "Single sign-on disconnected from the account (other sessions logged out)")
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}

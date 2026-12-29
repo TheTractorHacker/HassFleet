@@ -4,6 +4,7 @@ package manager
 // and what does not.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -546,7 +547,7 @@ func TestSSOConfirmStandsInForThePassword(t *testing.T) {
 	refused()
 
 	// Confirming follows the groups too.
-	if got := f.goThrough(t, ada, "confirm", person("s", "ada")).Header().Get("Location"); got != "/?sso_error=denied" {
+	if got := f.goThrough(t, ada, "confirm", signedInNow(person("s", "ada"))).Header().Get("Location"); got != "/?sso_error=denied" {
 		t.Fatal(got)
 	}
 	if stateOf(ada).LoggedIn || stateOf(second).LoggedIn {
@@ -566,7 +567,9 @@ func TestSSOAccountsHaveNoWayInOfTheirOwn(t *testing.T) {
 	ada, _ := f.signIn(t, person("s", "ada", "it-admins"))
 	kim, _ := f.signIn(t, person("k", "kim", "cust-a"))
 	// Even right after confirming.
-	f.goThrough(t, ada, "confirm", person("s", "ada", "it-admins"))
+	if got := f.goThrough(t, ada, "confirm", signedInNow(person("s", "ada", "it-admins"))).Header().Get("Location"); got != "/" {
+		t.Fatal(got)
+	}
 	for _, b := range []*webBrowser{ada, kim} {
 		for _, c := range []struct{ method, path string }{{"POST", "/api/password"}, {"POST", "/api/passkeys/begin"},
 			{"POST", "/api/passkeys/finish"}, {"POST", "/api/security/recovery"}, {"POST", "/api/2fa/begin"},
@@ -734,7 +737,7 @@ func TestSSOSettings(t *testing.T) {
 		d.Users = slices.DeleteFunc(d.Users, func(u *User) bool { return u.Username == "boss" })
 		return nil
 	})
-	f.goThrough(t, ada, "confirm", person("s", "ada", "it-admins"))
+	f.goThrough(t, ada, "confirm", signedInNow(person("s", "ada", "it-admins")))
 	for _, change := range []map[string]any{{"enabled": false}, {"issuer": "https://elsewhere.example.com/", "client_secret": "x"},
 		{"client_id": "typo"}, {"client_secret": "typo"}, {"base_url": "https://typo.example.com"}, {"admin_group": "typo"},
 		{"groups_claim": "typo"}, {"extra_scopes": []string{"typo"}}} {
@@ -893,7 +896,7 @@ func TestTheLastAdminWithAPasswordStays(t *testing.T) {
 	f := newSSO(t)
 	claims := person("s", "ada", "it-admins")
 	ada, _ := f.signIn(t, claims)
-	f.goThrough(t, ada, "confirm", claims)
+	f.goThrough(t, ada, "confirm", signedInNow(claims))
 	for _, c := range []struct{ method, body string }{{"DELETE", ""}, {"PATCH", `{"role":"user","access":[]}`}} {
 		w := ada.do(c.method, "/api/users/"+f.boss.ID, c.body)
 		if w.Code != 400 || !strings.Contains(errorOf(w), "admin with a password") {
@@ -936,4 +939,263 @@ func TestSSOUserInfoFailureChangesNothing(t *testing.T) {
 	f.idp.noInfo = false
 	claims["userinfo"].(map[string]any)["sub"] = "someone-else"
 	unchanged("another subject")
+}
+
+// signedInNow adds that the person signed in just now, as a provider says when
+// it was asked with max_age.
+func signedInNow(claims map[string]any) map[string]any {
+	claims["auth_time"] = time.Now().Unix()
+	return claims
+}
+
+func TestSSOConfirmNeedsAuthTime(t *testing.T) {
+	f := newSSO(t)
+	claims := person("s", "ada", "it-admins")
+	ada, _ := f.signIn(t, claims)
+	confirmed := func() bool {
+		var sec struct {
+			SSO struct{ Confirmed bool }
+		}
+		_ = json.Unmarshal(ada.do("GET", "/api/security", "").Body.Bytes(), &sec)
+		return sec.SSO.Confirmed
+	}
+	const invite = `{"role":"admin","password":"","code":""}`
+	// max_age=0 was asked for: a provider that does not say when the sign-in
+	// was may have passed an old one on.
+	if got := f.goThrough(t, ada, "confirm", claims).Header().Get("Location"); got != "/?sso_error=no_auth_time" {
+		t.Fatal(got)
+	}
+	if w := ada.do("POST", "/api/invites", invite); w.Code != 403 || confirmed() {
+		t.Fatalf("confirmed without auth_time: %d %s", w.Code, w.Body)
+	}
+	if got := f.goThrough(t, ada, "confirm", signedInNow(claims)).Header().Get("Location"); got != "/" || !confirmed() {
+		t.Fatal(got)
+	}
+	if w := ada.do("POST", "/api/invites", invite); w.Code != 200 {
+		t.Fatalf("not confirmed: %d %s", w.Code, w.Body)
+	}
+}
+
+// ssoChanges are what an admin can do while a code is being traded.
+var ssoChanges = map[string]struct {
+	change func(c *SSOSettings)
+	to     string
+}{
+	"switched off":   {func(c *SSOSettings) { c.Enabled = false }, "/?sso_error=off"},
+	"another issuer": {func(c *SSOSettings) { c.Issuer = "https://other.example.com/" }, "/?sso_error=state"},
+	"another client": {func(c *SSOSettings) { c.ClientID = "another-client" }, "/?sso_error=state"},
+}
+
+func TestSSOSettingsChangedDuringTheExchange(t *testing.T) {
+	for name, tc := range ssoChanges {
+		t.Run(name, func(t *testing.T) {
+			f := newSSO(t)
+			change := func() {
+				_ = f.m.store.Update(func(d *Data) error { tc.change(d.SSO); return nil })
+			}
+			restore := func() {
+				_ = f.m.store.Update(func(d *Data) error {
+					d.SSO.Enabled, d.SSO.Issuer, d.SSO.ClientID = true, f.idp.issuer(), fakeClient
+					return nil
+				})
+			}
+			// The change is made while the provider answers.
+			during := func(on bool) {
+				f.idp.mu.Lock()
+				defer f.idp.mu.Unlock()
+				f.idp.mangle = nil
+				if on {
+					f.idp.mangle = func(map[string]any) { change() }
+				}
+			}
+			claims := person("s", "ada", "it-admins")
+
+			during(true)
+			b, to := f.signIn(t, claims)
+			if _, ok := f.account("ada"); to != tc.to || ok || b.cookies[cookiePlain] != "" {
+				t.Fatalf("new account: %q, made: %v", to, ok)
+			}
+
+			restore()
+			during(false)
+			ada, _ := f.signIn(t, claims)
+			during(true)
+			if got := f.goThrough(t, ada, "confirm", signedInNow(person("s", "ada"))).Header().Get("Location"); got != tc.to {
+				t.Fatalf("confirm: %q", got)
+			}
+			confirmed := true
+			f.m.sessions.with(ada.cookies[cookiePlain], func(s *session) { confirmed = !s.confirmed.IsZero() })
+			if u, _ := f.account("ada"); confirmed || u.Role != "admin" {
+				t.Fatalf("confirmed: %v, role %q", confirmed, u.Role)
+			}
+
+			restore()
+			mine := f.local(f.boss)
+			f.ask(t, mine, f.boss)
+			if got := f.goThrough(t, mine, "link", person("b", "boss")).Header().Get("Location"); got != tc.to {
+				t.Fatalf("link: %q", got)
+			}
+			if u, _ := f.account("boss"); u.SSOSubject != "" {
+				t.Fatal("connected all the same")
+			}
+		})
+	}
+}
+
+// A change between applying what the provider said and acting on it.
+func TestSSOSessionAndConfirmationCheckTheSettings(t *testing.T) {
+	for name, tc := range ssoChanges {
+		t.Run(name, func(t *testing.T) {
+			f := newSSO(t)
+			ada, _ := f.signIn(t, person("s", "ada", "it-admins"))
+			u, _ := f.account("ada")
+			flow := &ssoFlow{issuer: f.idp.issuer(), clientID: fakeClient, userID: u.ID, session: ada.cookies[cookiePlain]}
+			id := &ssoIdentity{issuer: f.idp.issuer(), subject: "s"}
+			a, err := f.m.signInSSO(flow, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = f.m.store.Update(func(d *Data) error { tc.change(d.SSO); return nil })
+			if _, ok := f.m.ssoSession(flow, id, a, "192.0.2.7"); ok {
+				t.Error("a session was made")
+			}
+			if f.m.markConfirmed(flow, id) {
+				t.Error("confirmed")
+			}
+		})
+	}
+}
+
+// startLink gives password and code and leaves for the provider; the path
+// returned is the way back, not yet taken.
+func (f *ssoFixture) startLink(t *testing.T, b *webBrowser, u *User, claims map[string]any) string {
+	t.Helper()
+	f.ask(t, b, u)
+	w := b.do("GET", "/api/sso/start?purpose=link", "")
+	return f.idp.authorize(t, w.Header().Get("Location"), claims)
+}
+
+func TestSSOConnectStartedBeforeAPasswordChangeIsOff(t *testing.T) {
+	f := newSSO(t)
+	boss := f.local(f.boss)
+	back := f.startLink(t, boss, f.boss, person("sub-mallory", "mallory"))
+	f.fresh(f.boss)
+	if w := boss.do("POST", "/api/password", `{"current":"`+testPassword+`","code":"`+nowCode()+`","new":"a-new-long-password"}`); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if got := boss.do("GET", back, "").Header().Get("Location"); got != "/?sso_error=state" {
+		t.Fatal(got)
+	}
+	if u, _ := f.account("boss"); u.SSOSubject != "" {
+		t.Fatal("connected after the password change")
+	}
+}
+
+func TestSSOConnectStartedBeforeADisconnectIsOff(t *testing.T) {
+	f := newSSO(t)
+	boss := f.local(f.boss)
+	f.goThroughLink(t, boss, f.boss, person("one", "one"))
+	back := f.startLink(t, boss, f.boss, person("two", "two"))
+	f.fresh(f.boss)
+	if w := boss.do("DELETE", "/api/sso/link", stepUpBody(nowCode())); w.Code != 200 {
+		t.Fatalf("unlink: %d %s", w.Code, w.Body)
+	}
+	if got := boss.do("GET", back, "").Header().Get("Location"); got != "/?sso_error=state" {
+		t.Fatal(got)
+	}
+	if u, _ := f.account("boss"); u.SSOSubject != "" {
+		t.Fatal("connected again after disconnecting")
+	}
+	// Asked for afterwards it works.
+	f.goThroughLink(t, boss, f.boss, person("two", "two"))
+}
+
+// goThroughLink connects u, signed in in b, to claims.
+func (f *ssoFixture) goThroughLink(t *testing.T, b *webBrowser, u *User, claims map[string]any) {
+	t.Helper()
+	back := f.startLink(t, b, u, claims)
+	if got := b.do("GET", back, "").Header().Get("Location"); got != "/" {
+		t.Fatalf("link: %q", got)
+	}
+}
+
+// elsewhere signs u in a second time and opens a home from there and from
+// here. The function tells what of both is left.
+func (f *ssoFixture) elsewhere(t *testing.T, here *webBrowser, u *User) func() (otherOn, otherOpen, hereOn, hereOpen bool) {
+	t.Helper()
+	other := f.local(u)
+	home := addHome(f.m, "thuis-"+randomToken(4), "connector", f.a)
+	_ = f.m.store.Update(func(d *Data) error {
+		in := d.instance(home)
+		d.OpenDomain, in.OpenOn, in.OpenName = "ha.example.test", true, in.Name
+		return nil
+	})
+	open := func(parent string) string {
+		key := randomToken(12)
+		s := &openSession{inst: home, user: u.ID, parent: parent, started: time.Now(), seen: time.Now()}
+		s.ctx, s.end = context.WithCancel(context.Background())
+		f.m.opener.mu.Lock()
+		defer f.m.opener.mu.Unlock()
+		f.m.opener.byKey[key] = s
+		return key
+	}
+	there, mine := open(other.cookies[cookiePlain]), open(here.cookies[cookiePlain])
+	return func() (bool, bool, bool, bool) {
+		f.m.opener.mu.Lock()
+		defer f.m.opener.mu.Unlock()
+		return f.m.sessions.get(other.cookies[cookiePlain], false) != nil, f.m.opener.byKey[there] != nil,
+			f.m.sessions.get(here.cookies[cookiePlain], false) != nil, f.m.opener.byKey[mine] != nil
+	}
+}
+
+func TestDisconnectingSSOEndsOtherSessions(t *testing.T) {
+	f := newSSO(t)
+	boss := f.local(f.boss)
+	unlink := func() {
+		t.Helper()
+		f.fresh(f.boss)
+		if w := boss.do("DELETE", "/api/sso/link", stepUpBody(nowCode())); w.Code != 200 {
+			t.Fatalf("unlink: %d %s", w.Code, w.Body)
+		}
+	}
+	// Nothing was connected: nothing to end.
+	left := f.elsewhere(t, boss, f.boss)
+	unlink()
+	if a, b, c, d := left(); !a || !b || !c || !d {
+		t.Fatal("ended without a connection", a, b, c, d)
+	}
+
+	f.goThroughLink(t, boss, f.boss, person("one", "one"))
+	left = f.elsewhere(t, boss, f.boss)
+	unlink()
+	if a, b, c, d := left(); a || b || !c || !d {
+		t.Fatal("other session, its home, this session, its home:", a, b, c, d)
+	}
+	if f.m.countEvents(func(e Event) bool {
+		return e.Kind == kindSecurity && e.Text == "Single sign-on disconnected from the account (other sessions logged out)"
+	}) != 1 {
+		t.Error("not recorded")
+	}
+}
+
+func TestConnectingAnotherIdentityEndsOtherSessions(t *testing.T) {
+	f := newSSO(t)
+	boss := f.local(f.boss)
+	replaced := func(e Event) bool {
+		return e.Kind == kindSecurity && strings.Contains(e.Text, "in place of another (other sessions logged out)")
+	}
+	f.goThroughLink(t, boss, f.boss, person("one", "one"))
+	left := f.elsewhere(t, boss, f.boss)
+	// The same one again is no replacement.
+	f.goThroughLink(t, boss, f.boss, person("one", "one"))
+	if a, b, c, d := left(); !a || !b || !c || !d || f.m.countEvents(replaced) != 0 {
+		t.Fatal("ended for the same identity", a, b, c, d)
+	}
+	f.goThroughLink(t, boss, f.boss, person("two", "two"))
+	if a, b, c, d := left(); a || b || !c || !d {
+		t.Fatal("other session, its home, this session, its home:", a, b, c, d)
+	}
+	if f.m.countEvents(replaced) != 1 {
+		t.Error("not recorded")
+	}
 }

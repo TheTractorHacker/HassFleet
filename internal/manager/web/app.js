@@ -2597,6 +2597,7 @@ const SSO_ERRORS = {
   denied: () => "Your account is not in a group that may use HassFleet. Ask your IT team.",
   name_taken: () => `A HassFleet account with your username already exists. Sign in with your password, then connect ${ssoLabel()} under Security.`,
   linked_elsewhere: () => `That ${ssoLabel()} account is already connected to another HassFleet account.`,
+  no_auth_time: () => `${sentence(ssoLabel())} did not say when you signed in, so HassFleet cannot confirm it's you. Ask your IT team: an admin with a password can do this.`,
 };
 
 // goSSO leaves for the provider. It comes back to the page it left.
@@ -3005,11 +3006,14 @@ function securityCard() {
 
 // stepUpDialog asks for the password and a code again before a sensitive
 // change. Resolves to {password, code, name} or null. An account without a
-// password is only asked to go on: the server asks it to sign in again at
-// the provider when that was too long ago.
+// password has nothing to type here. When it has to sign in again at the
+// provider, nothing is asked: the server's refusal brings up confirmWithSSO.
+// Once confirmed, it is only asked to go on.
 async function stepUpDialog(title, text, okLabel, extra = "") {
-  if (!S.security) S.security = await api("GET", "/api/security").catch(() => null);
+  // Whether it is confirmed changes with time, so ask again for those.
+  if (!S.security || !hasPassword()) S.security = await api("GET", "/api/security").catch(() => S.security);
   const pw = hasPassword();
+  if (!pw && !extra && !(S.security.sso && S.security.sso.confirmed)) return { password: "", code: "", name: "" };
   return new Promise((resolve) => {
     const d = openDialog(title, `<p class="muted" style="margin-top:0">${text}</p>
       <form id="su-form">${extra}
@@ -3043,7 +3047,7 @@ async function securityAction(kind, el) {
       await api("POST", "/api/sso/link", { password: v.password, code: v.code });
       return goSSO("/api/sso/start?purpose=link", "#/settings/security", "link");
     } else if (kind === "sso-unlink") {
-      const v = await stepUpDialog(`Disconnect ${esc(ssoLabel())}?`, "You sign in with your password and authenticator app again. Confirm it's you.", "Disconnect");
+      const v = await stepUpDialog(`Disconnect ${esc(ssoLabel())}?`, "You sign in with your password and authenticator app again. Your other sessions are logged out. Confirm it's you.", "Disconnect");
       if (!v) return;
       await api("DELETE", "/api/sso/link", { password: v.password, code: v.code });
       toast("Disconnected");

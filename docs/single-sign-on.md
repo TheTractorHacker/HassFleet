@@ -170,6 +170,12 @@ Where HassFleet asks for your password and a code before a sensitive change, suc
 an account is sent to the provider to sign in once more. That counts for 5
 minutes.
 
+The provider has to say in the ID token when that sign-in was (the `auth_time`
+claim). Authentik does. **Dex does not**, so with Dex, and with any other
+provider that leaves it out, HassFleet refuses to confirm: these accounts can
+sign in and do everyday work, but not the things that ask for this. Sign in as
+an admin with a password for those.
+
 ### Connect an existing account
 
 Someone with a HassFleet account signs in with it, goes to **Security**,
@@ -179,10 +185,16 @@ account. Its role and rights stay as you set them in HassFleet; groups do
 not change them, and removing the person from a group does not end their
 access. Remove or change the HassFleet account for that.
 
-Connecting can be undone under **Security**, again with password and code.
-Changing the password and a sign-in reset link also undo it: connect again
-afterwards. **Log out other sessions** does not. The security notification says
-which account at the provider was connected.
+Connecting can be undone under **Security**, again with password and code. That
+also logs out your other sessions, including what they had open through
+HassFleet; the session you do it in stays. The same happens when you connect
+another account at the provider in place of the one that was connected.
+Changing the password and a sign-in reset link also undo the connection: connect
+again afterwards. **Log out other sessions** does not. The security
+notification says which account at the provider was connected.
+
+Connecting that was started but not finished is called off by changing the
+password, a reset link or disconnecting: start it again.
 
 Accounts are told apart by the provider's issuer and subject only. A username or
 e-mail address that matches never gives access to an existing account.
@@ -190,7 +202,8 @@ e-mail address that matches never gives access to an existing account.
 ### Switching it off
 
 Switching single sign-on off, or changing the issuer or client ID, ends the
-sessions of connected accounts. While it is on and no admin has a password,
+sessions of connected accounts. A sign-in that is under way at that moment does
+nothing. While it is on and no admin has a password,
 HassFleet refuses to switch it off or to change how it is set up (issuer, client
 ID and secret, address, admin group, groups claim or scopes).
 
@@ -203,9 +216,11 @@ ID and secret, address, admin group, groups claim or scopes).
 - a claim that lists the person's groups, in the ID token or from the userinfo
   endpoint (the name of the claim and extra scopes can be set; Dex needs the
   extra scope `groups`)
-- for confirming sensitive changes: `prompt=login` or `max_age=0`. Authentik
-  does both. A provider that ignores them confirms with whatever session it
-  has, unless it reports `auth_time`, which HassFleet then checks
+- for confirming sensitive changes: `prompt=login` or `max_age=0`, and the
+  `auth_time` claim in the ID token, which OpenID Connect requires when
+  `max_age` is asked for. Authentik does all of this; Dex sends no `auth_time`.
+  Without it, or with a time from before the confirmation was asked for,
+  HassFleet does not confirm. Signing in and connecting work without it
 
 ## Troubleshooting
 
@@ -235,6 +250,7 @@ of the app in Home Assistant).
 | *A HassFleet account with your username already exists* | Sign in with that account's password and [connect it](#connect-an-existing-account). If it is an old account made by single sign-on (after moving to another provider or changing the subject mode), remove it under **Settings › People** |
 | *Already connected to another HassFleet account* | Disconnect it there first, under **Security** |
 | *The sign-in provider did not answer as expected* | See the log. `invalid_client`: the client secret is wrong. `encrypted`: empty the **Encryption Key**. `expired`: check the clocks of both machines |
+| *Did not say when you signed in* | The provider sends no `auth_time` (Dex, for one), so it cannot be used to confirm. Do this as an admin with a password |
 | Confirming does not work | The provider did not ask to sign in again, or its clock is more than a minute off |
 
 ### The provider is down

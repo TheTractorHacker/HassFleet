@@ -152,6 +152,8 @@ type session struct {
 	pwHash      string                // the password it was signed in with: see stillValid
 	confirmed   time.Time             // when it was last confirmed at the sign-in provider
 	linkAsked   time.Time             // when password and code were given to connect one
+	linkHash    string                // the password given then
+	linkEpoch   int                   // see ssoState.callOff
 }
 
 // passkeyLogin is the challenge of a passkey sign-in. Anyone may ask for one,
@@ -251,9 +253,14 @@ var (
 // creating the session while the store is locked means it is either refused
 // here or ended by the reset.
 func (m *Manager) newSession(userID, state, ip string, still func(u *User) bool) (token string, ok bool) {
+	return m.newSessionIf(userID, state, ip, func(_ *Data, u *User) bool { return still(u) })
+}
+
+// newSessionIf is newSession for a check that needs more than the account.
+func (m *Manager) newSessionIf(userID, state, ip string, still func(d *Data, u *User) bool) (token string, ok bool) {
 	m.store.View(func(d *Data) {
 		u := d.userByID(userID)
-		if u == nil || !still(u) {
+		if u == nil || !still(d, u) {
 			return
 		}
 		token, ok = m.sessions.create(userID, state, ip), true
@@ -1227,6 +1234,8 @@ func (m *Manager) apiRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) apiSecurity(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	out := map[string]any{"sessions": m.sessions.count(u.ID)}
+	confirmed := false // at the sign-in provider, see stepUp
+	m.sessions.with(u.Token, func(s *session) { confirmed = time.Since(s.confirmed) < ssoConfirmLife })
 	m.store.View(func(d *Data) {
 		x := d.userByID(u.ID)
 		if x == nil {
@@ -1246,6 +1255,7 @@ func (m *Manager) apiSecurity(w http.ResponseWriter, r *http.Request) {
 			// A connection to a provider that was replaced is none.
 			sso["linked"] = x.SSOSubject != "" && x.SSOIssuer == s.Issuer
 		}
+		sso["confirmed"] = confirmed
 		out["sso"] = sso
 	})
 	writeJSON(w, http.StatusOK, out)
