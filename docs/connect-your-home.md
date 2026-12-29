@@ -2,7 +2,7 @@
 
 This guide is for you if someone else, such as a family member or the company
 that looks after your system, is going to connect your Home Assistant to their
-HassFleet. It applies to HassFleet 0.14.0.
+HassFleet. It applies to HassFleet 0.15.0.
 
 In this guide, "the owner" means the person who runs HassFleet.
 

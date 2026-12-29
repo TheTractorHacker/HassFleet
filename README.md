@@ -27,7 +27,7 @@ services:
       context: ./HassFleet   # a clone of this repository
       target: manager
       args:
-        VERSION: "0.14.0"
+        VERSION: "0.15.0"
     image: hassfleet:local
     container_name: hassfleet
     restart: unless-stopped

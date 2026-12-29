@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.15.0
 
-Customer accounts, and security fixes. Connectors need no update.
+Customer accounts, single sign-on, a new dashboard and security fixes. Older connectors keep working.
 
 - Groups are now called customers. A customer can have an external ID, a single sign-on group and level, **let their people open their homes** and alert e-mail addresses.
 - Single sign-on through OpenID Connect, written for Authentik: groups at the provider make admins and customer accounts, existing accounts can be connected (with password and code; changing the password disconnects), and signing in with a password keeps working. HassFleet keeps at least one admin with a password. See [docs/single-sign-on.md](docs/single-sign-on.md).

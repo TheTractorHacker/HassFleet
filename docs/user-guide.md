@@ -2,7 +2,7 @@
 
 This guide is for you if you were invited to a HassFleet dashboard. HassFleet
 shows one or more Home Assistant systems on one screen. Each one is called an
-**instance**. This guide applies to HassFleet 0.14.0.
+**instance**. This guide applies to HassFleet 0.15.0.
 
 The screenshots show demo data.
 

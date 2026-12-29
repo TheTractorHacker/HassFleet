@@ -2,6 +2,16 @@
 // a test checks that the current version has one.
 const RELEASES = [
   {
+    version: "0.15.0",
+    notes: [
+      "A new look: every home is a card, with what needs attention first. It works on phones and in dark mode.",
+      "Customers: group homes by customer, and invite a customer's own people. They see only their homes. You choose whether they can install updates and open Home Assistant.",
+      "Single sign-on through OpenID Connect, such as Authentik. Set it up under Settings.",
+      "Security fixes in sign-in, the activity log, backup copies and what instances may send. The changelog lists them.",
+      "Connectors keep working; update them to 0.15.0 when you can.",
+    ],
+  },
+  {
     version: "0.14.0",
     notes: [
       "Connectors can come in through your web proxy: enter https:// and your dashboard's name as the connector address. No other port is needed. They need connector 0.14.0.",
