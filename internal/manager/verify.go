@@ -30,6 +30,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/TheTractorHacker/HassFleet/internal/jsonlimit"
 )
 
 // recheckEvery is how often a stored copy is read again.
@@ -39,6 +41,29 @@ const changedOnDisk = "the file changed on the disk of HassFleet"
 
 // maxBackupJSON is more than any real backup.json.
 const maxBackupJSON = 8 << 20
+
+// What another machine sends is checked, so the checker keeps track of a
+// limited amount of it. A real backup holds its backup.json and one archive per
+// part: far fewer than all of these.
+const (
+	maxTarEntries   = 10_000
+	maxEntryName    = 300 // bytes; a longer one is no part of a backup
+	maxParts        = 2000
+	maxIndexValues  = 100_000 // in backup.json
+	maxNamedMissing = 10
+)
+
+const (
+	tooManyFiles = damage("it holds far more files than a Home Assistant backup")
+	tooMuchIndex = damage("its list of contents (backup.json) lists far too much")
+)
+
+// A check that did not finish, because HassFleet stopped, is tried again at
+// most this often: a copy that stops it every time must not keep it from
+// starting.
+const maxUnfinished = 3
+
+const gaveUpChecking = "HassFleet stopped three times while checking it, so it is not checked again"
 
 // backupIndex is the part of backup.json that says what a backup holds.
 type backupIndex struct {
@@ -58,14 +83,22 @@ type backupPart struct {
 }
 
 // parts lists what must be in the archive.
+// Each part is listed once, however often backup.json names it.
 func (x *backupIndex) parts() []backupPart {
 	var out []backupPart
+	seen := map[string]bool{}
+	add := func(name string, slugs ...string) {
+		if !seen[slugs[0]] {
+			seen[slugs[0]] = true
+			out = append(out, backupPart{slugs, oneLine(name, 100)})
+		}
+	}
 	if x.HomeAssistant != nil && x.HomeAssistant.Version != nil {
-		out = append(out, backupPart{[]string{"homeassistant"}, "Home Assistant"})
+		add("Home Assistant", "homeassistant")
 	}
 	for _, a := range x.Addons {
 		if a.Slug != "" {
-			out = append(out, backupPart{[]string{a.Slug}, partName(a.Slug, a.Name)})
+			add(partName(a.Slug, a.Name), a.Slug)
 		}
 	}
 	for _, f := range x.Folders {
@@ -73,9 +106,9 @@ func (x *backupIndex) parts() []backupPart {
 		case "homeassistant", "":
 		case "addons/local", "apps/local":
 			// Renamed in 2026; either name can be in the archive.
-			out = append(out, backupPart{[]string{"addons_local", "apps_local"}, partName(f, "")})
+			add(partName(f, ""), "addons_local", "apps_local")
 		default:
-			out = append(out, backupPart{[]string{strings.ReplaceAll(f, "/", "_")}, partName(f, "")})
+			add(partName(f, ""), strings.ReplaceAll(f, "/", "_"))
 		}
 	}
 	return out
@@ -164,7 +197,7 @@ func checkBackup(r io.Reader) error {
 	tr := tar.NewReader(r)
 	var index *backupIndex
 	found := map[string]error{}
-	for {
+	for entries := 0; ; entries++ {
 		h, err := tr.Next()
 		if err == io.EOF {
 			break
@@ -175,21 +208,36 @@ func checkBackup(r io.Reader) error {
 			}
 			return damage("the file is cut off or unreadable")
 		}
+		if entries >= maxTarEntries {
+			return tooManyFiles
+		}
+		if len(h.Name) > maxEntryName {
+			continue
+		}
 		name := path.Clean(h.Name)
 		if name == "backup.json" {
 			raw, err := io.ReadAll(io.LimitReader(tr, maxBackupJSON))
 			if err != nil {
 				return damage("the file is cut off or unreadable")
 			}
+			if jsonlimit.Check(raw, maxIndexValues) != nil {
+				return tooMuchIndex
+			}
 			index = &backupIndex{}
 			if json.Unmarshal(raw, index) != nil {
 				return damage("its list of contents (backup.json) is unreadable")
+			}
+			if len(index.Addons)+len(index.Folders) > maxParts {
+				return tooMuchIndex
 			}
 			continue
 		}
 		slug, ext, _ := strings.Cut(name, ".")
 		if h.Typeflag != tar.TypeReg || strings.Contains(name, "/") || (ext != "tar" && ext != "tar.gz" && ext != "tgz") {
 			continue
+		}
+		if _, seen := found[slug]; !seen && len(found) >= maxParts {
+			return tooManyFiles
 		}
 		found[slug] = checkPart(tr, h.Size)
 	}
@@ -198,6 +246,7 @@ func checkBackup(r io.Reader) error {
 	}
 	names := map[string]string{}
 	var missing []string
+	more := 0 // missing ones that are not named
 	for _, p := range index.parts() {
 		ok := false
 		for _, s := range p.slugs {
@@ -205,14 +254,21 @@ func checkBackup(r io.Reader) error {
 			_, has := found[s]
 			ok = ok || has
 		}
-		if !ok {
+		switch {
+		case ok:
+		case len(missing) < maxNamedMissing:
 			missing = append(missing, p.name)
+		default:
+			more++
 		}
 	}
 	if len(missing) > 0 {
 		verb := " is"
 		if len(missing) > 1 {
 			verb = " are"
+		}
+		if more > 0 {
+			missing = append(missing, fmt.Sprintf("%d more", more))
 		}
 		return damage(joinNames(missing) + verb + " missing from it")
 	}
@@ -226,6 +282,37 @@ func checkBackup(r io.Reader) error {
 		}
 	}
 	return nil
+}
+
+// hasPlainPart tells whether a part of a backup can be read without its key:
+// a gzip file or a tar file. An encrypted part is neither.
+func hasPlainPart(file string) (bool, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	head := make([]byte, 512)
+	for entries := 0; entries < maxTarEntries; entries++ {
+		h, err := tr.Next()
+		if err != nil {
+			break // the check says what is wrong with the file
+		}
+		if h.Typeflag != tar.TypeReg || len(h.Name) > maxEntryName {
+			continue
+		}
+		name := path.Clean(h.Name)
+		_, ext, _ := strings.Cut(name, ".")
+		if strings.Contains(name, "/") || (ext != "tar" && ext != "tar.gz" && ext != "tgz") {
+			continue
+		}
+		n, _ := io.ReadFull(tr, head)
+		if n > 2 && head[0] == 0x1f && head[1] == 0x8b || n >= 262 && string(head[257:262]) == "ustar" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Header lengths and overhead of SecureTar, the encryption of Home
@@ -319,15 +406,22 @@ func (m *Manager) checkCopies() {
 func (m *Manager) recheck(inst string, c Copy) {
 	file := filepath.Join(m.copyDir(inst), c.ID+".tar")
 	was := c.Problem
-	if c.SHA256 == "" || was != "" {
-		// Never checked, or damaged: look at the content (again).
+	if c.Unfinished >= maxUnfinished {
+		c.Problem = gaveUpChecking
+	} else if c.SHA256 == "" || was != "" {
+		// Never checked, or damaged: look at the content (again). That is
+		// noted first, in case HassFleet stops while it does.
+		c.Unfinished++
+		if !m.saveCheck(inst, c) {
+			return
+		}
 		sum, problem := copyProblem(checkBackupFile(file))
 		if c.SHA256 == "" {
 			c.SHA256 = sum
 		} else if sum != "" && sum != c.SHA256 {
 			problem = changedOnDisk
 		}
-		c.Problem = problem
+		c.Problem, c.Unfinished = problem, 0
 	} else if sum, err := hashFile(file); err != nil {
 		_, c.Problem = copyProblem("", err)
 	} else if sum != c.SHA256 {
@@ -348,7 +442,7 @@ func (m *Manager) saveCheck(inst string, c Copy) bool {
 	defer m.mu.Unlock()
 	for i := range m.copies[inst] {
 		if x := &m.copies[inst][i]; x.ID == c.ID && x.CopiedAt.Equal(c.CopiedAt) {
-			x.SHA256, x.CheckedAt, x.Problem = c.SHA256, c.CheckedAt, c.Problem
+			x.SHA256, x.CheckedAt, x.Problem, x.Unfinished = c.SHA256, c.CheckedAt, c.Problem, c.Unfinished
 			if err := saveCopy(m.copyDir(inst), *x); err != nil {
 				log.Printf("check of backup copy %s not saved: %v", c.ID, err)
 			}

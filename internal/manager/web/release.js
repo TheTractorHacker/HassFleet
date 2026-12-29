@@ -2,6 +2,16 @@
 // a test checks that the current version has one.
 const RELEASES = [
   {
+    version: "0.16.0",
+    notes: [
+      "Your own brand: set a name, logo, colours and support contact under Settings, Branding. It applies to the dashboard, the sign-in page, e-mails and the browser tab.",
+      "A new sign-in screen, with a headline and welcome line you can change.",
+      "A lighter look in blue, themed dropdowns, clearer breadcrumbs, and many fixes on phones and in dialogs.",
+      "Downloading a backup copy, or removing a home that has copies or trends, now asks you to confirm it's you.",
+      "Limits on what one home can send or store, and a fix for a damaged backup that could stop the server. The changelog lists them.",
+    ],
+  },
+  {
     version: "0.15.0",
     notes: [
       "A new look: every home is a card, with what needs attention first. It works on phones and in dark mode.",

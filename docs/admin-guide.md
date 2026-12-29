@@ -122,7 +122,8 @@ backup is encrypted in Home Assistant.
 - Direct connection: they delete the long-lived access token in Home Assistant
   (their profile › **Security**).
 - You: choose **Remove** in the instance's ⋮ menu. This also deletes its backup
-  copies and history. Lines about it stay in **Activity**.
+  copies and history. When there are any,
+  [confirm it's you](#confirm-its-you). Lines about it stay in **Activity**.
 
 When only they end it, the copies and history HassFleet already has stay until
 you choose **Remove**.
@@ -280,7 +281,8 @@ instances now, and change between light and dark.
 
 HassFleet checks instances every two minutes unless you change that under
 **Settings › Connectors**. **Check now** asks Home
-Assistant to look for new versions; they can take a minute to appear.
+Assistant to look for new versions; they can take a minute to appear. On a
+phone, **Check now** on an instance's own page is in its ⋮ menu.
 
 ### Install updates
 
@@ -380,7 +382,8 @@ HassFleet starts with the newest backup.
 
 ![An instance page; the Backups card on the right has the copy switch and the download button](images/instance.png)
 
-- To get a copy, choose the download button next to it (needs **Manage**).
+- To get a copy, choose the download button next to it (needs **Manage**) and
+  [confirm it's you](#confirm-its-you).
 - HassFleet has no button to put a backup back into Home Assistant. You
   download the copy and restore it with Home Assistant's own tools. That was
   not tried.
@@ -394,20 +397,39 @@ HassFleet starts with the newest backup.
 
 Set **Copies to keep per instance** under **Settings › Backups** (3 by
 default) and choose **Save**. The newest automatic copy is always kept, so
-there can be one more. Lowering the number deletes the oldest copies right
-away, after you confirm.
+there can be one more. When there are too many, a copy that a newer one made
+within 20 hours replaces goes first, so that many backups in a row do not push
+out those of the days before. Lowering the number deletes copies right away,
+after you confirm.
 
 There is no button to delete a single copy. Switching copies off keeps the
 copies you have. Removing the instance deletes them.
 
 HassFleet leaves 1 GB of its disk free and refuses a copy that would use it.
 
+Under **Settings › Backups** you also set the most space the copies of one
+instance may take (100 GB by default) and those of one customer's instances
+together (500 GB). A copy that would go over is not made, and **Activity** says
+so. Copies that are there stay.
+
+**Only keep encrypted copies** refuses backups that are not encrypted. An
+instance without an encryption key for its backups then gets no copies. Copies
+that are there stay.
+
+### Confirm it's you
+
+Downloading a copy, and removing an instance that has copies or trends, asks
+for your **Password** and a **Code from your authenticator app**, or a
+passkey. With an account that signs in only through single sign-on, sign in at
+the provider again and then do the step once more. It counts for 5 minutes, on
+that device only.
+
 ![The Backups settings: number of copies, space used, free space and HassFleet's own backup](images/settings-backups.png)
 
 ## HassFleet's own backup and restore
 
 This is a different thing: a backup of HassFleet itself (instances, people,
-settings, activity, history and keys). Backup copies of your instances are
+settings, branding, activity, history and keys). Backup copies of your instances are
 **not** in it. Make a new one after you add instances or people.
 
 ### Download
@@ -445,6 +467,11 @@ give each connector a new key.
 | **Update** | Also install and skip updates, check now, make backups, and restart or reboot |
 | **Manage** | Also rename, replace the token, make connection keys, remove, keep, switch on and download backup copies, and open through HassFleet. Given on a whole customer, it also lets the person add instances to that customer |
 | **Admin** | Everything, including people, customers and settings |
+
+People who are not admins can add at most 100 instances to one customer, 25 of
+them direct connections. An admin changes both under **Settings ›
+Connectors**. With 0 direct connections, only admins add them or change their
+address.
 
 Changing the URL of a direct connection also needs the right to add instances
 to its customer. If HassFleet sends its notifications through an instance, only an
@@ -596,11 +623,13 @@ not arrive while it cannot reach that instance.
 | **Notifications** | See above |
 | **Connectors** | Connector address, check interval, backup warning, opening Home Assistant |
 | **Backups** | Backup copies and HassFleet's own backup |
+| **Branding** | Your own name, logo, colours, sign-in page and support contact |
 | **Appearance** | Light, dark or follow your system (saved in this browser) |
 | **Security** | Your own sign-in |
 | **About** | Version and release notes |
 
-Only admins see **People**, **Notifications**, **Connectors** and **Backups**.
+Only admins see **People**, **Notifications**, **Connectors**, **Backups** and
+**Branding**.
 
 ### Connectors
 
@@ -642,6 +671,57 @@ What people do there, including their Home Assistant login, passes through
 HassFleet. See
 [the README](../README.md#open-home-assistant-through-hassfleet) for the
 details and cautions.
+
+### Branding
+
+**Settings › Branding** puts your own name on this install, for everyone who
+uses it. There is one branding for all customers.
+
+- **Name**: at most 40 characters. Empty means HassFleet.
+- **Logo**: a PNG or JPEG picture, at least 32 pixels wide and high. A large one
+  is made smaller by your browser, and HassFleet keeps only the picture itself.
+  SVG is not taken. The logo is also the icon of the browser tab. If it already
+  says your name, untick **Show the name beside the logo**.
+- **Colours**, each written as `#1a73e8`. **Standard** empties a field.
+  - **Main colour**: buttons and links. Empty means HassFleet's blue.
+  - **Header colour**: the header bar and the panel of the sign-in page. Empty
+    means it follows the main colour.
+  - **Highlight colour**: badges, initials and selected marks. Empty means they
+    follow the main colour.
+
+  Black or white text is chosen for each, and a darker or lighter shade where
+  that is needed to read or see something; the page says which. In dark mode a
+  header colour that is not dark is shown as a dark shade of it. The status
+  colours of a home (green, amber, red, and blue for updates) never change.
+- **Headline** and **Welcome line**: the words on the sign-in page, at most 60
+  and 160 characters. Empty means *Your homes, looked after.* and *See that
+  everything is running, and ask us when it is not.* A phone shows neither.
+- **Support contact**: a name, phone number and e-mail address. Customers see
+  them under **Need a hand?** on **My homes**.
+- **Show support contact on the sign-in page**: on unless you switch it off.
+
+The preview shows light and dark before you choose **Save**. **Reset to
+default** brings back HassFleet's own look.
+
+Your name, logo, colours, headline and welcome line are on the sign-in page, so
+anyone who can reach the dashboard sees them. So is the support contact, unless
+you switch that off. The same page is used for first-run setup, the two-factor
+code, invite and reset links, and errors.
+
+The name and logo are also used in setup, invite and reset pages, the header,
+e-mails and the weekly summary (the logo only in the summary; alerts are plain
+text), and the name in notifications through Home Assistant. Authenticator apps
+and passkeys show the name they were set up with: earlier ones still say what
+they said.
+
+These keep the name HassFleet: the **HassFleet Connector** app in Home
+Assistant and its options, the **About** page and release notes, the file name
+of HassFleet's own backup, the certificate on the connector port, and the
+server log.
+
+Branding is kept in `brand.json` in the data folder, is part of HassFleet's own
+backup, and each change is listed in **Activity**. An older HassFleet ignores
+the file; a backup you make with that older one does not contain it.
 
 ## Security
 

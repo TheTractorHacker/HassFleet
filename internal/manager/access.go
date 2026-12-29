@@ -180,10 +180,10 @@ func (d *Data) cleanAccess(in []Grant) ([]Grant, error) {
 			}
 		case g.Instance != "" && g.Group == "":
 			if d.instance(g.Instance) == nil {
-				return nil, errors.New("unknown instance")
+				return nil, errors.New("unknown home")
 			}
 		default:
-			return nil, errors.New("each right is for one customer or one instance")
+			return nil, errors.New("each right is for one customer or one home")
 		}
 		best[key] = max(best[key], lv)
 	}
@@ -229,7 +229,7 @@ func (m *Manager) need(w http.ResponseWriter, r *http.Request, want int) (Instan
 		}
 	})
 	if lv == lvlNone {
-		writeErr(w, http.StatusNotFound, "unknown instance")
+		writeErr(w, http.StatusNotFound, "unknown home")
 		return in, days, false
 	}
 	if lv < want {
@@ -529,7 +529,7 @@ func (m *Manager) apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	if len(people) > 0 {
 		note = " with " + plural(len(people), "account", "accounts")
 	}
-	m.audit(r, "info", nil, fmt.Sprintf("Customer %q removed%s; its instances have no customer now", name, note))
+	m.audit(r, "info", nil, fmt.Sprintf("Customer %q removed%s; its homes have no customer now", name, note))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

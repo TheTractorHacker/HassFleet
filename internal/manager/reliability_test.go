@@ -143,6 +143,7 @@ func TestSlowCopyDownloadIsNotCutOff(t *testing.T) {
 	m.copies[id] = []Copy{{ID: "big", Size: size}}
 	m.mu.Unlock()
 
+	unlockSession(m, api.cookie)
 	req, _ := http.NewRequest("GET", api.url+"/api/instances/"+id+"/copies/big", nil)
 	req.Header.Set("Cookie", api.cookie)
 	resp, err := http.DefaultClient.Do(req)

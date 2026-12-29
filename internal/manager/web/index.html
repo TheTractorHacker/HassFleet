@@ -3,12 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#123a31">
-<title>HassFleet</title>
-<link rel="icon" href="icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="{{.Theme}}">
+<title>{{.Name}}</title>
+<link rel="icon" href="{{.Icon}}" type="{{.IconType}}">
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="brand.css?v={{.Rev}}" id="brand-css">
 <script src="theme.js"></script>
 <script src="release.js" defer></script>
+<script src="ui.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>

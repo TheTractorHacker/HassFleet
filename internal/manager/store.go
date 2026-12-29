@@ -56,24 +56,31 @@ type Instance struct {
 
 // Data is everything persisted in hassfleet.json.
 type Data struct {
-	SetupDone     bool            `json:"setup_done"`
-	SetupStep     int             `json:"setup_step"`
-	AdminUser     string          `json:"admin_user,omitempty"` // before 0.2.0
-	AdminHash     string          `json:"admin_hash,omitempty"` // before 0.2.0
-	Users         []*User         `json:"users,omitempty"`
-	PublicAddress string          `json:"public_address,omitempty"`
-	PollSeconds   int             `json:"poll_seconds"`
-	BackupDays    int             `json:"backup_days"`
-	KeepCopies    int             `json:"keep_copies"`
-	TimeZone      string          `json:"time_zone,omitempty"`      // of the weekly summary and the days in the history
-	OpenDomain    string          `json:"open_domain,omitempty"`    // instances open at <name>.<this>
-	SelfBackupAt  *time.Time      `json:"self_backup_at,omitempty"` // when HassFleet's own backup was last downloaded
-	Notify        *NotifySettings `json:"notify,omitempty"`
-	Instances     []*Instance     `json:"instances"`
-	RetiredNames  []string        `json:"retired_names,omitempty"` // open names of removed instances
-	Groups        []*Group        `json:"groups,omitempty"`
-	Invites       []*Invite       `json:"invites,omitempty"`
-	SSO           *SSOSettings    `json:"sso,omitempty"`
+	SetupDone     bool    `json:"setup_done"`
+	SetupStep     int     `json:"setup_step"`
+	AdminUser     string  `json:"admin_user,omitempty"` // before 0.2.0
+	AdminHash     string  `json:"admin_hash,omitempty"` // before 0.2.0
+	Users         []*User `json:"users,omitempty"`
+	PublicAddress string  `json:"public_address,omitempty"`
+	PollSeconds   int     `json:"poll_seconds"`
+	BackupDays    int     `json:"backup_days"`
+	KeepCopies    int     `json:"keep_copies"`
+	// Limits, see limits.go; 0 or left out means the default.
+	CopyGBHome        int  `json:"copy_gb_home,omitempty"`
+	CopyGBCustomer    int  `json:"copy_gb_customer,omitempty"`
+	HomesPerCustomer  *int `json:"homes_per_customer,omitempty"`
+	DirectPerCustomer *int `json:"direct_per_customer,omitempty"`
+	// EncryptedCopiesOnly refuses to keep backups that are not encrypted.
+	EncryptedCopiesOnly bool            `json:"encrypted_copies_only,omitempty"`
+	TimeZone            string          `json:"time_zone,omitempty"`      // of the weekly summary and the days in the history
+	OpenDomain          string          `json:"open_domain,omitempty"`    // instances open at <name>.<this>
+	SelfBackupAt        *time.Time      `json:"self_backup_at,omitempty"` // when HassFleet's own backup was last downloaded
+	Notify              *NotifySettings `json:"notify,omitempty"`
+	Instances           []*Instance     `json:"instances"`
+	RetiredNames        []string        `json:"retired_names,omitempty"` // open names of removed instances
+	Groups              []*Group        `json:"groups,omitempty"`
+	Invites             []*Invite       `json:"invites,omitempty"`
+	SSO                 *SSOSettings    `json:"sso,omitempty"`
 }
 
 // SSOSettings is how people sign in through an identity provider. Customers

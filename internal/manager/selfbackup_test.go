@@ -132,7 +132,7 @@ func TestSelfBackupAndRestore(t *testing.T) {
 	if status, _ := postRestore(t, napi, setup, "long enough", file); status != 401 {
 		t.Fatalf("second restore: %d", status)
 	}
-	if n.identity.Load().fingerprint != fp || !n.hasEvent("", "HassFleet restored from its own backup") || !n.hasEvent("Kantoor", "Instance added") {
+	if n.identity.Load().fingerprint != fp || !n.hasEvent("", "HassFleet restored from its own backup") || !n.hasEvent("Kantoor", "Home added") {
 		t.Fatal("identity or activity not restored")
 	}
 	if d := openHistory(filepath.Join(n.cfg.DataDir, fileHistory)).get(direct).Days; len(d) != 1 || d[0].Updates != 7 || len(n.history.get(direct).Days) != 1 {

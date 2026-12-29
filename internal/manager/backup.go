@@ -37,6 +37,9 @@ var (
 	copyRetry  = 6 * time.Hour    // a failed copy is tried again after this
 )
 
+// checkNewCopy is a variable so tests can look at the disk meanwhile.
+var checkNewCopy = checkBackupFile
+
 // maxKeepCopies is the most copies per instance the settings allow.
 const maxKeepCopies = 50
 
@@ -58,6 +61,8 @@ type Copy struct {
 	SHA256    string    `json:"sha256,omitempty"`
 	CheckedAt time.Time `json:"checked_at,omitzero"`
 	Problem   string    `json:"problem,omitempty"`
+	// Unfinished counts the checks that were started and did not finish.
+	Unfinished int `json:"unfinished_checks,omitempty"`
 }
 
 // backupView is what the web page shows while a backup runs or waits.
@@ -239,12 +244,15 @@ func (c *copyWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+var errNotEncrypted = errors.New("HassFleet only keeps encrypted backups, and this one is not encrypted. " +
+	"Set an encryption key for backups in Home Assistant, or change this under Settings › Backups")
+
 // copyBackup downloads a backup into HassFleet, checks it and reports the
-// result, then removes the oldest copies beyond the number to keep. It
-// returns an error when there is no copy.
+// result, then removes the copies beyond the number to keep. It returns an
+// error when there is no copy.
 func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	if b.Agent == "" {
-		return errors.New("this backup is not stored on the instance itself, so HassFleet cannot copy it")
+		return errors.New("this backup is not stored on the home itself, so HassFleet cannot copy it")
 	}
 	if !ha.ValidBackupRef(b.ID, b.Agent) {
 		return errors.New("unknown backup")
@@ -253,6 +261,20 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	if b.Size <= 0 {
 		return errors.New("Home Assistant did not say how big this backup is, so HassFleet cannot copy it")
 	}
+	encryptedOnly := false
+	m.store.View(func(d *Data) { encryptedOnly = d.EncryptedCopiesOnly })
+	if encryptedOnly && !b.Protected {
+		return errNotEncrypted
+	}
+	release, err := m.reserveCopy(in, b)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		m.mu.Lock()
+		release()
+		m.mu.Unlock()
+	}()
 	dir := m.copyDir(in.ID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -284,6 +306,13 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	if err == nil && n != b.Size {
 		err = fmt.Errorf("the copy is incomplete (%s of %s)", sizeText(n), sizeText(b.Size))
 	}
+	// What Home Assistant says about encryption is not taken on trust either.
+	if err == nil && encryptedOnly {
+		var plain bool
+		if plain, err = hasPlainPart(part); plain {
+			err = errNotEncrypted
+		}
+	}
 	if err != nil {
 		_ = os.Remove(part)
 		return err
@@ -294,19 +323,35 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 		return err
 	}
 	c := Copy{ID: b.ID, Name: b.Name, Date: b.Date, Size: n, Protected: b.Protected, Automatic: b.Automatic, CopiedAt: time.Now().UTC()}
-	c.SHA256, c.Problem = copyProblem(checkBackupFile(file))
-	c.CheckedAt = time.Now().UTC()
-	if err := saveCopy(dir, c); err != nil {
-		_ = os.Remove(file)
-		_ = os.Remove(filepath.Join(dir, b.ID+".json.tmp"))
+	save := func() error {
+		err := saveCopy(dir, c)
+		if err != nil {
+			_ = os.Remove(file)
+			_ = os.Remove(filepath.Join(dir, b.ID+".json"))
+			_ = os.Remove(filepath.Join(dir, b.ID+".json.tmp"))
+		}
 		return err
 	}
-	keep := m.keepCopies()
+	// Noted before the check: should HassFleet stop during it, the next start
+	// knows of this copy and does not fetch and check it without end.
+	c.Unfinished = 1
+	if err := save(); err != nil {
+		return err
+	}
+	c.SHA256, c.Problem = copyProblem(checkNewCopy(file))
+	c.CheckedAt, c.Unfinished = time.Now().UTC(), 0
+	if err := save(); err != nil {
+		return err
+	}
+	keep, limit := m.keepCopies(), m.limits().copyBytesHome()
 	m.mu.Lock()
-	list := append(m.copies[in.ID], c)
+	list := append(slices.DeleteFunc(slices.Clone(m.copies[in.ID]), func(x Copy) bool { return x.ID == c.ID }), c)
 	sortCopies(list)
 	list, drop := splitCopies(list, keep)
+	list, over := trimDamaged(list, limit, c.ID)
+	drop = append(drop, over...)
 	m.copies[in.ID] = list
+	release() // it is among the copies now
 	m.mu.Unlock()
 	for _, d := range drop {
 		_ = os.Remove(filepath.Join(dir, d.ID+".tar"))
@@ -321,12 +366,57 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	return nil
 }
 
+// sameDay is how close together two copies are made to count as one day's.
+// Less than a day, so that daily backups, which are not to the minute, do not.
+const sameDay = 20 * time.Hour
+
 // splitCopies returns the copies to keep and those to remove, of a list with
 // the newest first. A damaged copy does not count, so it never pushes out one
 // that still works. The newest good automatic copy is always kept, also beyond
 // the number to keep: backups made in between, such as of Home Assistant only,
 // hold less and must not push out the last full one.
+//
+// When a good copy has to go, one that a newer copy of the same day replaces
+// goes first. So many backups in a short time, made by whoever uses that Home
+// Assistant, do not push out what there is of the days before.
 func splitCopies(list []Copy, keep int) (kept, drop []Copy) {
+	var replaced []Copy
+	for {
+		kept, drop = splitByNumber(list, keep)
+		if !slices.ContainsFunc(drop, func(c Copy) bool { return c.Problem == "" }) {
+			break
+		}
+		i := replacedCopy(list)
+		if i < 0 {
+			break
+		}
+		replaced = append(replaced, list[i])
+		list = slices.Delete(slices.Clone(list), i, i+1)
+	}
+	return kept, append(replaced, drop...)
+}
+
+// replacedCopy is the newest good copy that a newer good one was made within a
+// day of, or -1. The newest automatic one is not such a copy.
+func replacedCopy(list []Copy) int {
+	var newer []time.Time
+	auto := false
+	for i, c := range list {
+		if c.Problem != "" || c.CopiedAt.IsZero() {
+			continue
+		}
+		newestAuto := !auto && c.Automatic
+		auto = auto || newestAuto
+		// By when HassFleet copied it: the date is what the other end says.
+		if !newestAuto && slices.ContainsFunc(newer, func(t time.Time) bool { return t.Sub(c.CopiedAt).Abs() < sameDay }) {
+			return i
+		}
+		newer = append(newer, c.CopiedAt)
+	}
+	return -1
+}
+
+func splitByNumber(list []Copy, keep int) (kept, drop []Copy) {
 	good, bad := 0, 0
 	auto := false // the newest good automatic copy was seen
 	for _, c := range list {
@@ -448,7 +538,7 @@ func (m *Manager) autoCopy(in Instance, l *live) {
 	b := *newest
 	// Not one that would be removed right away, because newer copies are kept
 	// of backups that are no longer on the instance.
-	list := append([]Copy{{ID: b.ID, Date: b.Date, Automatic: b.Automatic}}, m.copies[in.ID]...)
+	list := append([]Copy{{ID: b.ID, Date: b.Date, Automatic: b.Automatic, CopiedAt: time.Now().UTC()}}, m.copies[in.ID]...)
 	sortCopies(list)
 	if _, drop := splitCopies(list, m.keepCopies()); slices.ContainsFunc(drop, func(c Copy) bool { return c.ID == b.ID }) {
 		return
@@ -636,7 +726,7 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.IDs) == 0 || len(req.IDs) > 200 {
-		writeErr(w, http.StatusBadRequest, "choose the instances to back up")
+		writeErr(w, http.StatusBadRequest, "choose the homes to back up")
 		return
 	}
 	var list []Instance
@@ -644,7 +734,7 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 	for _, id := range req.IDs {
 		in, _, found := m.findInstance(id)
 		if !found || m.levelOf(r, id) < lvlUpdate {
-			writeErr(w, http.StatusForbidden, "you may not back up one of these instances")
+			writeErr(w, http.StatusForbidden, "you may not back up one of these homes")
 			return
 		}
 		if req.Copy && !m.mayKeepCopy(currentUser(r).ID, id) {
@@ -670,7 +760,7 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Unlock()
 	for _, in := range list {
-		m.audit(r, "info", &in, backupWhat[req.Kind]+copyNote(req.Copy)+" (one by one with other instances)")
+		m.audit(r, "info", &in, backupWhat[req.Kind]+copyNote(req.Copy)+" (one by one with other homes)")
 	}
 	userID := currentUser(r).ID
 	go func() {
@@ -690,7 +780,7 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(failed) > 0 && len(list) > 1 {
-			m.addEvent(Event{Level: "warning", Kind: kindBackup, Text: fmt.Sprintf("Backed up %d of %d instances. No backup on %s", len(list)-len(failed), len(list), joinNames(failed))})
+			m.addEvent(Event{Level: "warning", Kind: kindBackup, Text: fmt.Sprintf("Backed up %d of %d homes. No backup on %s", len(list)-len(failed), len(list), joinNames(failed))})
 		}
 	}()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -752,6 +842,11 @@ func (m *Manager) apiDownloadCopy(w http.ResponseWriter, r *http.Request) {
 	}
 	if c == nil {
 		writeErr(w, http.StatusNotFound, "this copy no longer exists")
+		return
+	}
+	// A copy holds everything of that Home Assistant, so a session that was
+	// left open or taken over is not enough for it.
+	if !m.confirmFor(w, r, "", "") {
 		return
 	}
 	f, err := os.Open(filepath.Join(m.copyDir(in.ID), c.ID+".tar"))

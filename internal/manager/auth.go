@@ -149,6 +149,8 @@ type session struct {
 
 	totpPending []byte                // secret being set up
 	waPending   *webauthn.SessionData // passkey registration in progress
+	waConfirm   *webauthn.SessionData // passkey confirmation in progress
+	unlocked    time.Time             // when password and code or a passkey were last confirmed, see confirm.go
 	pwHash      string                // the password it was signed in with: see stillValid
 	confirmed   time.Time             // when it was last confirmed at the sign-in provider
 	linkAsked   time.Time             // when password and code were given to connect one
@@ -686,7 +688,7 @@ func (m *Manager) audit(r *http.Request, level string, in *Instance, text string
 
 // auditKind marks account and access changes as security notifications.
 func auditKind(text string) string {
-	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "Single sign-on", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup"} {
+	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "Single sign-on", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup", "Branding "} {
 		if strings.HasPrefix(text, p) {
 			return kindSecurity
 		}
@@ -761,10 +763,15 @@ func totpCheck(secret []byte, code string, lastStep int64, now time.Time) (int64
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
-func totpURI(secret []byte, username string) string {
-	label := url.PathEscape("HassFleet:" + username)
-	q := url.Values{"secret": {b32.EncodeToString(secret)}, "issuer": {"HassFleet"}, "algorithm": {"SHA1"}, "digits": {"6"}, "period": {"30"}}
-	return "otpauth://totp/" + label + "?" + q.Encode()
+// totpURI names the install as the issuer. A colon would split the label, and
+// an authenticator app may show a "+" for a space, so neither is written.
+func totpURI(secret []byte, username, issuer string) string {
+	if issuer = strings.TrimSpace(strings.ReplaceAll(issuer, ":", "")); issuer == "" {
+		issuer = productName
+	}
+	label := url.PathEscape(issuer + ":" + username)
+	q := url.Values{"secret": {b32.EncodeToString(secret)}, "issuer": {issuer}, "algorithm": {"SHA1"}, "digits": {"6"}, "period": {"30"}}
+	return "otpauth://totp/" + label + "?" + strings.ReplaceAll(q.Encode(), "+", "%20")
 }
 
 func qrDataURI(text string) string {
@@ -898,7 +905,7 @@ func (w waUser) WebAuthnCredentials() []webauthn.Credential {
 
 // relyingParty returns a WebAuthn instance for the origin this request came
 // from. Passkeys need HTTPS, or plain HTTP on localhost.
-func relyingParty(r *http.Request) (*webauthn.WebAuthn, string, error) {
+func (m *Manager) relyingParty(r *http.Request) (*webauthn.WebAuthn, string, error) {
 	host := r.Host
 	hostname := host
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -915,7 +922,7 @@ func relyingParty(r *http.Request) (*webauthn.WebAuthn, string, error) {
 		return nil, "", errors.New("passkeys need a host name, not an IP address")
 	}
 	origin := scheme + "://" + host
-	wa, err := webauthn.New(&webauthn.Config{RPDisplayName: "HassFleet", RPID: hostname, RPOrigins: []string{origin}})
+	wa, err := webauthn.New(&webauthn.Config{RPDisplayName: m.brandName(), RPID: hostname, RPOrigins: []string{origin}})
 	return wa, hostname, err
 }
 
@@ -1114,7 +1121,7 @@ func (m *Manager) apiTOTPBegin(w http.ResponseWriter, r *http.Request) {
 			name = u.Username
 		}
 	})
-	uri := totpURI(secret, name)
+	uri := totpURI(secret, name, m.brandName())
 	writeJSON(w, http.StatusOK, map[string]string{"secret": b32.EncodeToString(secret), "uri": uri, "qr": qrDataURI(uri)})
 }
 
@@ -1258,6 +1265,7 @@ func (m *Manager) apiSecurity(w http.ResponseWriter, r *http.Request) {
 		sso["confirmed"] = confirmed
 		out["sso"] = sso
 	})
+	out["unlocked"] = m.justConfirmed(r)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -1347,7 +1355,7 @@ func (m *Manager) apiPasskeyRegisterBegin(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	wa, rpid, err := relyingParty(r)
+	wa, rpid, err := m.relyingParty(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1396,7 +1404,7 @@ func (m *Manager) apiPasskeyRegisterFinish(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "start adding the passkey again")
 		return
 	}
-	wa, rpid, err := relyingParty(r)
+	wa, rpid, err := m.relyingParty(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1484,7 +1492,7 @@ func (m *Manager) apiPasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
-	wa, rpid, err := relyingParty(r)
+	wa, rpid, err := m.relyingParty(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1517,7 +1525,7 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "the sign-in expired; try again")
 		return
 	}
-	wa, rpid, err := relyingParty(r)
+	wa, rpid, err := m.relyingParty(r)
 	if err != nil || rpid != pl.RPID {
 		writeErr(w, http.StatusBadRequest, "passkeys are not available on this address")
 		return

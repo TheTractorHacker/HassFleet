@@ -8,6 +8,7 @@ package manager
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -75,14 +76,26 @@ func (d *Data) notify() *NotifySettings {
 	return d.Notify
 }
 
+// What one bundle holds, so that whoever causes many events cannot grow it
+// without end or crowd out what others have to say.
+const (
+	maxAlertsPerSource = 20   // of one instance or person
+	maxAlerts          = 300  // to the owner
+	maxTheirAlerts     = 2000 // to all customers together
+	maxAlertLine       = 600  // bytes of a line of a bundle
+)
+
 // notifier bundles events and sends them.
 type notifier struct {
-	mu       sync.Mutex
-	pending  []Event
-	theirs   []Event // for the alert addresses of customers
-	timer    *time.Timer
-	lastErr  map[string]string // channel -> last error, for the settings page
-	lastSent map[string]time.Time
+	mu      sync.Mutex
+	pending []Event
+	theirs  []Event // for the alert addresses of customers
+	// What did not fit: of the owner's, and per instance of the customers'.
+	more       int
+	theirsMore map[string]int
+	timer      *time.Timer
+	lastErr    map[string]string // channel -> last error, for the settings page
+	lastSent   map[string]time.Time
 }
 
 var bundleDelay = 20 * time.Second // a var so tests can shorten it
@@ -111,39 +124,73 @@ func (m *Manager) queueNotify(e Event) {
 	nt.mu.Lock()
 	defer nt.mu.Unlock()
 	if on {
-		nt.pending = append(nt.pending, e)
+		if alertFits(nt.pending, e, maxAlerts) {
+			nt.pending = append(nt.pending, e)
+		} else {
+			nt.more++
+		}
 	}
 	if theirs {
-		nt.theirs = append(nt.theirs, e)
+		if alertFits(nt.theirs, e, maxTheirAlerts) {
+			nt.theirs = append(nt.theirs, e)
+		} else {
+			if nt.theirsMore == nil {
+				nt.theirsMore = map[string]int{}
+			}
+			nt.theirsMore[e.InstID]++
+		}
 	}
 	if nt.timer == nil {
 		nt.timer = time.AfterFunc(bundleDelay, m.flushNotify)
 	}
 }
 
+// alertFits tells whether a bundle of at most max events has room for e.
+func alertFits(list []Event, e Event, max int) bool {
+	source := func(e Event) string {
+		switch {
+		case e.InstID != "":
+			return e.InstID
+		case e.Unauth:
+			return "strangers"
+		}
+		return "user " + e.UserID
+	}
+	n := 0
+	for _, x := range list {
+		if source(x) == source(e) {
+			n++
+		}
+	}
+	return n < maxAlertsPerSource && len(list) < max
+}
+
 func (m *Manager) flushNotify() {
 	nt := &m.notifier
 	nt.mu.Lock()
-	list, theirs := nt.pending, nt.theirs
-	nt.pending, nt.theirs, nt.timer = nil, nil, nil
+	list, theirs, more, theirsMore := nt.pending, nt.theirs, nt.more, nt.theirsMore
+	nt.pending, nt.theirs, nt.more, nt.theirsMore, nt.timer = nil, nil, 0, nil, nil
 	nt.mu.Unlock()
 	if len(list) > 0 {
-		title, body := composeNotify(list)
+		title, body := composeNotify(m.theBrand(), list, more)
 		m.sendNotify(title, body, "")
 	}
-	m.sendCustomerAlerts(theirs)
+	m.sendCustomerAlerts(theirs, theirsMore)
 }
 
-const customerFooter = "Sent by HassFleet for your " + itTeam + "."
+func customerFooter(b *brandState) string {
+	return "Sent by " + b.name() + " for your " + itTeam + "."
+}
 
 // sendCustomerAlerts mails each customer what concerns their homes, one mail
 // per customer.
-func (m *Manager) sendCustomerAlerts(events []Event) {
+func (m *Manager) sendCustomerAlerts(events []Event, left map[string]int) {
 	if len(events) == 0 {
 		return
 	}
 	var n NotifySettings
 	lines, to := map[string][]Event{}, map[string][]string{}
+	more := map[string]int{} // per customer, what did not fit
 	var order []string
 	m.store.View(func(d *Data) {
 		n = *d.notify()
@@ -162,14 +209,20 @@ func (m *Manager) sendCustomerAlerts(events []Event) {
 			}
 			lines[g.ID] = append(lines[g.ID], e)
 		}
+		for id, n := range left {
+			if in := d.instance(id); in != nil {
+				more[in.Group] += n
+			}
+		}
 	})
 	if !n.MailEnabled {
 		return
 	}
 	for _, id := range order {
-		title, body := composeNotify(lines[id])
+		brand := m.theBrand()
+		title, body := composeNotify(brand, lines[id], more[id])
 		n.MailTo = to[id]
-		if err := m.sendMail(n, message{title: title, body: body, footer: customerFooter}); err != nil {
+		if err := m.sendMail(n, message{title: title, body: body, footer: customerFooter(brand)}); err != nil {
 			log.Printf("alerts for customer %s not sent: %v", id, err)
 			m.notifier.mu.Lock()
 			if m.notifier.lastErr == nil {
@@ -181,31 +234,40 @@ func (m *Manager) sendCustomerAlerts(events []Event) {
 	}
 }
 
-// composeNotify turns events into one title and message.
-func composeNotify(list []Event) (string, string) {
+// composeNotify turns events into one title and message. more counts those
+// that there was no room for.
+func composeNotify(b *brandState, list []Event, more int) (string, string) {
+	name := b.name()
 	line := func(e Event) string {
 		if e.Instance != "" {
-			return e.Instance + ": " + e.Text
+			return e.Instance + ": " + b.line(e.Text)
 		}
-		return e.Text
+		return b.line(e.Text)
 	}
-	if len(list) == 1 {
+	if len(list) == 1 && more == 0 {
 		e := list[0]
 		if e.Instance != "" {
-			return "HassFleet · " + e.Instance, e.Text
+			return name + " · " + e.Instance, b.line(e.Text)
 		}
-		return "HassFleet", e.Text
+		return name, b.line(e.Text)
 	}
 	lines := make([]string, 0, len(list))
 	for _, e := range list {
-		lines = append(lines, "• "+line(e))
+		lines = append(lines, "• "+cut(line(e), maxAlertLine))
 	}
-	return fmt.Sprintf("HassFleet · %d alerts", len(list)), strings.Join(lines, "\n")
+	if more > 0 {
+		lines = append(lines, fmt.Sprintf("… and %d more; see Activity in %s", more, name))
+	}
+	return fmt.Sprintf("%s · %d alerts", name, len(list)+more), strings.Join(lines, "\n")
 }
 
 // message is what is sent. The mail gets mailText and mailHTML when set, and
 // body otherwise; footer is the line under it when it is not for the owner.
-type message struct{ title, body, mailText, mailHTML, footer string }
+// logo is the picture mailHTML shows as cid:brandlogo.
+type message struct {
+	title, body, mailText, mailHTML, footer string
+	logo                                    []byte
+}
 
 func (m *Manager) sendNotify(title, body, only string) map[string]error {
 	return m.sendMessage(message{title: title, body: body}, only)
@@ -242,14 +304,14 @@ func (m *Manager) sendMessage(msg message, only string) map[string]error {
 
 func (m *Manager) sendHA(n NotifySettings, title, body string) error {
 	if n.HAInstance == "" || n.HAService == "" {
-		return errors.New("choose an instance and a notify service")
+		return errors.New("choose a home and a notify service")
 	}
 	if len(body) > 3900 {
 		body = body[:3900] + "…"
 	}
 	in, _, ok := m.findInstance(n.HAInstance)
 	if !ok {
-		return errors.New("the instance for notifications no longer exists")
+		return errors.New("the home for notifications no longer exists")
 	}
 	if in.Mode == "direct" {
 		c, err := m.directClient(in)
@@ -269,7 +331,7 @@ func (m *Manager) sendHA(n NotifySettings, title, body string) error {
 
 func connectorErr(msg string) error {
 	if msg == "operation not allowed" {
-		return errors.New("update the HassFleet Connector on this instance to 0.5.0 or later")
+		return errors.New("update the HassFleet Connector on this home to 0.5.0 or later")
 	}
 	return errors.New(msg)
 }
@@ -278,7 +340,7 @@ func connectorErr(msg string) error {
 func (m *Manager) notifyServices(id string) ([]string, error) {
 	in, _, ok := m.findInstance(id)
 	if !ok {
-		return nil, errors.New("unknown instance")
+		return nil, errors.New("unknown home")
 	}
 	if in.Mode == "direct" {
 		c, err := m.directClient(in)
@@ -322,12 +384,12 @@ func (m *Manager) sendMail(n NotifySettings, msg message) error {
 	}
 	footer := msg.footer
 	if footer == "" {
-		footer = "Sent by HassFleet. Choose what is sent under Settings › Notifications."
+		footer = "Sent by " + m.brandName() + ". Choose what is sent under Settings › Notifications."
 	}
-	return sendMail(n, pass, msg.title, text+"\n\n--\n"+footer+"\n", msg.mailHTML)
+	return sendMail(n, pass, msg.title, text+"\n\n--\n"+footer+"\n", msg.mailHTML, msg.logo...)
 }
 
-func sendMail(n NotifySettings, pass, subject, body, html string) error {
+func sendMail(n NotifySettings, pass, subject, body, html string, logo ...byte) error {
 	from, err := mail.ParseAddress(n.MailFrom)
 	if err != nil {
 		return fmt.Errorf("sender address: %v", err)
@@ -392,8 +454,8 @@ func sendMail(n NotifySettings, pass, subject, body, html string) error {
 		"To: " + strings.Join(toHdr, ", ") + "\r\n" +
 		"Subject: " + mime.QEncoding.Encode("utf-8", subject) + "\r\n" +
 		"Date: " + time.Now().Format(time.RFC1123Z) + "\r\n" +
-		"Message-ID: <" + randomToken(16) + "@hassfleet>\r\n" +
-		"MIME-Version: 1.0\r\n" + mailBody(body, html)
+		"Message-ID: <" + randomToken(16) + "@" + from.Address[strings.LastIndexByte(from.Address, '@')+1:] + ">\r\n" +
+		"MIME-Version: 1.0\r\n" + mailBody(body, html, logo)
 	if _, err := w.Write([]byte(msg)); err != nil {
 		return err
 	}
@@ -404,8 +466,8 @@ func sendMail(n NotifySettings, pass, subject, body, html string) error {
 }
 
 // mailBody returns the content headers and the content: plain text, or both
-// plain text and HTML.
-func mailBody(text, html string) string {
+// plain text and HTML, the latter with the logo it shows.
+func mailBody(text, html string, logo []byte) string {
 	part := func(kind, s string) string {
 		var b strings.Builder
 		b.WriteString("Content-Type: " + kind + "; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
@@ -417,10 +479,26 @@ func mailBody(text, html string) string {
 	if html == "" {
 		return part("text/plain", text)
 	}
-	sep := "hassfleet-" + randomToken(18)
+	sep := "part-" + randomToken(18)
+	rich := part("text/html", html)
+	if len(logo) > 0 {
+		rel := "rel-" + randomToken(18)
+		enc := base64.StdEncoding.EncodeToString(logo)
+		var pic strings.Builder
+		for len(enc) > 76 {
+			pic.WriteString(enc[:76] + "\r\n")
+			enc = enc[76:]
+		}
+		pic.WriteString(enc)
+		rich = "Content-Type: multipart/related; boundary=\"" + rel + "\"\r\n\r\n" +
+			"--" + rel + "\r\n" + rich +
+			"\r\n--" + rel + "\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <brandlogo>\r\n" +
+			"Content-Disposition: inline; filename=\"logo.png\"\r\n\r\n" + pic.String() +
+			"\r\n--" + rel + "--\r\n"
+	}
 	return "Content-Type: multipart/alternative; boundary=\"" + sep + "\"\r\n\r\n" +
 		"--" + sep + "\r\n" + part("text/plain", text) +
-		"\r\n--" + sep + "\r\n" + part("text/html", html) +
+		"\r\n--" + sep + "\r\n" + rich +
 		"\r\n--" + sep + "--\r\n"
 }
 
@@ -583,7 +661,7 @@ func (m *Manager) apiPutNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if v.HAEnabled && (v.HAInstance == "" || v.HAService == "") {
-		writeErr(w, http.StatusBadRequest, "choose an instance and a notify service")
+		writeErr(w, http.StatusBadRequest, "choose a home and a notify service")
 		return
 	}
 	switch v.MailSecurity {
@@ -624,7 +702,7 @@ func (m *Manager) apiPutNotify(w http.ResponseWriter, r *http.Request) {
 	}
 	err := m.store.Update(func(d *Data) error {
 		if v.HAInstance != "" && d.instance(v.HAInstance) == nil {
-			return errors.New("unknown instance")
+			return errors.New("unknown home")
 		}
 		n := d.notify()
 		// The stored password goes to the server it was entered for only.
@@ -678,7 +756,8 @@ func (m *Manager) apiTestNotify(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "unknown channel")
 		return
 	}
-	res := m.sendNotify("HassFleet · Test", "This is a test from HassFleet, sent by "+currentUser(r).Name+". Notifications work.", req.Channel)
+	name := m.brandName()
+	res := m.sendNotify(name+" · Test", "This is a test from "+name+", sent by "+currentUser(r).Name+". Notifications work.", req.Channel)
 	err, tried := res[req.Channel]
 	if !tried {
 		writeErr(w, http.StatusBadRequest, "switch this channel on and save first")

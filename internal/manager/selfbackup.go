@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -144,6 +145,11 @@ func (m *Manager) makeSelfBackup() (*selfBackup, error) {
 	b.Files[fileEvents], _ = json.Marshal(m.events)
 	m.mu.Unlock()
 	b.Files[fileHistory] = m.history.dump()
+	if brand := m.theBrand(); !brand.isZero() {
+		if b.Files[fileBrand], err = json.Marshal(brand.Brand); err != nil {
+			return nil, err
+		}
+	}
 	return b, nil
 }
 
@@ -270,6 +276,15 @@ func (m *Manager) restore(b *selfBackup) error {
 	for i := range events {
 		cleanEvent(&events[i])
 	}
+	// Checked like an upload; branding that cannot be used does not stop a
+	// restore.
+	var brand Brand
+	if raw, ok := b.Files[fileBrand]; ok {
+		if brand, err = parseBrand(raw); err != nil {
+			log.Printf("the branding in the backup is not used: %v", err)
+			brand = Brand{}
+		}
+	}
 
 	// No event is saved in between, over the activity log that is restored.
 	m.eventsMu.Lock()
@@ -284,11 +299,15 @@ func (m *Manager) restore(b *selfBackup) error {
 				}
 			}
 		}
+		if err := writeBrand(m.cfg.DataDir, brand); err != nil {
+			return fmt.Errorf("HassFleet cannot write to its data folder: %s", plainPathErr(err))
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
+	m.brand.Store(newBrandState(brand))
 	m.identity.Store(&identity{cert, enroll.Fingerprint(cert.Certificate[0])})
 	m.mu.Lock()
 	m.events = events

@@ -27,7 +27,7 @@ services:
       context: ./HassFleet   # a clone of this repository
       target: manager
       args:
-        VERSION: "0.15.0"
+        VERSION: "0.16.0"
     image: hassfleet:local
     container_name: hassfleet
     restart: unless-stopped
@@ -163,6 +163,16 @@ a table with time online, updates, backup and what is worth knowing for every
 instance; through Home Assistant only what needs you. **Send now** shows what
 it looks like.
 
+## Your own branding
+
+Admins can give an install their own name, logo, main, header and highlight
+colour, words for the sign-in page and support contact under **Settings ›
+Branding**. It shows when signing in, in the header and browser tab, in e-mails
+and the weekly summary, and in authenticator apps and passkeys set up
+afterwards. The connector app in Home Assistant keeps the
+name HassFleet. Details are in the
+[admin guide](docs/admin-guide.md#branding).
+
 ## Trends
 
 Every instance page shows disk use, memory use and time online over 7 days, 30
@@ -268,8 +278,14 @@ automatic backup too, as a fourth copy when needed, so that manual backups
 that hold less (Home Assistant only, or one app before an update) do not push
 out the last full one. *Like the automatic backups* counts as automatic.
 Copies are stored in `/data/backups` of the manager, so give it room. Only people with manage
-rights can download them. An encrypted backup stays encrypted: HassFleet
-cannot open it, so keep the instance's backup key.
+rights can download them, after confirming it is them. An encrypted backup
+stays encrypted: HassFleet cannot open it, so keep the instance's backup key.
+**Settings › Backups** can refuse copies that are not encrypted.
+
+When more copies are there than are kept, one that a newer copy made within 20
+hours replaces goes first. Copies of one instance take at most 100 GB, and
+those of one customer's instances together 500 GB (both under Settings ›
+Backups).
 
 A copy stops when more arrives than the backup's size. HassFleet also leaves
 1 GB of its disk free: a copy that would use that is not made, and the
@@ -279,7 +295,7 @@ For instances with a connector, the instance's owner must allow it first:
 turn on **Allow backup copies** in the HassFleet Connector app's
 configuration, or give the Docker connector `HASSFLEET_BACKUP_COPIES=true`.
 HassFleet cannot turn this on itself. Removing an instance deletes its
-copies.
+copies; when it has copies or trends, HassFleet asks you to confirm it is you.
 
 The details of each copy are in a `.json` file next to it. When that file is
 lost or cut off, HassFleet makes it anew from the copy at the next start and
@@ -294,7 +310,8 @@ the right length, so trying a restore now and then is still a good idea.
 ### HassFleet's own backup
 
 **Settings › Backups › HassFleet's own backup** downloads everything a new
-HassFleet needs to take over: instances, people, settings, activity, history and keys.
+HassFleet needs to take over: instances, people, settings, branding, activity,
+history and keys.
 Backup copies are not included. The file is encrypted with a password you
 choose; without that password nobody can open it, you neither. Keep both
 somewhere else than on the machine HassFleet runs on.

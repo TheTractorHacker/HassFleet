@@ -1,12 +1,14 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io/fs"
 	"log"
 	"net"
@@ -105,6 +107,7 @@ type route struct {
 func (m *Manager) routes() []route {
 	static, _ := fs.Sub(webFS, "web")
 	files := http.FileServer(http.FS(static))
+	index := template.Must(template.ParseFS(static, "index.html"))
 	page := func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" && !strings.Contains(r.URL.Path, ".") {
 			r.URL.Path = "/"
@@ -112,12 +115,19 @@ func (m *Manager) routes() []route {
 		// The browser checks with HassFleet before it uses a stored copy, so
 		// the page is never older than the running program.
 		w.Header().Set("Cache-Control", "no-cache")
+		if r.URL.Path == "/" {
+			m.serveIndex(w, r, index)
+			return
+		}
 		w.Header().Set("ETag", `"`+staticTag+r.URL.Path+`"`)
 		files.ServeHTTP(w, r)
 	}
 
 	return []route{
 		{"GET /", page},
+		{"GET /brand.css", m.serveBrandCSS},
+		{"GET /brand/logo.png", m.serveBrandLogo},
+		{"GET /brand/icon.svg", m.serveBrandIcon},
 		{"GET /api/state", m.apiState},
 		{"POST /api/setup/admin", m.apiSetupAdmin},
 		{"POST /api/setup/restore", m.apiSetupRestore},
@@ -140,6 +150,9 @@ func (m *Manager) routes() []route {
 		{"GET /api/security", m.guard(m.apiSecurity)},
 		{"POST /api/security/recovery", m.guard(m.ownPassword(m.apiRecoveryCodes))},
 		{"POST /api/security/logout-others", m.guard(m.apiLogoutOthers)},
+		{"POST /api/security/confirm", m.guard(m.apiConfirm)},
+		{"POST /api/security/confirm/passkey/begin", m.guard(m.apiConfirmPasskeyBegin)},
+		{"POST /api/security/confirm/passkey/finish", m.guard(m.apiConfirmPasskeyFinish)},
 		{"POST /api/passkeys/begin", m.guard(m.ownPassword(m.apiPasskeyRegisterBegin))},
 		{"POST /api/passkeys/finish", m.guard(m.ownPassword(m.apiPasskeyRegisterFinish))},
 		{"DELETE /api/passkeys/{id}", m.guard(m.apiPasskeyDelete)},
@@ -153,6 +166,10 @@ func (m *Manager) routes() []route {
 		{"PUT /api/settings", m.admin(m.apiPutSettings)},
 		{"PUT /api/settings/open", m.admin(m.apiOpenDomain)},
 		{"POST /api/self-backup", m.admin(m.apiSelfBackup)},
+		{"GET /api/settings/brand", m.admin(m.apiGetBrand)},
+		{"PUT /api/settings/brand", m.admin(m.apiPutBrand)},
+		{"DELETE /api/settings/brand", m.admin(m.apiResetBrand)},
+		{"GET /api/settings/brand/preview", m.admin(m.apiBrandPreview)},
 		{"GET /api/notify", m.admin(m.apiGetNotify)},
 		{"PUT /api/notify", m.admin(m.apiPutNotify)},
 		{"POST /api/notify/test", m.admin(m.apiTestNotify)},
@@ -199,6 +216,25 @@ func (m *Manager) routes() []route {
 	}
 }
 
+// serveIndex writes index.html with the install's name, icon and header colour,
+// so that the page never shows another first.
+func (m *Manager) serveIndex(w http.ResponseWriter, r *http.Request, index *template.Template) {
+	s := m.theBrand()
+	head := stdHead
+	if c, ok := s.light["--head"]; ok {
+		head = c
+	}
+	icon, kind := s.iconURL()
+	var b bytes.Buffer
+	if err := index.Execute(&b, struct{ Name, Theme, Icon, IconType, Rev string }{s.name(), head, icon, kind, s.rev}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "the page could not be made")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("ETag", `"`+staticTag+"/"+s.rev+`"`)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b.Bytes()))
+}
+
 // securityHeaders adds browser protections to every response.
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +265,11 @@ func (m *Manager) apiState(w http.ResponseWriter, r *http.Request) {
 	ss, _ := m.sessionFor(r)
 	in := ss != nil && ss.state == stateFull
 	out["logged_in"] = in
+	brand := m.theBrand()
+	out["brand"] = brand.publicBrand()
+	if c := brand.support(); in && c != nil {
+		out["support"] = c
+	}
 	sso := map[string]any{"enabled": false, "label": ""}
 	customer := false
 	m.store.View(func(d *Data) {
@@ -413,20 +454,25 @@ func (m *Manager) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 			out["backup_days"] = d.BackupDays
 			out["keep_copies"] = d.KeepCopies
 			out["self_backup_at"] = d.SelfBackupAt
+			out["limits"] = d.limits()
+			out["encrypted_copies_only"] = d.EncryptedCopiesOnly
 			out["open_domain"] = d.OpenDomain
 			if d.OpenDomain != "" {
 				out["open_test"] = openAddress(d.OpenDomain, openTestName) + openPath + "test"
 			}
 		})
-		count, size := 0, int64(0)
+		count, plain, size := 0, 0, int64(0)
 		m.mu.Lock()
 		for _, list := range m.copies {
 			for _, c := range list {
 				count, size = count+1, size+c.Size
+				if !c.Protected {
+					plain++
+				}
 			}
 		}
 		m.mu.Unlock()
-		out["copies"], out["copies_size"] = count, size
+		out["copies"], out["copies_size"], out["copies_plain"] = count, size, plain
 		if free, total, err := diskSpace(m.cfg.DataDir); err == nil {
 			out["disk_free"], out["disk_total"] = free, total
 		}
@@ -440,6 +486,12 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 		PollSeconds   int    `json:"poll_seconds"`
 		BackupDays    int    `json:"backup_days"`
 		KeepCopies    int    `json:"keep_copies"`
+		// Left out: stays as it is.
+		CopyGBHome          *int  `json:"copy_gb_home"`
+		CopyGBCustomer      *int  `json:"copy_gb_customer"`
+		HomesPerCustomer    *int  `json:"homes_per_customer"`
+		DirectPerCustomer   *int  `json:"direct_per_customer"`
+		EncryptedCopiesOnly *bool `json:"encrypted_copies_only"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -462,11 +514,49 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 		req.KeepCopies = m.keepCopies()
 	}
 	if req.KeepCopies < 1 || req.KeepCopies > maxKeepCopies {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("keep between 1 and %d backup copies per instance", maxKeepCopies))
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("keep between 1 and %d backup copies per home", maxKeepCopies))
 		return
 	}
+	between := func(v *int, low, high int) bool { return v == nil || *v >= low && *v <= high }
+	if !between(req.CopyGBHome, 1, maxCopyGB) || !between(req.CopyGBCustomer, 1, maxCopyGB) {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("space for copies must be between 1 and %d GB", maxCopyGB))
+		return
+	}
+	if !between(req.HomesPerCustomer, 0, maxHomes) || !between(req.DirectPerCustomer, 0, maxHomes) {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("the number of homes per customer must be between 0 and %d", maxHomes))
+		return
+	}
+	var limited []string // what of the limits changed
 	if err := m.store.Update(func(d *Data) error {
+		limited = nil
 		d.PublicAddress, d.PollSeconds, d.BackupDays, d.KeepCopies = addr, req.PollSeconds, req.BackupDays, req.KeepCopies
+		was, only := d.limits(), d.EncryptedCopiesOnly
+		if v := req.CopyGBHome; v != nil && *v != was.CopyGBHome {
+			d.CopyGBHome = *v
+		}
+		if v := req.CopyGBCustomer; v != nil && *v != was.CopyGBCustomer {
+			d.CopyGBCustomer = *v
+		}
+		if v := req.HomesPerCustomer; v != nil && *v != was.HomesPerCustomer {
+			d.HomesPerCustomer = v
+		}
+		if v := req.DirectPerCustomer; v != nil && *v != was.DirectPerCustomer {
+			d.DirectPerCustomer = v
+		}
+		if v := req.EncryptedCopiesOnly; v != nil {
+			d.EncryptedCopiesOnly = *v
+		}
+		if now := d.limits(); now != was {
+			limited = append(limited, fmt.Sprintf("copies up to %d GB per home and %d GB per customer, staff add up to %d homes per customer (%d direct)",
+				now.CopyGBHome, now.CopyGBCustomer, now.HomesPerCustomer, now.DirectPerCustomer))
+		}
+		if d.EncryptedCopiesOnly != only {
+			state := "off"
+			if d.EncryptedCopiesOnly {
+				state = "on"
+			}
+			limited = append(limited, "only encrypted backup copies switched "+state)
+		}
 		return nil
 	}); err != nil {
 		writeNotSaved(w, err)
@@ -474,6 +564,9 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	m.pruneCopies(req.KeepCopies)
 	m.audit(r, "info", nil, fmt.Sprintf("Settings changed: connector address %s, check every %ds, backup warning after %d days, keep %d backup copies", addr, req.PollSeconds, req.BackupDays, req.KeepCopies))
+	if len(limited) > 0 {
+		m.audit(r, "info", nil, "Limits changed: "+strings.Join(limited, "; "))
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -511,6 +604,7 @@ func (m *Manager) apiEvents(w http.ResponseWriter, r *http.Request) {
 				e.IP, e.UserID = "", ""
 			}
 		}
+		e.Text = m.theBrand().line(e.Text)
 		out = append(out, e)
 	}
 	m.mu.Unlock()
@@ -670,7 +764,7 @@ func (m *Manager) apiGetInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	v, ok := m.viewFor(currentUser(r).ID, in.ID)
 	if !ok {
-		writeErr(w, http.StatusNotFound, "unknown instance")
+		writeErr(w, http.StatusNotFound, "unknown home")
 		return
 	}
 	writeJSON(w, http.StatusOK, v)
@@ -714,7 +808,7 @@ func mayReconnect(d *Data, userID string, in *Instance, moved bool) error {
 	case !moved:
 		return nil
 	case !mayAddTo(d, u, in.Group):
-		return fmt.Errorf("%w: only someone who may add instances here can change the address", errNotAllowed)
+		return fmt.Errorf("%w: only someone who may add homes here can change the address", errNotAllowed)
 	}
 	return mayRepoint(d, u, in)
 }
@@ -727,7 +821,7 @@ func mayRepoint(d *Data, u *User, in *Instance) error {
 		return errNotAllowed
 	}
 	if u.Role != "admin" && d.Notify != nil && d.Notify.HAInstance == in.ID {
-		return fmt.Errorf("%w: notifications are sent through this instance, so only an admin can connect it elsewhere", errNotAllowed)
+		return fmt.Errorf("%w: notifications are sent through this home, so only an admin can connect it elsewhere", errNotAllowed)
 	}
 	return nil
 }
@@ -758,11 +852,18 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Name = cleanName(req.Name)
 	if req.Name == "" || len(req.Name) > 60 {
-		writeErr(w, http.StatusBadRequest, "give the instance a name (up to 60 characters)")
+		writeErr(w, http.StatusBadRequest, "give the home a name (up to 60 characters)")
 		return
 	}
 	if !m.mayAdd(r, req.Group) {
-		writeErr(w, http.StatusForbidden, "you may only add instances to a customer you manage")
+		writeErr(w, http.StatusForbidden, "you may only add homes to a customer you manage")
+		return
+	}
+	// Before anything is tried at the address.
+	var full error
+	m.store.View(func(d *Data) { full = d.roomForHome(d.userByID(currentUser(r).ID), req.Group, req.Mode) })
+	if full != nil {
+		writeErr(w, http.StatusForbidden, full.Error())
 		return
 	}
 	in := &Instance{ID: randomToken(9), Name: req.Name, Mode: req.Mode, Created: time.Now().UTC(), Group: req.Group}
@@ -791,7 +892,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		}
 		in.URL, in.EncToken, in.Enrolled = c.BaseURL, m.store.seal(strings.TrimSpace(req.Token)), true
 	default:
-		writeErr(w, http.StatusBadRequest, "choose how this instance connects")
+		writeErr(w, http.StatusBadRequest, "choose how this home connects")
 		return
 	}
 	var key string
@@ -800,11 +901,14 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 			return errors.New("unknown customer")
 		}
 		if !mayAddTo(d, d.userByID(currentUser(r).ID), in.Group) {
-			return errors.New("you may only add instances to a customer you manage")
+			return errors.New("you may only add homes to a customer you manage")
+		}
+		if err := d.roomForHome(d.userByID(currentUser(r).ID), in.Group, in.Mode); err != nil {
+			return err
 		}
 		for _, other := range d.Instances {
 			if strings.EqualFold(other.Name, in.Name) {
-				return errors.New("an instance with this name already exists")
+				return errors.New("a home with this name already exists")
 			}
 		}
 		if in.Mode != "direct" {
@@ -820,7 +924,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", in, "Instance added ("+in.Mode+")")
+	m.audit(r, "info", in, "Home added ("+in.Mode+")")
 	if in.Mode == "direct" {
 		go m.refresh(in.ID)
 	}
@@ -836,11 +940,11 @@ func (m *Manager) apiNewKey(w http.ResponseWriter, r *http.Request) {
 	err := m.store.Update(func(d *Data) error {
 		in := d.instance(id)
 		if in == nil {
-			return errors.New("unknown instance")
+			return errors.New("unknown home")
 		}
 		name = in.Name
 		if in.Mode == "direct" {
-			return errors.New("direct instances do not use a connection key")
+			return errors.New("direct homes do not use a connection key")
 		}
 		u := d.userByID(currentUser(r).ID)
 		if err := mayRepoint(d, u, in); err != nil {
@@ -878,7 +982,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Group != nil && !m.isAdmin(r) {
-		writeErr(w, http.StatusForbidden, "only an admin can move instances between customers")
+		writeErr(w, http.StatusForbidden, "only an admin can move homes between customers")
 		return
 	}
 	var name string
@@ -903,7 +1007,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 	err := m.store.Update(func(d *Data) error {
 		in := d.instance(r.PathValue("id"))
 		if in == nil {
-			return errors.New("unknown instance")
+			return errors.New("unknown home")
 		}
 		if req.Group != nil && *req.Group != "" && d.group(*req.Group) == nil {
 			return errors.New("unknown customer")
@@ -912,7 +1016,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		if req.Name != nil {
 			for _, o := range d.Instances {
 				if o != in && strings.EqualFold(o.Name, name) {
-					return errors.New("another instance already has that name")
+					return errors.New("another home already has that name")
 				}
 			}
 			in.Name = name
@@ -958,11 +1062,31 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// hasRecords tells whether removing an instance deletes something of it.
+func (m *Manager) hasRecords(id string) bool {
+	m.mu.Lock()
+	copies := len(m.copies[id]) > 0 || m.live[id] != nil && m.live[id].copying != ""
+	m.mu.Unlock()
+	s := m.history.get(id)
+	return copies || len(s.Hours) > 0 || len(s.Days) > 0
+}
+
 func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Password, Code string }
+	if r.ContentLength != 0 {
+		if err := readJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if _, _, ok := m.need(w, r, lvlManage); !ok {
 		return
 	}
 	id := r.PathValue("id")
+	// Copies and history are gone for good, so it is asked who it is.
+	if m.hasRecords(id) && !m.confirmFor(w, r, req.Password, req.Code) {
+		return
+	}
 	var name, customer string
 	err := m.store.Update(func(d *Data) error {
 		for i, in := range d.Instances {
@@ -975,7 +1099,7 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 				return nil
 			}
 		}
-		return errors.New("unknown instance")
+		return errors.New("unknown home")
 	})
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
@@ -986,11 +1110,14 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 		l.sess.Close()
 	}
 	delete(m.live, id)
+	for _, share := range []string{"alerts", "status", "other"} {
+		delete(m.budgets, id+"/"+share)
+	}
 	m.mu.Unlock()
 	m.removeCopies(id)
 	m.history.remove(id)
 	u := currentUser(r)
-	m.addEvent(Event{Level: "info", Instance: name, InstID: id, Customer: customer, Text: "Instance removed", User: u.Name, UserID: u.ID, IP: clientIP(r)})
+	m.addEvent(Event{Level: "info", Instance: name, InstID: id, Customer: customer, Text: "Home removed", User: u.Name, UserID: u.ID, IP: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1013,7 +1140,7 @@ func (m *Manager) apiRefresh(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	v, ok := m.viewFor(u.ID, id)
 	if !ok {
-		writeErr(w, http.StatusNotFound, "unknown instance")
+		writeErr(w, http.StatusNotFound, "unknown home")
 		return
 	}
 	if u.Role == roleCustomer {
@@ -1092,7 +1219,12 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	moved := address != in.URL && c.BaseURL != in.URL
-	m.store.View(func(d *Data) { err = mayReconnect(d, currentUser(r).ID, d.instance(in.ID), moved) })
+	m.store.View(func(d *Data) {
+		err = mayReconnect(d, currentUser(r).ID, d.instance(in.ID), moved)
+		if u := d.userByID(currentUser(r).ID); err == nil && moved && d.limits().DirectPerCustomer == 0 && u.Role != "admin" {
+			err = errDirectAdminOnly
+		}
+	})
 	if err != nil {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
@@ -1116,7 +1248,7 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 	if err := m.store.Update(func(d *Data) error {
 		x := d.instance(in.ID)
 		if x == nil {
-			return errors.New("unknown instance")
+			return errors.New("unknown home")
 		}
 		if x.URL != in.URL {
 			return errMoved

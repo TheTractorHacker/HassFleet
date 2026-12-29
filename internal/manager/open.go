@@ -112,7 +112,7 @@ func (m *Manager) newOpener() *opener {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			var why openError
 			if !errors.As(err, &why) {
-				why = "the connection to the instance was lost"
+				why = "the connection to the home was lost"
 				// Sent and not refused, only not answered: the browser gave up
 				// or the link broke. Home Assistant may well have had it.
 				if r.Context().Value(openKey).(*openRequest).sent.Load() {
@@ -123,7 +123,7 @@ func (m *Manager) newOpener() *opener {
 			if r.Context().Value(openCustomerKey) != nil && why != errOpenOffline {
 				why = "the home did not answer. Your IT team can look into it"
 			}
-			openRefuse(w, r, http.StatusBadGateway, "Home Assistant cannot be opened", sentence(string(why)))
+			m.openRefuse(w, r, http.StatusBadGateway, "Home Assistant cannot be opened", sentence(string(why)))
 		},
 	}
 	return o
@@ -145,7 +145,7 @@ type openError string
 
 func (e openError) Error() string { return string(e) }
 
-const errOpenOffline openError = "the instance is offline"
+const errOpenOffline openError = "the home is offline"
 
 func sentence(s string) string {
 	if s == "" {
@@ -383,7 +383,7 @@ func (m *Manager) mayOpen(userID, instID string) error {
 		}
 	})
 	if !allowed {
-		return openError("you may not open this instance")
+		return openError("you may not open this home")
 	}
 	if in.Mode == "direct" || !in.OpenOn {
 		return openError("opening " + in.Name + " through HassFleet is switched off")
@@ -516,17 +516,17 @@ func (m *Manager) serveOpen(w http.ResponseWriter, r *http.Request, name string)
 		return
 	}
 	if !fromOwnPage(r) {
-		openRefuse(w, r, http.StatusForbidden, "Not allowed", "Another website asked for this.")
+		m.openRefuse(w, r, http.StatusForbidden, "Not allowed", "Another website asked for this.")
 		return
 	}
 	s := m.openSessionFor(r, name)
 	if s == nil {
-		openRefuse(w, r, http.StatusForbidden, "Open it from HassFleet", "Go to the instance in HassFleet and choose Open. You are asked to do that again when you log out of HassFleet, after 30 minutes without use and after 12 hours.")
+		m.openRefuse(w, r, http.StatusForbidden, "Open it from HassFleet", "Go to the home in HassFleet and choose Open. You are asked to do that again when you log out of HassFleet, after 30 minutes without use and after 12 hours.")
 		return
 	}
 	if err := m.mayOpen(s.user, s.inst); err != nil {
 		m.closeOpen(func(x *openSession) bool { return x == s })
-		openRefuse(w, r, http.StatusForbidden, "Home Assistant cannot be opened", sentence(err.Error()))
+		m.openRefuse(w, r, http.StatusForbidden, "Home Assistant cannot be opened", sentence(err.Error()))
 		return
 	}
 	o := m.opener
@@ -609,21 +609,21 @@ func (m *Manager) serveOpenOwn(w http.ResponseWriter, r *http.Request, name stri
 	switch strings.TrimPrefix(r.URL.Path, openPath) {
 	case "test":
 		if !secure {
-			openPage(w, http.StatusOK, "Almost there", needHTTPS, "")
+			m.openPage(w, http.StatusOK, "Almost there", needHTTPS, "")
 			return
 		}
 		how := " over HTTPS"
 		if !secureRequest(r) {
 			how = "" // on this machine
 		}
-		openPage(w, http.StatusOK, "It works", "Names below "+strings.TrimPrefix(hostOnly(r.Host), name+".")+" reach HassFleet"+how+". You can close this page.", "")
+		m.openPage(w, http.StatusOK, "It works", "Names below "+strings.TrimPrefix(hostOnly(r.Host), name+".")+" reach HassFleet"+how+". You can close this page.", "")
 	case "enter":
 		if r.Method != http.MethodPost {
 			if !secure {
-				openPage(w, http.StatusForbidden, "HTTPS is needed", needHTTPS, "")
+				m.openPage(w, http.StatusForbidden, "HTTPS is needed", needHTTPS, "")
 				return
 			}
-			openPage(w, http.StatusOK, "Opening Home Assistant…", "", enterScript)
+			m.openPage(w, http.StatusOK, "Opening Home Assistant…", "", enterScript)
 			return
 		}
 		m.enter(w, r, name, secure)
@@ -638,12 +638,12 @@ const enterScript = `const t=location.hash.slice(1);history.replaceState(null,""
 const say=(h,p)=>{document.querySelector("h1").textContent=h;document.querySelector("p").textContent=p};
 fetch("/.hassfleet/enter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ticket:t})})
 .then(async r=>{if(r.ok)location.replace("/");else say("Home Assistant cannot be opened",(await r.json()).error)})
-.catch(()=>say("Home Assistant cannot be opened","HassFleet did not answer. Try again."));`
+.catch(()=>say("Home Assistant cannot be opened","The server did not answer. Try again."));`
 
 func (m *Manager) enter(w http.ResponseWriter, r *http.Request, name string, secure bool) {
 	origin, err := url.Parse(r.Header.Get("Origin"))
 	if err != nil || origin.Host != r.Host || !secure || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		writeErr(w, http.StatusForbidden, "This request did not come from HassFleet.")
+		writeErr(w, http.StatusForbidden, "This request did not come from "+m.brandName()+".")
 		return
 	}
 	var req struct {
@@ -665,11 +665,11 @@ func (m *Manager) enter(w http.ResponseWriter, r *http.Request, name string, sec
 		}
 	})
 	if !ok || time.Now().After(t.expires) || in.OpenName != name || name == "" {
-		writeErr(w, http.StatusForbidden, "This link was used or is too old. Choose Open in HassFleet again.")
+		writeErr(w, http.StatusForbidden, "This link was used or is too old. Choose Open in "+m.brandName()+" again.")
 		return
 	}
 	if err := m.mayOpen(t.user, t.inst); err != nil {
-		writeErr(w, http.StatusForbidden, sentence(err.Error()))
+		writeErr(w, http.StatusForbidden, m.theBrand().words(sentence(err.Error())))
 		return
 	}
 	had := m.openSessionFor(r, name)
@@ -687,7 +687,7 @@ func (m *Manager) enter(w http.ResponseWriter, r *http.Request, name string, sec
 	}
 	o.mu.Unlock()
 	if !live {
-		writeErr(w, http.StatusForbidden, "You are no longer logged in to HassFleet. Log in and choose Open again.")
+		writeErr(w, http.StatusForbidden, "You are no longer logged in to "+m.brandName()+". Log in and choose Open again.")
 		return
 	}
 	if !same {
@@ -705,22 +705,25 @@ func (m *Manager) enter(w http.ResponseWriter, r *http.Request, name string, sec
 // openRefuse tells why a request is not passed on. Home Assistant's pages
 // must not take it for an answer about their own login (401 or 403), or they
 // would throw that login away.
-func openRefuse(w http.ResponseWriter, r *http.Request, code int, title, text string) {
+func (m *Manager) openRefuse(w http.ResponseWriter, r *http.Request, code int, title, text string) {
 	if r.Method == http.MethodGet && r.Header.Get("Upgrade") == "" && strings.Contains(r.Header.Get("Accept"), "text/html") {
-		openPage(w, code, title, text, "")
+		m.openPage(w, code, title, text, "")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	http.Error(w, text, http.StatusServiceUnavailable)
+	http.Error(w, m.theBrand().words(text), http.StatusServiceUnavailable)
 }
 
 var openPageHTML = template.Must(template.New("open").Parse(`<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark"><title>{{.Title}} · HassFleet</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark"><title>{{.Title}} · {{.Brand}}</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 Roboto,system-ui,sans-serif;background:Canvas;color:CanvasText}main{max-width:460px;padding:24px;text-align:center}h1{font-size:24px;font-weight:400;margin:0 0 8px}p{margin:0;opacity:.75}</style></head>
 <body><main><h1>{{.Title}}</h1><p>{{.Text}}</p></main>{{if .Script}}<script nonce="{{.Nonce}}">{{.Script}}</script>{{end}}</body></html>
 `))
 
-func openPage(w http.ResponseWriter, code int, title, text, script string) {
+// openPage writes a small page of HassFleet's own, under the install's name.
+func (m *Manager) openPage(w http.ResponseWriter, code int, title, text, script string) {
+	b := m.theBrand()
+	title, text = b.words(title), b.words(text)
 	nonce := randomToken(12)
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
@@ -731,9 +734,9 @@ func openPage(w http.ResponseWriter, code int, title, text, script string) {
 	h.Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(code)
 	_ = openPageHTML.Execute(w, struct {
-		Title, Text, Nonce string
-		Script             template.JS
-	}{title, text, nonce, template.JS(script)}) //nolint:gosec // our own constant
+		Title, Text, Nonce, Brand string
+		Script                    template.JS
+	}{title, text, nonce, b.name(), template.JS(script)}) //nolint:gosec // our own constant
 }
 
 // ---- API on the dashboard ---------------------------------------------------------------
@@ -823,11 +826,11 @@ func (m *Manager) apiOpenSwitch(w http.ResponseWriter, r *http.Request) {
 	err := m.store.Update(func(d *Data) error {
 		p := d.instance(in.ID)
 		if p == nil {
-			return errors.New("unknown instance")
+			return errors.New("unknown home")
 		}
 		if req.On {
 			if p.Mode == "direct" {
-				return errors.New("this only works for instances with a connector")
+				return errors.New("this only works for homes with a connector")
 			}
 			if d.OpenDomain == "" {
 				return errors.New("an admin must first set the domain under Settings › Connectors")

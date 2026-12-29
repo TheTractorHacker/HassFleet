@@ -85,7 +85,7 @@ func weeklyManager(t *testing.T, now time.Time) *Manager {
 func TestWeeklySummary(t *testing.T) {
 	now := time.Date(2026, 12, 20, 18, 0, 0, 0, time.Local) // a Sunday
 	s := weeklyManager(t, now).weekly(now)
-	if s.Title != "Your week: 3 things need you" || s.Period != "14 to 20 December · 2 instances" {
+	if s.Title != "Your week: 3 things need you" || s.Period != "14 to 20 December · 2 homes" {
 		t.Fatalf("%s / %s", s.Title, s.Period)
 	}
 	want := []weekItem{
@@ -113,8 +113,8 @@ func TestWeeklySummary(t *testing.T) {
 	if !strings.Contains(s.short(), "• Oma: offline. HassFleet cannot reach it") || !strings.Contains(s.text(), "Open HassFleet: https://fleet.example.com") {
 		t.Error(s.short(), s.text())
 	}
-	good := weekSummary{Period: "14 to 20 December · 1 instance", Up: 10, Done: 2}
-	if good.short() != "14 to 20 December · 1 instance, 100% online, 2 updates done" {
+	good := weekSummary{Period: "14 to 20 December · 1 home", Up: 10, Done: 2}
+	if good.short() != "14 to 20 December · 1 home, 100% online, 2 updates done" {
 		t.Error(good.short())
 	}
 }

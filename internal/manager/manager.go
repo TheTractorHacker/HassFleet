@@ -308,6 +308,9 @@ type Manager struct {
 	history       *history
 	opener        *opener
 
+	brand   atomic.Pointer[brandState] // the MSP's name, logo and colour, see brand.go
+	brandMu sync.Mutex                 // held while brand.json is changed
+
 	started     time.Time
 	lastSample  time.Time // when online time was last counted; watchOffline only
 	weeklyTried time.Time // when sending the weekly summary was last tried; watchOffline only
@@ -316,6 +319,9 @@ type Manager struct {
 	live   map[string]*live
 	events []Event
 	copies map[string][]Copy // backup copies per instance, newest first
+	// reserved is the size of the copies that are being made of an instance.
+	reserved map[string]int64
+	budgets  map[string]*eventBudget // see takeEvent
 
 	eventsMu  sync.Mutex   // held while events.json is written; taken before mu
 	strangers pendingConns // connections to the control port not signed in yet
@@ -352,10 +358,11 @@ func New(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{cfg: cfg, proxies: proxies, proxyProtocol: proxyProtocol, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(), bcrypting: bcryptSlots(),
+	m := &Manager{cfg: cfg, proxies: proxies, proxyProtocol: proxyProtocol, store: st, live: map[string]*live{}, reserved: map[string]int64{}, budgets: map[string]*eventBudget{}, sessions: newSessions(), started: time.Now(), bcrypting: bcryptSlots(),
 		history: openHistory(filepath.Join(cfg.DataDir, fileHistory))}
 	m.opener = m.newOpener()
 	m.identity.Store(&identity{cert, fp})
+	m.brand.Store(newBrandState(loadBrand(cfg.DataDir)))
 	if len(proxies) > 0 {
 		log.Printf("trusting X-Forwarded-For from %v", proxies)
 	}
@@ -407,16 +414,84 @@ func (m *Manager) addEvent(e Event) {
 		}
 	})
 	cleanEvent(&e)
+	m.mu.Lock()
+	// What happens by itself on an instance follows from what it says.
+	if e.User == "" && e.InstID != "" && !e.Unauth {
+		ok, tell := m.takeEvent(e)
+		if !ok {
+			if !tell {
+				m.mu.Unlock()
+				return
+			}
+			e.Level, e.Text = "warning", textLeftOut
+			if shareOf(e.Kind) != "alerts" {
+				e.Kind = "" // only missed alerts are worth a notification
+			}
+		}
+	}
 	level, instance, text := e.Level, e.Instance, e.Text
 	if e.User != "" {
 		text += " (by " + e.User + ")"
 	}
-	m.mu.Lock()
 	m.events = trimEvents(append(m.events, e))
 	m.mu.Unlock()
 	m.saveEvents()
 	log.Printf("[%s] %s %s", level, instance, text)
 	m.queueNotify(e)
+}
+
+// Lines about an instance that nobody did come from what it says, and it could
+// send them without end. Each instance has a share of them: a number at once,
+// then one in a while. There are three such shares, so that noise of one sort,
+// such as failing integrations, does not use up another: alerts that it is
+// offline and about backups, what its status says otherwise, and the rest.
+var (
+	eventBurst = 60
+	eventEvery = 30 * time.Second
+)
+
+const (
+	textLeftOut  = "Too much is happening on this home: some lines and alerts are left out for now"
+	leftOutEvery = time.Hour // how often that is said
+)
+
+type eventBudget struct {
+	left     float64
+	at, told time.Time
+}
+
+// shareOf is which of an instance's shares a kind of event counts toward.
+func shareOf(kind string) string {
+	switch kind {
+	case kindOffline, kindBackup:
+		return "alerts"
+	case kindIntegration, kindUpdates, kindUpdateDone, kindHealth:
+		return "status"
+	}
+	return "other"
+}
+
+// takeEvent takes e out of the share of its instance. tell is true when e is
+// refused and that is worth a line. Call with m.mu held.
+func (m *Manager) takeEvent(e Event) (ok, tell bool) {
+	key := e.InstID + "/" + shareOf(e.Kind)
+	b := m.budgets[key]
+	if b == nil {
+		b = &eventBudget{left: float64(eventBurst), at: e.At}
+		m.budgets[key] = b
+	}
+	// The clock can be set back; that takes nothing away.
+	b.left = min(float64(eventBurst), b.left+float64(max(0, e.At.Sub(b.at)))/float64(eventEvery))
+	b.at = e.At
+	if b.left >= 1 {
+		b.left--
+		return true, false
+	}
+	if e.At.Sub(b.told) < leftOutEvery {
+		return false, false
+	}
+	b.told = e.At
+	return false, true
 }
 
 // writeEvents writes events.json; a variable so tests can slow it down.
@@ -641,7 +716,7 @@ func admit(d *Data, h proto.Hello) (proto.Welcome, string) {
 		// still connect this instance: rights, and which instance sends the
 		// notifications, can change before it is used.
 		if mayRepoint(d, d.userByID(in.CodeBy), in) != nil {
-			return refuse("whoever made this connection key may no longer connect this instance; make a new one", "")
+			return refuse("whoever made this connection key may no longer connect this home; make a new one", "")
 		}
 		w.Token = randomToken(32)
 		in.TokenHash, in.CodeHash, in.Enrolled = hashToken(w.Token), "", true
@@ -667,7 +742,7 @@ func (m *Manager) call(id string, req proto.Request, timeout time.Duration) (*pr
 	}
 	m.mu.Unlock()
 	if sess == nil {
-		return nil, errors.New("instance is offline")
+		return nil, errors.New("the home is offline")
 	}
 	stream, err := sess.Open()
 	if err != nil {
@@ -816,7 +891,7 @@ func (m *Manager) refresh(id string) {
 				events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "Updated: " + strings.Join(ok, ", "), Kind: kindUpdateDone})
 			}
 			if len(failed) > 0 {
-				events = append(events, Event{Level: "warning", Instance: in.Name, InstID: id, Text: "Not updated: " + strings.Join(failed, ", ") + ". Check the instance's logs.", Kind: kindUpdateDone})
+				events = append(events, Event{Level: "warning", Instance: in.Name, InstID: id, Text: "Not updated: " + strings.Join(failed, ", ") + ". Check the home's logs.", Kind: kindUpdateDone})
 			}
 		}
 	}
@@ -891,7 +966,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 		}
 	})
 	if !found {
-		return errors.New("unknown instance")
+		return errors.New("unknown home")
 	}
 	if len(entityIDs) == 0 {
 		return errors.New("select at least one update")
@@ -972,7 +1047,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 			l := m.getLive(id)
 			l.updating, l.updFrom, l.updChecks = time.Time{}, nil, 0
 			m.mu.Unlock()
-			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: id, Text: "No word on the update after 24 minutes; check the instance", Kind: kindUpdateDone})
+			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: id, Text: "No word on the update after 24 minutes; check the home", Kind: kindUpdateDone})
 		}
 	}()
 	return nil

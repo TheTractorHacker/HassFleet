@@ -1,6 +1,6 @@
 package manager
 
-// The weekly summary: what needs attention, and one line per instance. By
+// The weekly summary: what needs attention, and one line per home. By
 // e-mail it is a table, through Home Assistant a short message.
 
 import (
@@ -56,6 +56,11 @@ type weekSummary struct {
 	Up     int
 	Down   int
 	URL    string
+
+	// The install's name and colour, see brand.go. Custom is set when the mail
+	// shows the name or a logo above the title.
+	Brand, Button, ButtonText string
+	Custom, HasLogo, ShowName bool
 }
 
 // onlineText is the share of the time an instance was online. It is only
@@ -108,7 +113,13 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 	from := dayStart(now).AddDate(0, 0, -6)
 	var list []Instance
 	days := 7
-	s := weekSummary{}
+	brand := m.theBrand()
+	s := weekSummary{Brand: brand.name(), Button: stdMailBlue, ButtonText: "#ffffff"}
+	if primary, ok := brand.light["--primary"]; ok { // only with a main colour of its own
+		s.Button, s.ButtonText = primary, brand.light["--on-primary"]
+	}
+	s.Custom = brand.Name != "" || brand.logoHash != ""
+	s.HasLogo, s.ShowName = brand.logoHash != "", brand.logoHash == "" || !brand.HideName
 	m.store.View(func(d *Data) {
 		days = d.BackupDays
 		for _, in := range d.Instances {
@@ -144,7 +155,7 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 		row.Online = onlineText(up, down)
 		row.OnlineBad = !v.Online
 		if !v.Online {
-			detail := "HassFleet cannot reach it"
+			detail := s.Brand + " cannot reach it"
 			if !offline.IsZero() && now.Sub(offline) > time.Minute {
 				detail += ", for " + roughDuration(now.Sub(offline)) + " now"
 			} else if v.LastOK != nil {
@@ -193,7 +204,7 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 		}
 
 		if b := st.Backup; b.Available {
-			detail := fmt.Sprintf("HassFleet warns after %s", plural(days, "day", "days"))
+			detail := fmt.Sprintf("%s warns after %s", s.Brand, plural(days, "day", "days"))
 			if b.LastFailed != "" {
 				detail = "The last attempt failed: " + b.LastFailed
 			}
@@ -213,7 +224,7 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 		}
 		for _, c := range v.Copies {
 			if c.Problem != "" {
-				item("a backup copy is damaged", "The one of "+c.Date.In(now.Location()).Format("2 January")+": "+c.Problem)
+				item("a backup copy is damaged", "The one of "+c.Date.In(now.Location()).Format("2 January")+": "+brand.words(c.Problem))
 			}
 		}
 
@@ -253,7 +264,7 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 	if from.Month() == now.Month() {
 		start = from.Format("2")
 	}
-	s.Period = start + " to " + now.Format("2 January") + " · " + plural(len(s.Rows), "instance", "instances")
+	s.Period = start + " to " + now.Format("2 January") + " · " + plural(len(s.Rows), "home", "homes")
 	return s
 }
 
@@ -294,7 +305,7 @@ func (s weekSummary) text() string {
 		fmt.Fprintf(&b, "%s\n  Online: %s\n  Updates: %s\n  Backup: %s\n  Worth knowing: %s\n", r.Name, r.Online, r.Updates, r.Backup, notes)
 	}
 	if s.URL != "" {
-		b.WriteString("\nOpen HassFleet: " + s.URL + "\n")
+		b.WriteString("\nOpen " + s.Brand + ": " + s.URL + "\n")
 	}
 	return b.String()
 }
@@ -306,7 +317,8 @@ var weeklyHTML = template.Must(template.New("weekly").Parse(`<!DOCTYPE html>
 <body style="margin:0;padding:0;background:#fafafa">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#fafafa"><tr><td align="center" style="padding:16px 8px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:680px;background:#ffffff;border:1px solid #e0e0e0;border-radius:12px;font-family:Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:20px;color:#141414"><tr><td style="padding:24px">
-<div style="font-size:22px;line-height:28px">{{.Title}}</div>
+{{if .Custom}}<div style="padding-bottom:14px;font-size:16px;font-weight:bold">{{if .HasLogo}}<img src="cid:brandlogo" alt="{{.Brand}}" height="34" style="height:34px;max-width:180px;vertical-align:middle;margin-right:10px">{{end}}{{if .ShowName}}<span style="vertical-align:middle">{{.Brand}}</span>{{end}}</div>
+{{end}}<div style="font-size:22px;line-height:28px">{{.Title}}</div>
 <div style="color:#5e5e5e;padding:4px 0 16px">{{.Period}}</div>
 {{range .Items}}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:8px"><tr><td width="24" valign="middle" style="background:#fff0dc;border-radius:10px 0 0 10px;padding:12px 0 12px 14px"><div style="width:22px;height:22px;border-radius:11px;background:#b26a00;color:#ffffff;font-weight:bold;line-height:22px;text-align:center">!</div></td><td style="background:#fff0dc;border-radius:0 10px 10px 0;padding:12px 14px"><b style="font-weight:500">{{.Instance}}: {{.Title}}</b><br><span style="color:#5e5e5e">{{.Detail}}</span></td></tr></table>
 {{end}}<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:8px"><tr>{{range $i, $h := .Head}}<th align="left" style="font-weight:400;font-size:12px;color:#5e5e5e;padding:8px 8px 8px {{if $i}}0{{else}}4px{{end}};border-bottom:1px solid #e0e0e0">{{$h}}</th>{{end}}</tr>
@@ -318,9 +330,9 @@ var weeklyHTML = template.Must(template.New("weekly").Parse(`<!DOCTYPE html>
 <td valign="top" style="padding:10px 4px 10px 0;border-bottom:1px solid #e0e0e0">{{range $i, $n := .Notes}}{{if $i}}<br>{{end}}{{$n}}{{else}}<span style="color:#5e5e5e">Nothing</span>{{end}}</td>
 </tr>
 {{end}}</table>
-{{if .URL}}<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:20px"><tr><td style="background:#0277a8;border-radius:20px"><a href="{{.URL}}" style="display:inline-block;padding:10px 20px;color:#ffffff;text-decoration:none;font-weight:500">Open HassFleet</a></td></tr></table>
+{{if .URL}}<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:20px"><tr><td style="background:{{.ButtonColour}};border-radius:20px"><a href="{{.URL}}" style="display:inline-block;padding:10px 20px;color:{{.ButtonTextColour}};text-decoration:none;font-weight:500">Open {{.Brand}}</a></td></tr></table>
 {{end}}</td></tr></table>
-<div style="font-family:Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#5e5e5e;padding:12px 8px">Sent by HassFleet. Change this under Settings › Notifications.</div>
+<div style="font-family:Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#5e5e5e;padding:12px 8px">Sent by {{.Brand}}. Change this under Settings › Notifications.</div>
 </td></tr></table></body></html>
 `))
 
@@ -328,8 +340,9 @@ func (s weekSummary) html() string {
 	var b bytes.Buffer
 	err := weeklyHTML.Execute(&b, struct {
 		weekSummary
-		Head []string
-	}{s, []string{"Instance", "Online", "Updates", "Backup", "Worth knowing"}})
+		Head                           []string
+		ButtonColour, ButtonTextColour template.CSS // worked out by HassFleet
+	}{s, []string{"Home", "Online", "Updates", "Backup", "Worth knowing"}, template.CSS(s.Button), template.CSS(s.ButtonText)}) //nolint:gosec
 	if err != nil {
 		return ""
 	}
@@ -338,7 +351,11 @@ func (s weekSummary) html() string {
 
 func (m *Manager) sendWeekly(now time.Time) map[string]error {
 	s := m.weekly(now)
-	return m.sendMessage(message{title: s.Title, body: s.short(), mailText: s.text(), mailHTML: s.html()}, "")
+	msg := message{title: s.Title, body: s.short(), mailText: s.text(), mailHTML: s.html()}
+	if s.HasLogo {
+		msg.logo = m.theBrand().Logo
+	}
+	return m.sendMessage(msg, "")
 }
 
 // lastSlot is the latest moment at or before now that a summary was due.

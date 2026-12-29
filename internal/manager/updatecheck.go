@@ -32,7 +32,7 @@ const oldNotAdmin = "the app store was not reloaded: the token belongs to a user
 func (m *Manager) checkUpdates(id string) error {
 	in, _, ok := m.findInstance(id)
 	if !ok {
-		return errors.New("unknown instance")
+		return errors.New("unknown home")
 	}
 	if in.Mode == "direct" {
 		c, err := m.directClient(in)
@@ -146,7 +146,7 @@ func (m *Manager) skip(in Instance, entityIDs []string) error {
 	}
 	resp, err := m.call(in.ID, proto.Request{Op: proto.OpSkip, EntityIDs: entityIDs}, 40*time.Second)
 	if resp != nil && resp.Error == "operation not allowed" {
-		return errors.New("update the HassFleet Connector on this instance to 0.7.0 to skip updates from here")
+		return errors.New("update the HassFleet Connector on this home to 0.7.0 to skip updates from here")
 	}
 	return outside(err)
 }

@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.16.0
+
+Security fixes and limits, a tidier dashboard and your own branding. Older connectors keep working.
+
+- New **Settings › Branding** for admins: your own name, logo (PNG or JPEG), main colour (buttons and links), header colour (header bar and sign-in panel), highlight colour (badges, initials and selected marks), headline and welcome line of the sign-in page, and support contact, with a preview in light and dark and **Reset to default**. An empty header or highlight colour follows the main colour. A large picture is made smaller before it is sent. It is used when signing in, in setup, invite and reset pages, the header, the browser tab, e-mails, the weekly summary, and for authenticator apps and passkeys set up from then on. Text colours are worked out so that they stay readable; status colours never change. Customers see the support contact under **Need a hand?**. Each change is recorded as a security matter.
+- **The support contact is now also shown on the sign-in page**, to anyone who can reach the dashboard. **Show support contact on the sign-in page** (**Settings › Branding**) switches that off.
+- New sign-in screen: the brand on the left with a headline and a welcome line, the form on the right; on a phone a band with the logo and name, then the form. Setup, two-factor, invite and reset links and errors use the same layout.
+- A long name no longer pushes the account button onto a second line of the header on a wide screen.
+- Messages such as *Saved* are a line under the header (or under a dialog's title), so they no longer lie over buttons.
+- Branding is kept in `brand.json` in the data folder and goes into HassFleet's own backup. An older HassFleet ignores the file and leaves it there.
+- The connector app in Home Assistant, the About page and release notes keep the name HassFleet.
+- The manager image now holds the licence file and third-party notices, as the connector image did.
+
+- New colours: Home Assistant blue on a light grey (dark mode too), and a new icon to match. All colours are now set in one place.
+- Drop-down lists are HassFleet's own: they match the rest, work with the keyboard, fit a phone and open upwards when there is no room below. Checkboxes, radio buttons, number and file fields and search boxes match too.
+- Breadcrumbs sit right above the title; on a phone they are one link back. A home without a customer leads to **Without a customer**.
+- On a phone the pages are in a bar at the bottom, and a home's buttons are laid out in rows, with **Check now** in the ⋮ menu. **Home Assistant address** and **Remove home** in the Connection card are in a ⋮ menu there.
+- The ⋮ menu has one **Open Home Assistant** (through HassFleet when it can), and **Open at its own address** when both work.
+- When HassFleet cannot be reached, a bar says so and since when the data on screen is; a list that did not load is no longer shown as empty.
+- Dialogs keep the keyboard, hold the page behind still, close when you go to another page, and Enter sends them. A wrong password or code is shown in the dialog, without losing what you filled in.
+- Fixes: the **with updates** number on the Overview now matches the Updates page and the number in the menu; no more card inside a card on Updates and Repairs; updates of an offline home say why they cannot be installed; a home that has not connected yet shows only how to connect it; one way of writing dates; page titles no longer move sideways between pages; setup keeps what you typed when the address is refused; and more small things.
+- HassFleet's messages and activity lines now say **home** where they said instance. Lines recorded before stay as they were.
+- The backup copies HassFleet holds of a home are listed, and can be downloaded, also while nothing is known of the home itself (offline since HassFleet started). The Backups card was empty then.
+
+- Downloading a backup copy, and removing an instance that has backup copies or trends, now asks you to confirm it's you: password and code, a passkey, or for a single sign-on account signing in at the provider again. It counts for 5 minutes, for that session.
+- New limits. Copies of one instance take at most 100 GB and those of one customer's instances together 500 GB (**Settings › Backups**); a copy that would go over is not made, and copies that are there stay. Staff who are not admins can add at most 100 instances per customer, 25 of them direct connections (**Settings › Connectors**).
+- New option **Only keep encrypted copies** (**Settings › Backups**), off by default. Copies that are there stay.
+- When more copies are there than HassFleet keeps, one that a newer copy made within 20 hours replaces goes first, so many backups in a row do not push out those of the days before.
+- A crafted backup could make HassFleet run out of memory, at every start again, or keep it busy for a long time. The check now reads a limited number of files and listed parts and names at most 10 missing ones. A check that HassFleet did not survive three times is not tried again.
+- What an instance sends is refused when it holds far more items than a real one.
+- What happens by itself on one instance is recorded at most 60 lines at once and then one every 30 seconds (counted apart for offline and backup alerts, for status changes and for the rest), and Activity says when lines are left out. One notification holds at most 20 alerts of one instance and counts the others.
+
 ## 0.15.0
 
 Customer accounts, single sign-on, a new dashboard and security fixes. Older connectors keep working.

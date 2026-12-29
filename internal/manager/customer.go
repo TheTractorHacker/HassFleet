@@ -289,8 +289,11 @@ func customerHistory(s series, in Instance) series {
 var customerLines = []struct{ start, show string }{
 	{start: "Connector connected from ", show: "Connector connected"},
 	{start: "Connector disconnected"},
-	{start: "Instance added"},
+	{start: "Home added"},
+	{start: "Home removed"},
+	{start: "Instance added"}, // as the log was written before
 	{start: "Instance removed"},
+	{start: textLeftOut},
 	{start: "Checked for updates"},
 	{start: "Skipped "},
 	{start: "Opening through HassFleet switched "},
@@ -412,7 +415,7 @@ func (m *Manager) customerEvents(userID string) []Event {
 			continue
 		}
 		// Built anew, so that nothing else of the line goes along.
-		c := Event{At: e.At, Level: e.Level, Instance: e.Instance, InstID: e.InstID, Text: text, Kind: e.Kind}
+		c := Event{At: e.At, Level: e.Level, Instance: e.Instance, InstID: e.InstID, Text: m.theBrand().line(text), Kind: e.Kind}
 		if e.User != "" {
 			c.User = itTeam
 			if people[e.UserID] {

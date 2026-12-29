@@ -67,6 +67,7 @@ func TestBackupNowWithCopy(t *testing.T) {
 	if v.BackingUp != nil || len(v.Copies) != 1 || v.Copies[0].ID != "new3" || v.Copies[0].Size != int64(len(hatest.BackupContent("new3"))) || v.Copies[0].Problem != "" || v.Copies[0].CheckedAt.IsZero() || !v.CopiesAllowed {
 		t.Fatalf("after: %+v %+v", v.BackingUp, v.Copies)
 	}
+	unlockSession(m, api.cookie)
 	code, body := api.get("/api/instances/" + id + "/copies/new3")
 	if code != 200 || !bytes.Equal(body, hatest.BackupContent("new3")) {
 		t.Fatalf("download: %d, %d bytes", code, len(body))
@@ -81,6 +82,7 @@ func TestBackupNowWithCopy(t *testing.T) {
 		t.Fatal("copies not found on disk")
 	}
 	// Removing the instance removes its copies.
+	unlockSession(m, api.cookie)
 	if code, _ := api.send("DELETE", "/api/instances/"+id, ""); code != 200 {
 		t.Fatal("remove failed")
 	}

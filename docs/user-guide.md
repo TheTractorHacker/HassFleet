@@ -2,7 +2,7 @@
 
 This guide is for you if you were invited to a HassFleet dashboard. HassFleet
 shows one or more Home Assistant systems on one screen. Each one is called an
-**instance**. This guide applies to HassFleet 0.15.0.
+**instance**. This guide applies to HassFleet 0.16.0.
 
 The screenshots show demo data.
 
@@ -87,6 +87,10 @@ shown there if you can manage it.
 | Switch on **Copy every new backup to HassFleet**, and download copies | no | no | yes |
 | Open through HassFleet | no | no | yes |
 
+Before you download a copy, or remove an instance that has copies or trends,
+HassFleet asks you to confirm it is you: your password and a code, a passkey,
+or with single sign-on a new sign-in at the provider.
+
 With Manage on a whole **customer**, you can also add instances to that customer.
 Admins can do everything, including inviting people and changing settings.
 
@@ -135,6 +139,7 @@ The **Status** column says:
 
 HassFleet checks on its own. To check right away, click **Check now** on the
 instance, or the **Check all instances now** button at the top (needs Update).
+On a phone, **Check now** on an instance's own page is in its ⋮ menu.
 
 ## Install updates
 

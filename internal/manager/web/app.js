@@ -63,6 +63,21 @@ const app = () => document.getElementById("app");
 
 const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
+// ---- the install's name and mark ---------------------------------------------
+// The MSP's own (Settings › Branding), or HassFleet. The page is served with
+// that name as its title, for before the state is read.
+const PAGE_NAME = document.title || "HassFleet";
+const brand = () => (S.me && S.me.brand) || {};
+const brandName = () => brand().name || PAGE_NAME;
+const brandHtml = () => esc(brandName()); // the name is typed text: never into HTML without this
+// named puts the name into a sentence written with "HassFleet"; namedHtml does
+// so in HTML. The connector and its option keep their names, which is what they
+// are called in Home Assistant.
+const PRODUCT = /(Allow opening from )?HassFleet( Connector)?/g;
+const withName = (s, name) => String(s ?? "").replace(PRODUCT, (all, option, connector) => option || connector ? all : name);
+const named = (s) => withName(s, brandName());
+const namedHtml = (s) => withName(s, brandHtml());
+
 async function api(method, path, body, poll = false) {
   const opts = { method, headers: { "X-HassFleet": "1" }, credentials: "same-origin" };
   if (poll) opts.headers["X-HassFleet-Poll"] = "1";
@@ -70,17 +85,22 @@ async function api(method, path, body, poll = false) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opts);
+  let res;
+  try { res = await fetch(path, opts); } catch (_) { throw unreachable(); }
   let data = null;
   try { data = await res.json(); } catch (_) { /* empty */ }
   if (!res.ok) {
+    // An error without HassFleet's words comes from something in between.
+    if (res.status >= 500 && !(data && data.error)) throw unreachable();
     if (res.status === 401 && S.me && S.me.logged_in && !path.startsWith("/api/login")) {
+      setDown(false);
       S.me.logged_in = false;
       closeDialog(); // also stops what a dialog keeps asking for
       render();
     }
-    const msg = (data && data.error) || `Request failed (${res.status})`;
+    const msg = named((data && data.error) || `Request failed (${res.status})`);
     const err = new Error(sentence(msg));
+    if (res.status === 403 && data && data.confirm) err.confirm = true; // see confirmItsYou
     // Accounts without a password confirm a sensitive step at the provider.
     if (res.status === 403 && data && data.sso_confirm) { confirmWithSSO(data.sso_confirm); err.message = "Confirm it's you first"; }
     throw err;
@@ -88,14 +108,44 @@ async function api(method, path, body, poll = false) {
   return data;
 }
 
+// While HassFleet cannot be reached, the pages keep what was read before and a
+// bar under the header says from when that is.
+function setDown(down) { S.down = down; showDown(); }
+function showDown() {
+  const bar = $("#down");
+  if (!bar) return;
+  const text = S.down ? `Cannot reach ${brandName()}.${S.loadedAt ? ` Showing data from ${hm(S.loadedAt)}.` : ""} Retrying.` : "";
+  if (bar.textContent !== text) bar.textContent = text;
+  bar.hidden = !S.down;
+}
+function unreachable() {
+  setDown(true);
+  const err = new Error(`Cannot reach ${brandName()}`);
+  err.unreachable = true;
+  return err;
+}
+const loading = () => S.down ? `Could not load this. ${brandHtml()} tries again by itself.` : "Loading…";
+
+// A message is a line of its own under the header, a dialog's title or above a
+// sign-in form, so that it never lies over a button.
+let toastLine = null;
 function toast(msg) {
-  document.querySelectorAll(".toast").forEach((t) => t.remove());
+  if (toastLine) toastLine.remove();
   const t = document.createElement("div");
   t.className = "toast";
   t.setAttribute("role", "status");
   t.textContent = msg;
-  document.body.appendChild(t);
-  setTimeout(() => t.remove(), Math.min(12000, Math.max(4000, msg.length * 60)));
+  toastLine = t;
+  placeToast();
+  setTimeout(() => { t.remove(); if (toastLine === t) toastLine = null; }, Math.min(12000, Math.max(4000, msg.length * 60)));
+}
+// placeToast keeps the message in sight when what held it is drawn anew.
+function placeToast() {
+  if (!toastLine) return;
+  const box = $(".signin-box");
+  const host = $("#dialog .dh") || $(".appbar") || box || document.body;
+  if (toastLine.parentNode === host) return;
+  if (host === box) host.prepend(toastLine); else host.append(toastLine);
 }
 
 // dayText is a day in a sentence: "today", "3 days ago".
@@ -105,19 +155,33 @@ function dayText(iso) {
   return days <= 0 ? "today" : days === 1 ? "yesterday" : `${days} days ago`;
 }
 
+// Dates are written one way everywhere, without seconds. whenText is the same
+// inside a sentence.
+const hm = (t) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+// dateText is a day: "27 Dec", with the year when it is not this one.
+function dateText(t, year) {
+  const d = new Date(t);
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", ...(year || d.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}) });
+}
+const fullText = (t) => `${dateText(t, true)}, ${hm(t)}`;
+// stamp is a moment in a list: "Today 05:25", "Yesterday 08:22", "27 Dec, 12:19".
+function stamp(t) {
+  const d = new Date(t), today = new Date();
+  const y = new Date(today); y.setDate(today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return `Today ${hm(d)}`;
+  if (d.toDateString() === y.toDateString()) return `Yesterday ${hm(d)}`;
+  return `${dateText(d)}, ${hm(d)}`;
+}
+// ago is how long ago something happened, for a value that stands by itself.
 function ago(iso) {
   if (!iso) return "";
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
-  if (s < 60) return "just now";
+  if (s < 60) return "Just now";
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  const d = new Date(iso);
-  const today = new Date();
-  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  if (d.toDateString() === today.toDateString()) return `Today ${hm}`;
-  const y = new Date(today); y.setDate(today.getDate() - 1);
-  if (d.toDateString() === y.toDateString()) return `Yesterday ${hm}`;
+  const text = stamp(iso);
+  if (/^(Today|Yesterday)/.test(text)) return text;
   const days = Math.floor(s / 86400);
-  return days < 30 ? `${days} days ago` : d.toLocaleDateString();
+  return days < 30 ? `${days} days ago` : dateText(iso);
 }
 
 // navigator.clipboard only exists on HTTPS and localhost; HassFleet is often
@@ -152,6 +216,37 @@ function setTheme(t) {
   try { if (t === "auto") localStorage.removeItem("hf-theme"); else localStorage.setItem("hf-theme", t); } catch (_) { /* not saved */ }
   if (t === "auto") document.documentElement.removeAttribute("data-theme");
   else document.documentElement.setAttribute("data-theme", t);
+  themeColor();
+}
+// The browser's own bar takes the header's colour, whatever the theme or accent.
+function themeColor() {
+  const meta = document.querySelector("meta[name=theme-color]");
+  const head = getComputedStyle(document.documentElement).getPropertyValue("--head").trim();
+  if (meta && head) meta.content = head;
+}
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", themeColor);
+
+// The mark is drawn here so that it takes the accent's colours. An uploaded
+// logo takes its place, with or without the name beside it.
+const MARK = `<svg class="logo" viewBox="0 0 34 34" aria-hidden="true" focusable="false"><rect width="34" height="34" rx="10"/><path d="M7 19l6-5 6 5v8H7z"/><path d="M17 13.5l5-4.5 6 5v13h-7v-8.5z"/></svg>`;
+const logo = () => brand().logo ? `<img class="logo own" src="${esc(brand().logo)}" alt="${brand().show_name ? "" : brandHtml()}">` : MARK;
+const brandMark = () => `${logo()}${brand().logo && !brand().show_name ? "" : `<span class="brandname">${brandHtml()}</span>`}`;
+const fileName = (name) => name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "hassfleet";
+
+// applyBrand puts the name, icon and colours of the state on the page.
+function applyBrand() {
+  const b = brand();
+  document.title = brandName();
+  const icon = document.querySelector("link[rel=icon]");
+  if (icon && b.icon && icon.getAttribute("href") !== b.icon) {
+    icon.type = b.logo ? "image/png" : "image/svg+xml";
+    icon.href = b.icon;
+  }
+  const css = $("#brand-css"), href = `brand.css?v=${b.rev || ""}`;
+  if (css && css.getAttribute("href") !== href) {
+    css.onload = themeColor;
+    css.href = href;
+  }
 }
 
 function isLoopback(addr) {
@@ -175,6 +270,10 @@ const S = {
   groups: [],          // the customers
   users: null,
   settings: null,
+  down: false,         // HassFleet did not answer the last time
+  loadedAt: null,      // when the homes were last read
+  eventsFailed: false, // what happened could not be read
+  shownHash: "",       // the page last drawn
 };
 
 const MODE_LABEL = { app: "Connector app", docker: "Docker connector", direct: "Direct" };
@@ -214,43 +313,44 @@ function autoURL(i) { return haURL({ ...i, open_url: "" }); }
 async function addressDialog(i) {
   const auto = autoURL(i);
   const d = openDialog("Home Assistant address", `
-    <p class="muted" style="margin-top:0">The address you use to open ${esc(i.name)} in a browser. HassFleet uses it for <b>Open Home Assistant</b> and the links in Repairs.</p>
+    <form id="oa-form" novalidate><p class="muted" style="margin-top:0">The address you use to open ${esc(i.name)} in a browser. ${brandHtml()} uses it for <b>Open Home Assistant</b> and the links in Repairs.</p>
     <div class="field"><label for="oa">Address</label><input id="oa" type="url" maxlength="300" placeholder="${esc(auto || "https://….ui.nabu.casa or http://192.168.1.10:8123")}" value="${esc(i.open_url || "")}"></div>
-    <p class="muted">${auto ? `Leave it empty to use <span class="mono">${esc(auto)}</span>, which Home Assistant reports.` : "Home Assistant does not report an address. Set one under Settings › System › Network there, or enter it here."}</p>`,
-    `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1">Save</button>`);
+    <p class="muted">${auto ? `Leave it empty to use <span class="mono">${esc(auto)}</span>, which Home Assistant reports.` : "Home Assistant does not report an address. Set one under Settings › System › Network there, or enter it here."}</p></form>`,
+    `<button class="btn plain" type="button" data-r="0">Cancel</button><button class="btn filled" type="submit" form="oa-form">Save</button>`);
   $("#oa").focus();
-  d.el.addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-r],[data-close]");
-    if (!b) return;
-    if (b.dataset.r !== "1") return closeDialog();
+  d.el.addEventListener("click", (e) => { if (e.target.closest("[data-r]")) closeDialog(); });
+  $("#oa-form").onsubmit = async (e) => {
+    e.preventDefault();
     try {
       await api("PATCH", `/api/instances/${i.id}`, { open_url: $("#oa").value.trim() });
-      closeDialog(); toast("Address saved"); refreshAll();
+      if (d.el.isConnected) closeDialog();
+      toast("Address saved"); refreshAll();
     } catch (err) { toast(err.message); }
-  });
+  };
 }
 // tokenDialog replaces the access token of a direct instance, and its address.
 async function tokenDialog(i) {
   const d = openDialog("Address and token", `
-    <p class="muted" style="margin-top:0">HassFleet connects to ${esc(i.name)} with a long-lived access token. Use one of an <b>administrator</b>: Home Assistant only shows repairs and logs to an administrator.</p>
+    <form id="tk-form" novalidate><p class="muted" style="margin-top:0">${brandHtml()} connects to ${esc(i.name)} with a long-lived access token. Use one of an <b>administrator</b>: Home Assistant only shows repairs and logs to an administrator.</p>
     <ol class="steps"><li><div>Log in to that Home Assistant as an administrator.</div></li>
       <li><div>Open your profile › <b>Security</b> › <b>Long-lived access tokens</b> and create a token.</div></li>
-      <li><div>Paste it below. HassFleet checks it before saving it, and you can delete the old token in Home Assistant afterwards.</div></li></ol>
+      <li><div>Paste it below. ${brandHtml()} checks it before saving it, and you can delete the old token in Home Assistant afterwards.</div></li></ol>
     <div class="field"><label for="tu">Address</label><input id="tu" type="url" value="${esc(i.url || "")}" spellcheck="false" autocomplete="off"><span class="hint">Change it when Home Assistant moved or the address redirects. A change needs a token too.</span></div>
-    <div class="field"><label for="tk">New long-lived access token</label><textarea id="tk" spellcheck="false" autocomplete="off"></textarea><span class="hint">Stored encrypted.</span></div>`,
-    `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1">Save</button>`);
+    <div class="field"><label for="tk">New long-lived access token</label><textarea id="tk" spellcheck="false" autocomplete="off"></textarea><span class="hint">Stored encrypted.</span></div></form>`,
+    `<button class="btn plain" type="button" data-r="0">Cancel</button><button class="btn filled" type="submit" form="tk-form">Save</button>`);
   $("#tk").focus();
-  d.el.addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-r],[data-close]");
-    if (!b) return;
-    if (b.dataset.r !== "1") return closeDialog();
+  d.el.addEventListener("click", (e) => { if (e.target.closest("[data-r]")) closeDialog(); });
+  $("#tk-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const b = d.actions.querySelector("[type=submit]");
     b.disabled = true; b.textContent = "Checking…";
     try {
       const url = $("#tu").value.trim();
       await api("PUT", `/api/instances/${i.id}/token`, { token: $("#tk").value.trim(), url: url === i.url ? "" : url, was: i.url });
-      closeDialog(); toast("Saved. HassFleet now connects with it."); refreshAll();
+      if (d.el.isConnected) closeDialog();
+      toast(named("Saved. HassFleet now connects with it.")); refreshAll();
     } catch (err) { toast(err.message); b.disabled = false; b.textContent = "Save"; }
-  });
+  };
 }
 
 // ---- restart ------------------------------------------------------------------------
@@ -290,7 +390,7 @@ function restartDialog(list) {
 
 function restartConfirm(i, kind) {
   const r = RESTART[kind];
-  const d = openDialog(`${esc(r.ok)} ${esc(i.name)}?`, `<p style="margin-top:0">${r.confirm}</p>${i.copying ? `<p class="warn-text">${COPY_CUT}</p>` : ""}`,
+  const d = openDialog(`${esc(r.ok)} ${esc(i.name)}?`, `<p style="margin-top:0">${namedHtml(r.confirm)}</p>${i.copying ? `<p class="warn-text">${namedHtml(COPY_CUT)}</p>` : ""}`,
     `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1">${esc(r.ok)}</button>`);
   d.el.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-r],[data-close]");
@@ -299,7 +399,7 @@ function restartConfirm(i, kind) {
     b.disabled = true; b.textContent = kind === "host" ? "Checking…" : "Asking…";
     try {
       await api("POST", `/api/instances/${i.id}/restart`, { kind });
-      closeDialog(); toast(`${RESTARTING[kind]} on ${i.name}. HassFleet tells you when it is back.`); refreshAll();
+      closeDialog(); toast(`${RESTARTING[kind]} on ${i.name}. ${brandName()} tells you when it is back.`); refreshAll();
     } catch (err) { closeDialog(); toast(err.message); }
   });
 }
@@ -309,8 +409,8 @@ function restartPick(list, kind) {
   const ok = (i) => canRestartNow(i) && (kind !== "host" || canReboot(i));
   const why = (i) => !i.online ? "offline" : i.restarting ? "already restarting" : i.updating ? "updating" : backupRunning(i) ? "busy with a backup" : kind === "host" && !canReboot(i) ? "cannot reboot from Home Assistant" : "";
   const d = openDialog(esc(r.title), `
-    <p style="margin-top:0">${r.confirm} HassFleet does them <b>one at a time</b>: the next starts when the one before is back, and if one does not come back it stops.</p>
-    ${pickSearch(list)}<div class="picks">${list.map((i) => `<label class="li short" data-name="${esc(`${i.name} ${groupName(i.group)}`.toLowerCase())}"><input type="checkbox" value="${esc(i.id)}" ${ok(i) ? "checked" : "disabled"}><span class="txt"><span class="t1" style="display:block">${esc(i.name)}</span>${ok(i) ? (i.copying ? `<span class="t2 warn-text" style="display:block">${COPY_CUT}</span>` : "") : `<span class="t2" style="display:block">${esc(why(i))}</span>`}</span></label>`).join("")}</div>`,
+    <p style="margin-top:0">${namedHtml(r.confirm)} ${brandHtml()} does them <b>one at a time</b>: the next starts when the one before is back, and if one does not come back it stops.</p>
+    ${pickSearch(list)}<div class="picks">${list.map((i) => `<label class="li short" data-name="${esc(`${i.name} ${groupName(i.group)}`.toLowerCase())}"><input type="checkbox" value="${esc(i.id)}" ${ok(i) ? "checked" : "disabled"}><span class="txt"><span class="t1" style="display:block">${esc(i.name)}</span>${ok(i) ? (i.copying ? `<span class="t2 warn-text" style="display:block">${namedHtml(COPY_CUT)}</span>` : "") : `<span class="t2" style="display:block">${esc(why(i))}</span>`}</span></label>`).join("")}</div>`,
     `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1"></button>`);
   const go = d.actions.querySelector('[data-r="1"]');
   const sync = () => { const n = d.body.querySelectorAll("input:checked").length; go.disabled = !n; go.textContent = n > 1 ? `${r.ok} ${n} one by one` : `${r.ok}${n ? " 1" : ""}`; };
@@ -333,7 +433,7 @@ function restartBanner(i) {
   const r = i.restarting;
   if (!r) return "";
   const t = r.queued ? "Waiting to restart…" : `${RESTARTING[r.kind] || "Restarting"}…`;
-  const sub = r.queued ? "It restarts when the home before it is back." : `Asked ${esc(ago(r.since))} · HassFleet waits until it is running again`;
+  const sub = r.queued ? "It restarts when the home before it is back." : `Asked ${esc(whenText(r.since))} · ${brandHtml()} waits until it is running again`;
   return `<div class="state-bar">${ic("autorenew")}<div><div class="t1">${t}</div><div class="muted">${sub}</div></div></div>`;
 }
 
@@ -341,7 +441,7 @@ function restartBanner(i) {
 // stuck, so what the page shows is from before.
 function notRunningBanner(i) {
   if (!i.not_running || i.restarting || !i.status) return "";
-  const sub = i.status.not_running ? "Updates, backups and devices show once it is running." : `What you see was read ${esc(ago(i.status.checked_at))}.`;
+  const sub = i.status.not_running ? "Updates, backups and devices show once it is running." : `What you see was read ${esc(whenText(i.status.checked_at))}.`;
   return `<div class="state-bar">${ic("autorenew")}<div><div class="t1">Home Assistant is not running yet</div><div class="muted">It answers, but is still starting or stopping. ${sub}</div></div></div>`;
 }
 
@@ -373,7 +473,7 @@ function noCopyWhy(sel) {
   if (!sel.length) return "Choose a home first.";
   const names = (l) => l.map((i) => i.name).join(", ");
   const denied = sel.filter((i) => !can(i, "manage") && !i.copy_backups);
-  if (denied.length) return `Only someone who manages ${names(denied)} can have HassFleet keep a copy of its backups.`;
+  if (denied.length) return `Only someone who manages ${names(denied)} can have ${brandName()} keep a copy of its backups.`;
   const off = sel.filter((i) => !i.copies_allowed);
   if (off.length) return `${sel.length > 1 ? `Copies are not allowed on ${names(off)}. ` : ""}${copiesHint(off[0])}`;
   return "";
@@ -388,9 +488,9 @@ function backupDialog(list) {
   const d = openDialog(one ? `Back up ${esc(list[0].name)}` : "Back up homes", `
     ${Object.entries(BACKUP).map(([k, b], n) => `<label class="radio"><input type="radio" name="bk" value="${k}" ${n ? "" : "checked"}><span><span class="t1">${b.title}</span><span class="muted">${b.text}</span></span></label>`).join("")}
     ${one ? "" : `<div class="sub">Homes</div>${pickSearch(list)}<div class="picks">${list.map((i) => `<label class="li short" data-name="${esc(`${i.name} ${groupName(i.group)}`.toLowerCase())}"><input type="checkbox" name="inst" value="${esc(i.id)}" ${ok(i) ? "checked" : "disabled"}><span class="txt"><span class="t1" style="display:block">${esc(i.name)}</span>${ok(i) ? "" : `<span class="t2" style="display:block">${esc(backupWhy(i))}</span>`}</span></label>`).join("")}</div>`}
-    <label class="check" ${isCustomer() ? "hidden" : ""}><input type="checkbox" id="bk-copy">Also keep a copy in HassFleet</label>
+    <label class="check" ${isCustomer() ? "hidden" : ""}><input type="checkbox" id="bk-copy">Also keep a copy in ${brandHtml()}</label>
     <p class="muted small" id="bk-copy-why" ${isCustomer() ? "hidden" : ""}></p>
-    ${one ? "" : `<p class="muted small">HassFleet does them <b>one at a time</b>. If one fails, the next still goes ahead.</p>`}`,
+    ${one ? "" : `<p class="muted small">${brandHtml()} does them <b>one at a time</b>. If one fails, the next still goes ahead.</p>`}`,
     `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1">Back up</button>`);
   const go = d.actions.querySelector('[data-r="1"]');
   const box = d.body.querySelector("#bk-copy");
@@ -400,7 +500,7 @@ function backupDialog(list) {
     const why = noCopyWhy(sel);
     box.disabled = !!why;
     if (why) box.checked = false;
-    d.body.querySelector("#bk-copy-why").textContent = why || "An encrypted backup stays encrypted with the home's backup key: HassFleet cannot open it, so keep that key.";
+    d.body.querySelector("#bk-copy-why").textContent = why || named("An encrypted backup stays encrypted with the home's backup key: HassFleet cannot open it, so keep that key.");
     if (one) return;
     const n = sel.length;
     go.disabled = !n; go.textContent = n > 1 ? `Back up ${n} one by one` : "Back up";
@@ -432,7 +532,7 @@ function backupBanner(i) {
   const b = i.backing_up;
   if (!b) return "";
   const t = b.queued ? "Waiting to back up…" : "Making a backup…";
-  const sub = b.queued ? "It starts when the home before it is done." : `Started ${esc(ago(b.since))} · ${esc(BACKUP[b.kind] ? BACKUP[b.kind].title.toLowerCase() : "")}${b.copy ? " · a copy follows" : ""}`;
+  const sub = b.queued ? "It starts when the home before it is done." : `Started ${esc(whenText(b.since))} · ${esc(BACKUP[b.kind] ? BACKUP[b.kind].title.toLowerCase() : "")}${b.copy ? " · a copy follows" : ""}`;
   return `<div class="state-bar">${ic("backup")}<div><div class="t1">${t}</div><div class="muted">${sub}</div></div></div>`;
 }
 
@@ -486,7 +586,7 @@ function healthCard(i) {
     const shown = 6;
     const more = (n) => n > shown ? `<div class="empty">and ${n - shown} more</div>` : "";
     if (h.unavailable.length) lists += `<div class="sub">Devices not responding (${h.unavailable.length})</div>` + h.unavailable.slice(0, shown).map((d) =>
-      `<div class="li short"><span class="avatar-ic red">${ic("offline")}</span><div class="txt"><div class="t1">${esc(d.name)}</div><div class="t2">${[d.integration, d.since && !d.since.startsWith("0001") ? `since ${ago(d.since).replace(/ ago$/, "")}` : ""].filter(Boolean).map(esc).join(" · ")}</div></div></div>`).join("") + more(h.unavailable.length);
+      `<div class="li short"><span class="avatar-ic red">${ic("offline")}</span><div class="txt"><div class="t1">${esc(d.name)}</div><div class="t2">${[d.integration, d.since && !d.since.startsWith("0001") ? `for ${spanText(d.since)}` : ""].filter(Boolean).map(esc).join(" · ")}</div></div></div>`).join("") + more(h.unavailable.length);
     if (h.low_battery.length) lists += `<div class="sub">Batteries low (${h.low_battery.length})</div>` + h.low_battery.slice(0, shown).map((b) =>
       `<div class="li short"><span class="avatar-ic ${b.level >= 0 && b.level <= 10 || b.level < 0 ? "red" : ""}">${ic("battery")}</span><div class="txt"><div class="t1">${esc(b.name)}</div><div class="t2">${[b.level >= 0 ? `${b.level}%` : "Low", b.integration].filter(Boolean).map(esc).join(" · ")}</div></div></div>`).join("") + more(h.low_battery.length);
     if (!h.unavailable.length && !h.low_battery.length) lists = `<div class="li short"><span class="avatar-ic blue">${ic("ok")}</span><div class="txt"><div class="t1">All devices respond</div><div class="t2">No battery is at ${BATTERY_LOW}% or lower</div></div></div>`;
@@ -536,7 +636,7 @@ async function logDialog(i) {
   let logs = [];
   try {
     logs = await api("GET", `/api/instances/${i.id}/logs`);
-    if (!$("#dialog")) return;
+    if (!d.el.isConnected) return;
     d.body.innerHTML = logs.length ? logListHtml(logs) : `<p class="muted">No warnings or errors since Home Assistant last started.</p>`;
     d.actions.querySelector("[data-r=copy]").disabled = !logs.length;
   } catch (err) {
@@ -546,7 +646,7 @@ async function logDialog(i) {
     const b = e.target.closest("[data-r],[data-close]");
     if (!b) return;
     if (b.dataset.r === "copy") {
-      copyText(logs.map((l) => [`${l.level} ${new Date(l.time).toLocaleString()}${l.count > 1 ? ` (${l.count}×)` : ""} ${l.logger}${l.source ? ` (${l.source})` : ""}`, l.message, l.exception].filter(Boolean).join("\n")).join("\n\n"));
+      copyText(logs.map((l) => [`${l.level} ${fullText(l.time)}${l.count > 1 ? ` (${l.count}×)` : ""} ${l.logger}${l.source ? ` (${l.source})` : ""}`, l.message, l.exception].filter(Boolean).join("\n")).join("\n\n"));
       return;
     }
     closeDialog();
@@ -563,46 +663,78 @@ function copyCheck(c) {
 }
 
 // copiesDropped is how many copies go when each instance keeps a number of
-// them. Damaged copies do not count and the newest good automatic one is always
-// kept, like in splitCopies in backup.go.
+// them. Damaged copies do not count, the newest good automatic one is always
+// kept, and a copy that a newer one of the same day replaces goes first, like in
+// splitCopies in backup.go.
+const SAME_DAY = 20 * 3600 * 1000;
 function copiesDropped(copies, keep) {
+  let list = copies, replaced = 0;
+  for (;;) {
+    const { drop, good } = splitByNumber(list, keep);
+    const at = good ? replacedCopy(list) : -1;
+    if (at < 0) return replaced + drop;
+    list = list.filter((_, n) => n !== at);
+    replaced++;
+  }
+}
+
+function replacedCopy(list) {
+  const newer = [];
+  let auto = false;
+  return list.findIndex((c) => {
+    const t = Date.parse(c.copied_at);
+    if (c.problem || !(t > 0)) return false;
+    const newestAuto = !auto && c.automatic;
+    auto = auto || newestAuto;
+    if (!newestAuto && newer.some((n) => Math.abs(n - t) < SAME_DAY)) return true;
+    newer.push(t);
+    return false;
+  });
+}
+
+// splitByNumber counts what goes by number alone, and whether a good one does.
+function splitByNumber(copies, keep) {
+  let goodDropped = false;
   let good = 0, bad = 0, drop = 0, auto = false;
   for (const c of copies) {
     const newestAuto = !auto && c.automatic && !c.problem;
     auto = auto || newestAuto;
-    if (!newestAuto && (good >= keep || (c.problem && bad >= keep))) drop++;
+    if (!newestAuto && (good >= keep || (c.problem && bad >= keep))) { drop++; goodDropped = goodDropped || !c.problem; }
     else if (c.problem) bad++;
     else good++;
   }
-  return drop;
+  return { drop, good: goodDropped };
 }
 
 function backupsCard(i) {
-  const st = i.status;
-  if (!st) return kvCard("Backups", []);
-  const b = st.backup;
-  if (!b.available) return kvCard("Backups", [["Backups", "Not available on this installation"]]);
-  const newest = (b.backups || [])[0];
-  const rows = [
-    ["Last backup", b.last_backup ? `<span class="${i.backup_overdue ? "err-text" : ""}">${esc(ago(b.last_backup))}${newest ? ` · ${newest.automatic ? "automatic" : "manual"}` : ""}</span>` : `<span class="err-text">None yet</span>`],
-    ["In Home Assistant", `${b.count} backup${b.count === 1 ? "" : "s"}${newest && newest.size ? ` · newest ${sizeText(newest.size)}` : ""}`],
-  ];
-  if (b.busy && !i.backing_up && !i.not_running) rows.push(["Now", "Home Assistant is making a backup"]);
-  if (b.last_failed) rows.push(["Last attempt", `<span class="err-text">Failed: ${esc(b.last_failed)}</span>`]);
-  const copies = i.copies || [];
-  let list = `<div class="sub">Copies in HassFleet (${copies.length})</div>`;
+  const b = i.status && i.status.backup, copies = i.copies || [];
+  // The copies kept here stay in reach when the home cannot be read, such as
+  // after HassFleet restarted while it is down: that is when they are needed.
+  if (!copies.length) {
+    if (!b) return kvCard("Backups", []);
+    if (!b.available) return kvCard("Backups", [["Backups", "Not available on this installation"]]);
+  }
+  const rows = [];
+  if (b && b.available) {
+    const newest = (b.backups || [])[0];
+    rows.push(["Last backup", b.last_backup ? `<span class="${i.backup_overdue ? "err-text" : ""}">${esc(ago(b.last_backup))}${newest ? ` · ${newest.automatic ? "automatic" : "manual"}` : ""}</span>` : `<span class="err-text">None yet</span>`],
+      ["In Home Assistant", `${b.count} backup${b.count === 1 ? "" : "s"}${newest && newest.size ? ` · newest ${sizeText(newest.size)}` : ""}`]);
+    if (b.busy && !i.backing_up && !i.not_running) rows.push(["Now", "Home Assistant is making a backup"]);
+    if (b.last_failed) rows.push(["Last attempt", `<span class="err-text">Failed: ${esc(b.last_failed)}</span>`]);
+  } else rows.push(["In Home Assistant", b ? "Not available on this installation" : "Not read yet"]);
+  let list = `<div class="sub">Copies in ${brandHtml()} (${copies.length})</div>`;
   if (i.copying) list += `<div class="li short"><span class="avatar-ic blue"><span class="spinner"></span></span><div class="txt"><div class="t1">Copying a backup…</div><div class="t2">This can take a while for a large backup</div></div></div>`;
-  list += copies.map((c) => `<div class="li short"><span class="avatar-ic ${c.problem ? "red" : "blue"}">${ic(c.problem ? "alert" : "backup")}</span><div class="txt"><div class="t1">${esc(new Date(c.date).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}</div>
+  list += copies.map((c) => `<div class="li short"><span class="avatar-ic ${c.problem ? "red" : "blue"}">${ic(c.problem ? "alert" : "backup")}</span><div class="txt"><div class="t1">${esc(stamp(c.date))}</div>
       <div class="t2">${c.automatic ? "Automatic" : "Manual"} · ${sizeText(c.size)} · ${c.protected ? "encrypted" : `<span class="warn-text">not encrypted</span>`}</div>${copyCheck(c)}</div>
-      ${can(i, "manage") ? `<a class="icon-btn" href="/api/instances/${encodeURIComponent(i.id)}/copies/${encodeURIComponent(c.id)}" download aria-label="Download this copy" title="Download">${ic("download")}</a>` : ""}</div>`).join("");
-  if (!copies.length && !i.copying) list += `<div class="empty">${i.copy_backups ? "The next backup is copied here." : isCustomer() ? "None." : "None. HassFleet can keep copies of new backups, off the home."}</div>`;
+      ${can(i, "manage") ? `<button class="icon-btn" data-a="copy-download" data-id="${esc(i.id)}" data-copy="${esc(c.id)}" aria-label="Download this copy" title="Download">${ic("download")}</button>` : ""}</div>`).join("");
+  if (!copies.length && !i.copying) list += `<div class="empty">${i.copy_backups ? "The next backup is copied here." : isCustomer() ? "None." : `None. ${brandHtml()} can keep copies of new backups, off the home.`}</div>`;
   let toggle = "";
   if (can(i, "manage")) {
-    toggle = `<div class="card-content"><div class="switch-row"><button class="switch" role="switch" aria-checked="${!!i.copy_backups}" aria-label="Copy every new backup to HassFleet" data-a="copy-toggle" data-id="${esc(i.id)}"></button><span>Copy every new backup to HassFleet</span></div>
-      ${i.copy_backups && !i.copies_allowed ? `<p class="form-warn small" style="margin:8px 0 0">${esc(copiesHint(i))}</p>` : ""}</div>`;
+    toggle = `<div class="card-content"><div class="switch-row"><button class="switch" role="switch" aria-checked="${!!i.copy_backups}" aria-label="Copy every new backup to ${brandHtml()}" data-a="copy-toggle" data-id="${esc(i.id)}"></button><span>Copy every new backup to ${brandHtml()}</span></div>
+      ${i.copy_backups && !i.copies_allowed && i.online ? `<p class="form-warn small" style="margin:8px 0 0">${esc(copiesHint(i))}</p>` : ""}</div>`;
   }
   return `<section class="card"><h2>Backups</h2><div class="kv">${rows.map(([k, v]) => `<div class="k">${k}</div><div>${v}</div>`).join("")}</div>${list}${toggle}
-    <div class="card-actions"><span class="muted">${isAdmin() && S.settings && S.settings.keep_copies ? `HassFleet keeps ${keepText()}` : ""}</span><div class="right">
+    <div class="card-actions"><span class="muted">${isAdmin() && S.settings && S.settings.keep_copies ? `${brandHtml()} keeps ${keepText()}` : ""}</span><div class="right">
       ${can(i, "update") ? `<button class="btn filled" data-a="backup" data-id="${esc(i.id)}" ${canBackupNow(i) ? "" : "disabled"}>${ic("backup", "xs")}Back up now…</button>` : ""}
     </div></div></section>`;
 }
@@ -635,14 +767,14 @@ function openWhy(i) {
   const { can: ok, why } = openInfo(i);
   if (ok) return null;
   const name = esc(i.name), staff = !isCustomer();
-  const w = (text, step) => ({ code: why, text, step: staff ? step : "Ask your IT team if you need it." });
+  const w = (text, step) => ({ code: why, text: named(text), step: staff ? namedHtml(step) : "Ask your IT team if you need it." });
   switch (why) {
     case "no_domain": return w("Opening through HassFleet is not set up yet.", isAdmin() ? `Follow the checklist under <a href="#/settings/connectors">Settings › Connectors</a>.` : "An admin has to set it up under Settings › Connectors.");
     case "not_connector": return w("This home is connected directly, so HassFleet cannot open it.", "Connect it with the HassFleet Connector to open it from here.");
     case "owner_off": return w("The connector there does not allow opening.", `${before(i.connector_version, "0.12.0") ? "Update the connector to 0.12.0 first. " : ""}${i.mode === "docker"
       ? `Start the connector on ${name} with <span class="mono">HASSFLEET_ALLOW_OPENING=true</span>.`
       : `Turn on <b>Allow opening from HassFleet</b> in the connector's configuration on ${name}, and restart the connector.`}`);
-    case "switch_off": return w("Opening is switched off for this home.", can(i, "manage") ? "Switch it on on the home's page." : "Someone who manages it can switch it on on the home's page.");
+    case "switch_off": return w("Opening is switched off for this home.", can(i, "manage") ? "Switch it on from the home's page." : "Someone who manages it can switch it on from the home's page.");
     case "offline": return w(waiting(i) ? "It has not connected yet." : "It is offline.", "");
     default: return w("You may not open this home.", "Opening needs manage rights on this home.");
   }
@@ -664,13 +796,13 @@ function openNote(i) {
   const w = openWhy(i);
   if (canOpenThrough(i)) {
     const url = haURL(i);
-    return url ? `Opens through HassFleet. Or use <a href="${esc(url)}" target="_blank" rel="noopener">its own address</a>.` : "";
+    return url ? `Opens through ${brandHtml()}. Or use <a href="${esc(url)}" target="_blank" rel="noopener">its own address</a>.` : "";
   }
   const url = haURL(i);
   if (w.code === "switch_off" && can(i, "manage") && !isCustomer()) w.step = `<a href="#" data-a="jump" data-to="open">Switch it on below</a>.`;
-  if (url) return can(i, "manage") && w.code !== "not_allowed" && w.code !== "not_connector" ? `Opens its own address, not through HassFleet. ${w.text} ${w.step}` : "";
+  if (url) return can(i, "manage") && w.code !== "not_allowed" && w.code !== "not_connector" ? `Opens its own address, not through ${brandHtml()}. ${esc(w.text)} ${w.step}` : "";
   const set = can(i, "manage") && !isCustomer() ? ` <a href="#" data-a="address" data-id="${esc(i.id)}">Set its own address</a> to open it directly.` : "";
-  return `${w.text} ${w.step}${set}`;
+  return `${esc(w.text)} ${w.step}${set}`;
 }
 
 async function openThrough(i) {
@@ -688,18 +820,18 @@ async function openThrough(i) {
 function openCard(i) {
   const o = i.open, name = esc(i.name);
   if (!o) return "";
-  const card = (body, foot) => `<section class="card"><h2>Open through HassFleet</h2>${body}${foot || ""}</section>`;
+  const card = (body, foot) => `<section class="card"><h2>Open through ${brandHtml()}</h2>${body}${foot || ""}</section>`;
   const why = (icon, title, text) => `<div class="li short" style="align-items:flex-start"><span class="avatar-ic">${ic(icon)}</span><div class="txt"><div class="t1">${title}</div><div class="t2">${text}</div></div></div>`;
   if (!o.domain) return card(why("lan", "No domain yet", isAdmin() ? `Set the domain for homes under <a href="#/settings/connectors">Settings › Connectors</a> first. A checklist there shows what else it needs.` : "An admin has to set the domain for homes first, under Settings › Connectors."));
-  if (i.mode === "direct") return card(why("lan", "Needs the connector", `${name} is connected directly. HassFleet opens homes over the connector only.`));
-  if (!i.online && !o.on) return card(why("offline", waiting(i) ? `${name} has not connected yet` : `${name} is offline`, `HassFleet knows whether opening is allowed when the connector ${waiting(i) ? "connects" : "is back"}.`));
+  if (i.mode === "direct") return card(why("lan", "Needs the connector", `${name} is connected directly. ${brandHtml()} opens homes over the connector only.`));
+  if (!i.online && !o.on) return card(why("offline", waiting(i) ? `${name} has not connected yet` : `${name} is offline`, `${brandHtml()} knows whether opening is allowed when the connector ${waiting(i) ? "connects" : "is back"}.`));
   if (i.online && !o.allowed) {
     const how = i.mode === "docker" ? `Start the connector on ${name} with <span class="mono">HASSFLEET_ALLOW_OPENING=true</span>.` : `Turn on <b>Allow opening from HassFleet</b> in the connector's configuration on ${name}, and restart the connector.`;
-    return card(why("lan", "Not allowed on this home", `${before(i.connector_version, "0.12.0") ? "Update the connector to 0.12.0 first. " : ""}${how} HassFleet cannot turn it on itself.`));
+    return card(why("lan", "Not allowed on this home", `${before(i.connector_version, "0.12.0") ? "Update the connector to 0.12.0 first. " : ""}${how} ${brandHtml()} cannot turn it on itself.`));
   }
   const g = S.groups.find((x) => x.id === i.group);
   const theirs = g && g.allow_open ? `, and ${esc(g.name)}'s people` : "";
-  const sw = `<div class="card-content"><div class="switch-row"><button class="switch" role="switch" aria-checked="${o.on}" aria-label="Open ${name} through HassFleet" data-a="open-toggle" data-id="${esc(i.id)}"></button><span>Open ${name} through HassFleet</span></div>
+  const sw = `<div class="card-content"><div class="switch-row"><button class="switch" role="switch" aria-checked="${o.on}" aria-label="Open ${name} through ${brandHtml()}" data-a="open-toggle" data-id="${esc(i.id)}"></button><span>Open ${name} through ${brandHtml()}</span></div>
     ${o.on ? "" : `<p class="muted" style="margin:12px 0 0">People who may manage ${name}${theirs} can then open its Home Assistant from here, also from outside. They still sign in to Home Assistant itself.</p>`}</div>`;
   if (!o.on) return card(sw);
   const at = (t) => { const d = new Date(t), hm = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); return d.toDateString() === new Date().toDateString() ? hm : `${dayShort(d)}, ${hm}`; };
@@ -722,20 +854,35 @@ async function loadRouteData() {
   if (r === "settings" && S.settingsTab === "people") await loadUsers();
   if (r === "settings" && S.settingsTab === "notifications") await loadNotify();
   if (r === "settings" && S.settingsTab === "sso") await loadSSO();
-  if (r === "customer" && isAdmin()) [S.notify] = await Promise.all([api("GET", "/api/notify").catch(() => null), loadUsers()]);
-  if (wantsEvents()) S.events = await api("GET", "/api/events").catch(() => []);
+  if (r === "settings" && S.settingsTab === "branding") await loadBranding();
+  if (r === "customer" && isAdmin()) [S.notify] = await Promise.all([api("GET", "/api/notify").catch(() => S.notify), loadUsers()]);
+  if (wantsEvents()) await loadEvents();
   if (r === "instance" && S.instances.some((i) => i.id === S.detailId)) await loadHistory(S.detailId);
   if (r === "instance" && isAdmin() && !S.settings) S.settings = await api("GET", "/api/settings").catch(() => null);
 }
+// loadEvents keeps what was read before when HassFleet does not answer.
+async function loadEvents(poll = false) {
+  try { S.events = await api("GET", "/api/events", undefined, poll); S.eventsFailed = false; }
+  catch (_) { S.eventsFailed = true; }
+}
+// noEvents is what an empty list of events says: nothing, or that it is unknown.
+const noEvents = (text) => S.eventsFailed ? `Could not load what happened. ${brandHtml()} tries again by itself.` : text;
 // wantsEvents: the page shows what happened.
 function wantsEvents() {
   const r = route();
   return r === "activity" || r === "instance" || r === "customer" || (r === "fleet" && isCustomer());
 }
 
-async function loadMe() { S.me = await api("GET", "/api/state"); }
+async function loadMe() { S.me = await api("GET", "/api/state"); applyBrand(); }
 async function loadInstances(poll = false) {
   [S.instances, S.groups] = await Promise.all([api("GET", "/api/instances", undefined, poll), api("GET", "/api/groups", undefined, poll)]);
+  // HassFleet's own words about a home, under the install's name.
+  for (const i of S.instances) {
+    if (i.last_error) i.last_error = named(i.last_error);
+    for (const c of i.copies || []) if (c.problem) c.problem = named(c.problem);
+  }
+  S.loadedAt = new Date();
+  setDown(false);
 }
 
 // ---- top level render -----------------------------------------------------
@@ -759,12 +906,32 @@ function passkeysAvailable() {
   return !!(window.PublicKeyCredential && window.isSecureContext && !/^[\d.]+$|:/.test(location.hostname));
 }
 
-function onboardCard(id, body, actions) {
-  return `<div class="onboard"><form class="card" id="${id}" autocomplete="on">
-    <div class="brandbar"><img src="icon.svg" alt="">HassFleet</div>
-    <div class="card-content">${body}</div>
-    <div class="card-actions">${actions}</div>
-  </form></div>`;
+// Every screen before the dashboard has one layout: the brand and the
+// install's words on the left (a band on top on a phone), what is asked on the
+// right.
+function signedOut(content, wide = false) {
+  const b = brand();
+  app().innerHTML = `<div class="signin">
+    <header class="signin-side">
+      <div class="signin-brand">${brandMark()}</div>
+      <div class="signin-words">${b.headline ? `<p class="signin-headline">${esc(b.headline)}</p><p>${esc(b.welcome)}</p>` : ""}</div>
+      <div class="signin-foot">© ${brandHtml()}</div>
+      <div class="signin-art" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 11 12 3l10 8v11H2z"/></svg></div>
+    </header>
+    <main class="signin-main"><div class="signin-box${wide ? " wide" : ""}">${content}${b.support ? signinHelp(b.support) : ""}</div></main>
+  </div>`;
+  placeToast();
+}
+function signinHelp(c) {
+  const links = [c.phone ? `<a href="${esc(telHref(c.phone))}">${esc(c.phone)}</a>` : "",
+    c.email ? `<a href="${esc(mailHref(c.email))}">${esc(c.email)}</a>` : ""].filter(Boolean).join(" · ");
+  return `<p class="signin-help">Need a hand?${c.name ? ` ${esc(c.name)}` : ""}${links ? `${c.name ? "<br>" : " "}${links}` : ""}</p>`;
+}
+const telHref = (phone) => "tel:" + String(phone).replace(/^(\+[^(]*)\(0\)/, "$1").replace(/[^+\d]/g, "");
+const mailHref = (email) => "mailto:" + encodeURIComponent(email).replace(/%40/g, "@");
+// formScreen is a screen with one form: its buttons one below the other.
+function formScreen(id, title, body, actions) {
+  signedOut(`<form id="${id}" autocomplete="on"><h1>${title}</h1>${body}<div class="signin-stack">${actions}</div></form>`);
 }
 
 async function afterSignIn() {
@@ -786,14 +953,14 @@ async function signOutPending() {
 function renderLogin(error = "") {
   const was = $("#lu") ? $("#lu").value : "";
   const sso = S.me.sso && S.me.sso.enabled;
-  app().innerHTML = onboardCard("login-form", `
-      <p class="muted" style="margin-top:0">Log in to see your homes.</p>
+  formScreen("login-form", "Sign in", `
+      <p class="lead">Welcome back.</p>
       ${error ? `<p class="form-error" role="alert">${esc(error)}</p>` : ""}
-      ${sso ? `<div class="sso-first"><a class="btn filled block" href="/api/sso/start?purpose=login">${ic("key", "s")}Sign in with ${esc(ssoLabel())}</a><div class="or">or with a HassFleet account</div></div>` : ""}
+      ${sso ? `<div class="sso-first"><a class="btn filled block" href="/api/sso/start?purpose=login">${ic("key", "s")}Sign in with ${esc(ssoLabel())}</a><div class="or">or use your account</div></div>` : ""}
       <div class="field"><label for="lu">Username</label><input id="lu" autocomplete="username" value="${esc(was)}" required></div>
       <div class="field"><label for="lp">Password</label><input id="lp" type="password" autocomplete="current-password" required></div>`,
-    `${passkeysAvailable() ? `<button class="btn plain" type="button" id="pk-login">${ic("key", "xs")}Sign in with a passkey</button>` : "<span></span>"}
-     <div class="right"><button class="btn ${sso ? "outlined" : "filled"}" type="submit">Log in</button></div>`);
+    `<button class="btn ${sso ? "outlined second" : "filled"}" type="submit">Log in</button>
+     ${passkeysAvailable() ? `<button class="btn outlined" type="button" id="pk-login">${ic("key", "s")}Sign in with a passkey</button>` : ""}`);
   if (was) $("#lp").focus();
   else if (!sso) $("#lu").focus();
   $("#login-form").addEventListener("submit", async (e) => {
@@ -815,14 +982,14 @@ function renderLogin(error = "") {
 }
 
 function renderMFA(error = "", recovery = false) {
-  app().innerHTML = onboardCard("mfa-form", `
-      <h2 style="margin:0 0 8px;font-size:24px;font-weight:400">Two-factor sign-in</h2>
-      <p class="muted" style="margin-top:0">${recovery ? "Enter one of your recovery codes. Each code works once." : "Open your authenticator app and enter the 6-digit code for HassFleet."}</p>
-      ${error ? `<p class="form-error">${esc(error)}</p>` : ""}
+  formScreen("mfa-form", "Two-factor sign-in", `
+      <p class="lead">${recovery ? "Enter one of your recovery codes. Each code works once." : `Open your authenticator app and enter the 6-digit code for ${brandHtml()}.`}</p>
+      ${error ? `<p class="form-error" role="alert">${esc(error)}</p>` : ""}
       <div class="field"><label for="mc">${recovery ? "Recovery code" : "Code"}</label>
         <input id="mc" ${recovery ? `autocomplete="off" placeholder="xxxx-xxxx"` : `inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456"`} spellcheck="false" required></div>`,
-    `<button class="btn plain" type="button" id="mfa-switch">${recovery ? "Use the authenticator app" : "Use a recovery code"}</button>
-     <div class="right"><button class="btn plain" type="button" id="mfa-cancel">Cancel</button><button class="btn filled" type="submit">Verify</button></div>`);
+    `<button class="btn filled" type="submit">Verify</button>
+     <button class="btn outlined" type="button" id="mfa-switch">${recovery ? "Use the authenticator app" : "Use a recovery code"}</button>
+     <button class="btn plain" type="button" id="mfa-cancel">Cancel</button>`);
   $("#mc").focus();
   $("#mfa-switch").onclick = () => renderMFA("", !recovery);
   $("#mfa-cancel").onclick = signOutPending;
@@ -847,7 +1014,7 @@ async function renderEnroll(inSetup) {
   try { t = await api("POST", "/api/2fa/begin", {}); }
   catch (_) { await loadMe().catch(() => {}); return render(); }
   const body = `
-    <p class="muted" style="margin-top:0">HassFleet can update every Home Assistant you manage, so a password alone is not enough. Use an authenticator app such as Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden or Aegis.</p>
+    <p class="muted" style="margin-top:0">${brandHtml()} can update every Home Assistant you manage, so a password alone is not enough. Use an authenticator app such as Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden or Aegis.</p>
     <ol class="steps">
       <li><div>Scan this QR code with the app.
         <div class="qr"><img src="${esc(t.qr)}" alt="QR code for the authenticator app" width="180" height="180"></div>
@@ -859,11 +1026,11 @@ async function renderEnroll(inSetup) {
     </ol>`;
   const title = "Secure your account";
   if (inSetup) {
-    app().innerHTML = setupFrame(2, title, `<form id="enroll-form">${body}</form>`,
-      `<span class="muted">Step 2 of 5</span><div class="right"><button class="btn filled" type="submit" form="enroll-form">Verify</button></div>`);
+    setupFrame(2, title, `<form id="enroll-form">${body}</form>`,
+      `<span>Step 2 of 5</span><div class="right"><button class="btn filled" type="submit" form="enroll-form">Verify</button></div>`);
   } else {
-    app().innerHTML = onboardCard("enroll-form", `<h2 style="margin:0 0 8px;font-size:24px;font-weight:400">${title}</h2>${body}`,
-      `<button class="btn plain" type="button" id="en-cancel">Log out</button><div class="right"><button class="btn filled" type="submit">Verify</button></div>`);
+    formScreen("enroll-form", title, body,
+      `<button class="btn filled" type="submit">Verify</button><button class="btn plain" type="button" id="en-cancel">Log out</button>`);
     $("#en-cancel").onclick = signOutPending;
   }
   $("#ec").focus();
@@ -891,9 +1058,9 @@ function recoveryBlock(codes) {
 function wireRecovery(root, codes) {
   root.querySelector("[data-rc=copy]").onclick = () => copyText(codes.join("\n"), root.querySelector("#rcodes"));
   root.querySelector("[data-rc=download]").onclick = () => {
-    const blob = new Blob([`HassFleet recovery codes (${location.host})\nEach code works once.\n\n${codes.join("\n")}\n`], { type: "text/plain" });
+    const blob = new Blob([`${brandName()} recovery codes (${location.host})\nEach code works once.\n\n${codes.join("\n")}\n`], { type: "text/plain" });
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob); a.download = "hassfleet-recovery-codes.txt"; a.click();
+    a.href = URL.createObjectURL(blob); a.download = `${fileName(brandName())}-recovery-codes.txt`; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
 }
@@ -903,9 +1070,9 @@ function showRecoveryCodes(codes, inSetup) {
     <p class="muted" style="margin-top:0">If you lose your phone, these codes let you sign in. Each works once. Store them somewhere safe, such as your password manager.</p>
     ${recoveryBlock(codes)}
     <label class="check" style="margin-top:16px"><input type="checkbox" id="rc-ok"> I have saved these codes</label>`;
-  const actions = `${inSetup ? `<span class="muted">Step 2 of 5</span>` : "<span></span>"}<div class="right"><button class="btn filled" type="button" id="rc-next" disabled>Continue</button></div>`;
-  app().innerHTML = inSetup ? setupFrame(2, "Save your recovery codes", body, actions)
-    : onboardCard("rc-form", `<h2 style="margin:0 0 8px;font-size:24px;font-weight:400">Save your recovery codes</h2>${body}`, actions);
+  const next = `<button class="btn filled" type="button" id="rc-next" disabled>Continue</button>`;
+  if (inSetup) setupFrame(2, "Save your recovery codes", body, `<span>Step 2 of 5</span><div class="right">${next}</div>`);
+  else formScreen("rc-form", "Save your recovery codes", body, next);
   wireRecovery(app(), codes);
   $("#rc-ok").onchange = (e) => { $("#rc-next").disabled = !e.target.checked; };
   $("#rc-next").onclick = () => afterSignIn();
@@ -914,30 +1081,23 @@ function showRecoveryCodes(codes, inSetup) {
 // ---- guided setup -----------------------------------------------------------
 
 function setupFrame(step, title, body, actions) {
-  return `
-  <div class="onboard"><div class="card">
-    <div class="brandbar"><img src="icon.svg" alt="">HassFleet</div>
-    <div class="card-content">
-      <div class="stepper" aria-label="Step ${step} of 5">${[1, 2, 3, 4, 5].map((n) => `<span class="${n <= step ? "on" : ""}"></span>`).join("")}</div>
-      <h2 style="margin:0 0 8px;font-size:24px;font-weight:400">${title}</h2>
-      ${body}
-    </div>
-    <div class="card-actions">${actions}</div>
-  </div></div>`;
+  signedOut(`<div class="stepper" aria-label="Step ${step} of 5">${[1, 2, 3, 4, 5].map((n) => `<span class="${n <= step ? "on" : ""}"></span>`).join("")}</div>
+    <h1>${title}</h1>${body}
+    <div class="signin-actions">${actions}</div>`, true);
 }
 
-function renderSetup(step, error = "") {
+function renderSetup(step, skipped = false) {
   if (step === 1) {
-    app().innerHTML = setupFrame(1, "Welcome to HassFleet",
-      `<p class="muted">HassFleet shows every Home Assistant you look after on one screen: updates, Repairs and backups, with an Update button. This takes about two minutes.</p>
+    setupFrame(1, `Welcome to ${brandHtml()}`,
+      `<p class="muted">${brandHtml()} shows every Home Assistant you look after on one screen: updates, Repairs and backups, with an Update button. This takes about two minutes.</p>
        <p style="margin:16px 0 12px;font-weight:500">First, create the admin account for this dashboard.</p>
        <p class="form-error" id="s-err" role="alert" hidden></p>
        <div class="field"><label for="sc">Setup code</label><input id="sc" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" style="text-transform:uppercase">
-         <span class="hint">Shown in the HassFleet log: the app's <b>Log</b> tab in Home Assistant, or <span class="mono">docker logs hassfleet</span>. It proves you run this server.</span></div>
+         <span class="hint">Shown in the ${brandHtml()} log: the app's <b>Log</b> tab in Home Assistant, or <span class="mono">docker logs hassfleet</span>. It proves you run this server.</span></div>
        <div class="field"><label for="su">Username</label><input id="su" autocomplete="username"></div>
        <div class="field"><label for="sp">Password</label><input id="sp" type="password" autocomplete="new-password"><span class="hint">At least 10 characters.</span></div>
        <div class="field"><label for="sp2">Repeat password</label><input id="sp2" type="password" autocomplete="new-password"></div>`,
-      `<span class="muted">Step 1 of 5</span><div class="right"><button class="btn plain" id="s-restore">Restore a backup</button><button class="btn filled" id="s-next">Create account</button></div>`);
+      `<span>Step 1 of 5</span><div class="right"><button class="btn plain" id="s-restore">Restore a backup</button><button class="btn filled" id="s-next">Create account</button></div>`);
     $("#sc").focus();
     $("#s-restore").onclick = () => renderRestore($("#sc").value.trim());
     const fail = (msg) => { const box = $("#s-err"); box.textContent = msg; box.hidden = false; box.scrollIntoView({ block: "nearest" }); };
@@ -958,18 +1118,18 @@ function renderSetup(step, error = "") {
     const port = S.me.control_port || "7443";
     // Opened over HTTPS: connectors can come the same way.
     const suggested = S.me.public_address || (location.protocol === "https:" ? `https://${location.host}` : `${location.hostname}:${port}`);
-    app().innerHTML = setupFrame(3, "Where can connectors reach HassFleet?",
-      `<p class="muted">Each Home Assistant runs a small connector that connects <b>out</b> to HassFleet, so your homes need no port forwarding. Only HassFleet must be reachable.</p>
+    setupFrame(3, `Where can connectors reach ${brandHtml()}?`,
+      `<p class="muted">Each Home Assistant runs a small connector that connects <b>out</b> to ${brandHtml()}, so your homes need no port forwarding. Only ${brandHtml()} must be reachable.</p>
        <ul class="muted" style="padding-left:20px">
-         <li>Through your web proxy (HTTPS): enter <span class="mono">https://</span> and the dashboard's name. No other port is needed. Tell HassFleet the proxy's address too (HASSFLEET_TRUSTED_PROXIES).</li>
+         <li>Through your web proxy (HTTPS): enter <span class="mono">https://</span> and the dashboard's name. No other port is needed. Tell ${brandHtml()} the proxy's address too (HASSFLEET_TRUSTED_PROXIES).</li>
          <li>All homes on this network: use this machine's IP or name.</li>
          <li>Without a proxy, homes elsewhere: use a public name (or Tailscale name) and forward TCP ${esc(port)} to this machine.</li>
        </ul>
-       ${error ? `<p class="form-error">${esc(error)}</p>` : ""}
+       <p class="form-error" id="sa-err" role="alert" hidden></p>
        <div class="field"><label for="sa">Domain or IP address for connectors</label><input id="sa" value="${esc(suggested)}" placeholder="https://hassfleet.example.com or 192.168.1.20" spellcheck="false"><span class="hint">Without https://, port ${esc(port)} is added when you leave it out. You can also change this on the next step or in Settings.</span></div>
        <p class="form-warn" id="sa-warn" ${isLoopback(suggested) ? "" : "hidden"}>"localhost" only works for a connector on this same machine. Use this machine's IP address or a domain name.</p>
        <p class="muted" style="font-size:14px">Certificate fingerprint (connectors check this): <span class="mono">${esc(S.me.fingerprint || "")}</span></p>`,
-      `<span class="muted">Step 3 of 5</span><div class="right"><button class="btn filled" id="s-next">Next</button></div>`);
+      `<span>Step 3 of 5</span><div class="right"><button class="btn filled" id="s-next">Next</button></div>`);
     $("#sa").oninput = () => { $("#sa-warn").hidden = !isLoopback($("#sa").value); };
     $("#sa").select();
     $("#s-next").onclick = async () => {
@@ -977,28 +1137,32 @@ function renderSetup(step, error = "") {
         await api("POST", "/api/setup/address", { public_address: $("#sa").value });
         await loadMe();
         renderSetup(4);
-      } catch (err) { renderSetup(3, err.message); }
+      } catch (err) {
+        const box = $("#sa-err");
+        box.textContent = err.message; box.hidden = false; box.scrollIntoView({ block: "nearest" });
+        $("#sa").focus();
+      }
     };
+    $("#sa").onkeydown = (e) => { if (e.key === "Enter") $("#s-next").click(); };
     return;
   }
 
   if (step === 4) {
-    app().innerHTML = setupFrame(4, "Add your first home", `<div id="wiz"></div>`,
-      `<span class="muted">Step 4 of 5</span><div class="right" id="wiz-actions"></div>`);
+    setupFrame(4, "Add your first home", `<div id="wiz"></div>`,
+      `<span>Step 4 of 5</span><div class="right" id="wiz-actions"></div>`);
     startWizard({
       mount: $("#wiz"), actions: $("#wiz-actions"), inSetup: true,
       onDone: () => renderSetup(5),
-      onSkip: () => renderSetup(5, "", true),
+      onSkip: () => renderSetup(5, true),
     });
     return;
   }
 
   // step 5
-  const skipped = arguments[2] === true;
-  app().innerHTML = setupFrame(5, "You're all set",
-    `<p class="muted">${skipped ? "You can add homes any time with <b>Add a home</b> on the Overview." : "HassFleet checks your homes every two minutes. Updates and Repairs show up on the Overview."}</p>
-     <p class="muted">Tip: open HassFleet through your reverse proxy (for example Zoraxy) with HTTPS when you use it outside your home.</p>`,
-    `<span class="muted">Step 5 of 5</span><div class="right"><button class="btn filled" id="s-next">Open dashboard</button></div>`);
+  setupFrame(5, "You're all set",
+    `<p class="muted">${skipped ? "You can add homes any time with <b>Add a home</b> on the Overview." : `${brandHtml()} checks your homes every two minutes. Updates and Repairs show up on the Overview.`}</p>
+     <p class="muted">Tip: open ${brandHtml()} through your reverse proxy (for example Zoraxy) with HTTPS when you use it outside your home.</p>`,
+    `<span>Step 5 of 5</span><div class="right"><button class="btn filled" id="s-next">Open dashboard</button></div>`);
   $("#s-next").onclick = async () => {
     await api("POST", "/api/setup/finish");
     await loadMe();
@@ -1010,20 +1174,14 @@ function renderSetup(step, error = "") {
 
 // renderRestore replaces the setup with a backup of another HassFleet.
 function renderRestore(code = "") {
-  app().innerHTML = `
-  <div class="onboard"><form class="card" id="rs-form">
-    <div class="brandbar"><img src="icon.svg" alt="">HassFleet</div>
-    <div class="card-content">
-      <h2 style="margin:0 0 8px;font-size:24px;font-weight:400">Restore a backup</h2>
-      <p class="muted">This HassFleet takes over from the one the backup was made of: its homes, people, settings and keys. Switch the old one off first.</p>
-      <p class="form-error" id="rs-err" hidden></p>
+  formScreen("rs-form", "Restore a backup", `
+      <p class="lead">This ${brandHtml()} takes over from the one the backup was made of: its homes, people, settings and keys. Switch the old one off first.</p>
+      <p class="form-error" id="rs-err" role="alert" hidden></p>
       <div class="field"><label for="rc">Setup code</label><input id="rc" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" style="text-transform:uppercase" value="${esc(code)}" required>
-        <span class="hint">Shown in the HassFleet log: the app's <b>Log</b> tab in Home Assistant, or <span class="mono">docker logs hassfleet</span>.</span></div>
+        <span class="hint">Shown in the ${brandHtml()} log: the app's <b>Log</b> tab in Home Assistant, or <span class="mono">docker logs hassfleet</span>.</span></div>
       <div class="field"><label for="rf">Backup file</label><input id="rf" type="file" accept=".hfbackup" required><span class="hint">Downloaded under Settings › Backups; its name ends in <span class="mono">.hfbackup</span>.</span></div>
-      <div class="field"><label for="rp">Password of the backup</label><input id="rp" type="password" autocomplete="off" required></div>
-    </div>
-    <div class="card-actions"><button class="btn plain" type="button" id="rs-back">Back</button><div class="right"><button class="btn filled" type="submit" id="rs-ok">Restore</button></div></div>
-  </form></div>`;
+      <div class="field"><label for="rp">Password of the backup</label><input id="rp" type="password" autocomplete="off" required></div>`,
+    `<button class="btn filled" type="submit" id="rs-ok">Restore</button><button class="btn plain" type="button" id="rs-back">Back</button>`);
   $(code ? "#rf" : "#rc").focus();
   $("#rs-back").onclick = () => renderSetup(1);
   $("#rs-form").onsubmit = async (e) => {
@@ -1039,6 +1197,7 @@ function renderRestore(code = "") {
       });
       const out = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(sentence(out.error || `Request failed (${res.status})`));
+      await loadMe().catch(() => {}); // the backup's own branding is in use now
       renderRestored(out);
     } catch (err) {
       error.textContent = err.message;
@@ -1059,16 +1218,10 @@ function fileBase64(file) {
 
 function renderRestored(out) {
   const n = (count, one, many) => `${count} ${count === 1 ? one : many}`;
-  app().innerHTML = `
-  <div class="onboard"><div class="card">
-    <div class="brandbar"><img src="icon.svg" alt="">HassFleet</div>
-    <div class="card-content">
-      <h2 style="margin:0 0 8px;font-size:24px;font-weight:400">Restored</h2>
-      <p class="muted">${n(out.instances, "home", "homes")}, ${n(out.people, "account", "accounts")} and your settings are back, as they were on ${esc(new Date(out.created).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}. Log in with your own account from before.</p>
-      ${out.connectors ? `<p class="muted">${out.connectors === 1 ? "The connector connects by itself" : "The connectors connect by themselves"} when <span class="mono">${esc(out.public_address)}</span> leads to this machine. If the address changed, point its name or port forwarding here.</p>` : ""}
-    </div>
-    <div class="card-actions"><div class="right"><button class="btn filled" id="rs-login">Log in</button></div></div>
-  </div></div>`;
+  signedOut(`<h1>Restored</h1>
+    <p class="lead">${n(out.instances, "home", "homes")}, ${n(out.people, "account", "accounts")} and your settings are back, as they were on ${esc(fullText(out.created))}. Log in with your own account from before.</p>
+    ${out.connectors ? `<p class="muted">${out.connectors === 1 ? "The connector connects by itself" : "The connectors connect by themselves"} when <span class="mono">${esc(out.public_address)}</span> leads to this machine. If the address changed, point its name or port forwarding here.</p>` : ""}
+    <div class="signin-stack"><button class="btn filled" id="rs-login">Log in</button></div>`);
   $("#rs-login").onclick = async () => { await loadMe(); render(); };
 }
 
@@ -1089,7 +1242,10 @@ function startWizard(opts) {
 
   const set = (html, actions) => { opts.mount.innerHTML = html; opts.actions.innerHTML = actions; };
 
+  let cancelled = false;
   async function cancel() {
+    if (cancelled) return;
+    cancelled = true;
     stopWizardTimer();
     // A key that was never used is cleaned up so it cannot be used later.
     if (W.id && !opts.reconnect) {
@@ -1108,11 +1264,11 @@ function startWizard(opts) {
       <div class="field"><label for="wn">Name</label><input id="wn" maxlength="60" placeholder="e.g. Home, Parents, Holiday house" value="${esc(W.name)}"></div>
       ${!opts.reconnect && (S.groups.length || !isAdmin()) ? `<div class="field"><label for="wg">Customer</label><select id="wg" class="select">
         ${isAdmin() ? `<option value="">No customer</option>` : ""}${S.groups.filter((g) => isAdmin() || g.access === "manage").map((g) => `<option value="${esc(g.id)}" ${W.group === g.id ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select></div>` : ""}
-      <p style="margin:0 0 8px;font-weight:700">How does HassFleet reach this home?</p>
+      <p style="margin:0 0 8px;font-weight:700">How does ${brandHtml()} reach this home?</p>
       <div class="choices">
         ${choice("app", "Home Assistant app", "Recommended", "For Home Assistant OS and Supervised. Install the HassFleet Connector app; no token needed, no port forwarding.")}
         ${choice("docker", "Docker container", "", "For Home Assistant Container. Run the connector next to it with a long-lived access token.")}
-        ${choice("direct", "Direct connection", "", "No connector. HassFleet connects to a URL you give (local or Nabu Casa) with a long-lived token. The URL must be reachable from here.")}
+        ${choice("direct", "Direct connection", "", `No connector. ${brandHtml()} connects to a URL you give (local or Nabu Casa) with a long-lived token. The URL must be reachable from here.`)}
       </div>`,
       `${opts.inSetup ? `<button class="btn plain" data-w="skip">Skip for now</button>` : `<button class="btn plain" data-w="cancel">Cancel</button>`}
        <button class="btn filled" data-w="next">Next</button>`);
@@ -1186,7 +1342,7 @@ function startWizard(opts) {
       ${W.error ? `<p class="form-error">${esc(W.error)}</p>` : ""}
       <ol class="steps">
         <li><div>In that Home Assistant, open your profile › <b>Security</b> › <b>Long-lived access tokens</b> and create a token. Use an administrator account, otherwise Repairs stay empty.</div></li>
-        <li><div>Enter the address HassFleet can reach and paste the token.</div></li>
+        <li><div>Enter the address ${brandHtml()} can reach and paste the token.</div></li>
       </ol>
       <div class="field"><label for="wu">Home Assistant URL</label><input id="wu" placeholder="http://192.168.1.10:8123 or https://….ui.nabu.casa" value="${esc(W.url || "")}"></div>
       <div class="field"><label for="wt">Long-lived access token</label><textarea id="wt" spellcheck="false"></textarea><span class="hint">Stored encrypted. You can revoke it in Home Assistant at any time.</span></div>
@@ -1297,6 +1453,12 @@ function startWizard(opts) {
   };
   opts.mount.onclick = handler;
   opts.actions.onclick = handler;
+  opts.mount.onkeydown = (e) => {
+    if (e.key !== "Enter" || e.target.tagName !== "INPUT") return;
+    e.preventDefault();
+    const b = e.target.id === "wa" ? $("[data-w=addr-save]", opts.mount) : opts.actions.querySelector(".btn.filled:not(:disabled)");
+    if (b) b.click();
+  };
 
   if (opts.reconnect) {
     const inst = opts.reconnect;
@@ -1307,93 +1469,178 @@ function startWizard(opts) {
   } else {
     typeStep();
   }
+  return { cancel };
 }
 
 // ---- dialogs and menus --------------------------------------------------------
 
-function openDialog(title, bodyHtml, actionsHtml) {
-  closeDialog();
+// focusKey remembers an element so that the keyboard can return to it, also
+// after the page around it was written anew.
+function focusKey(el) {
+  if (!el || el === document.body) return null;
+  let sel = "";
+  if (el.id) sel = `#${CSS.escape(el.id)}`;
+  else {
+    const data = [...el.attributes].filter((a) => a.name.startsWith("data-")).map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+    if (data) sel = el.tagName + data;
+    else if (el.getAttribute("href")) sel = `a[href="${CSS.escape(el.getAttribute("href"))}"]`;
+  }
+  return { el, sel };
+}
+function focusBack(key) {
+  if (!key) return;
+  const el = key.el.isConnected ? key.el : key.sel && document.querySelector(key.sel);
+  if (el) el.focus({ preventScroll: true });
+}
+
+// openDialog shows a dialog, one at a time. While it is open the page behind
+// cannot be used or scrolled. onClose runs however it closes: a button, Escape,
+// another dialog or another page.
+function openDialog(title, bodyHtml, actionsHtml, onClose) {
+  const old = $("#dialog");
+  // One that takes another's place gives the keyboard back to where that came from.
+  const back = old ? old.back : focusKey(document.activeElement);
+  closeDialog(false);
   const scrim = document.createElement("div");
   scrim.className = "scrim";
   scrim.id = "dialog";
+  scrim.back = back;
+  scrim.onClose = onClose;
   scrim.innerHTML = `<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-t">
-    <div class="dh"><h2 id="dlg-t">${title}</h2><button class="icon-btn" data-close aria-label="Close">${ic("close")}</button></div>
+    <div class="dh"><h2 id="dlg-t">${title}</h2><button class="icon-btn" type="button" data-close aria-label="Close">${ic("close")}</button></div>
     <div class="db" id="dlg-b">${bodyHtml}</div>
     <div class="da" id="dlg-a">${actionsHtml || ""}</div></div>`;
   document.body.appendChild(scrim);
+  placeToast();
+  app().inert = true;
+  const bar = window.innerWidth - document.documentElement.clientWidth;
+  document.documentElement.classList.add("dlg-open");
+  document.body.style.paddingRight = bar > 0 ? `${bar}px` : "";
   // The cross and Escape close every dialog; some do more besides, and read
   // the dialog first.
-  scrim.addEventListener("click", (e) => { if (e.target.closest("[data-close]")) setTimeout(() => scrim.remove(), 0); });
+  scrim.addEventListener("click", (e) => { if (e.target.closest("[data-close]")) setTimeout(() => { if (scrim.isConnected) closeDialog(); }, 0); });
+  Dropdown.enhance(scrim);
+  const first = scrim.querySelector(".db input[type=radio]:checked")
+    || scrim.querySelector(".db input:not([type=hidden]):not([disabled]):not([hidden]), .db textarea, .db .dd-btn, .db button:not([disabled]):not([hidden]), .da .btn:not([disabled])")
+    || scrim.querySelector("[data-close]");
+  first.focus({ preventScroll: true });
   return { body: $("#dlg-b"), actions: $("#dlg-a"), close: closeDialog, el: scrim };
 }
-function closeDialog() { stopWizardTimer(); const d = $("#dialog"); if (d) d.remove(); }
+// closeDialog also gives the keyboard back, unless restore is false.
+function closeDialog(restore = true) {
+  stopWizardTimer();
+  const d = $("#dialog");
+  if (!d) return;
+  d.remove();
+  placeToast();
+  app().inert = false;
+  document.documentElement.classList.remove("dlg-open");
+  document.body.style.paddingRight = "";
+  if (restore) focusBack(d.back);
+  if (d.onClose) d.onClose();
+}
+// trapTab keeps Tab inside the open dialog.
+function trapTab(e, dialog) {
+  const all = [...dialog.querySelectorAll("a[href], button, input, textarea, summary")].filter((x) => !x.disabled && x.getClientRects().length);
+  if (!all.length) return;
+  const at = all.indexOf(document.activeElement);
+  if (e.shiftKey ? at > 0 : at >= 0 && at < all.length - 1) return;
+  e.preventDefault();
+  all[e.shiftKey ? all.length - 1 : 0].focus();
+}
 
 function openAddWizard(reconnect, group) {
-  const d = openDialog(reconnect ? `New connection key` : "Add a home", "", "");
-  d.el.querySelector("[data-close]").onclick = () => { d.actions.querySelector("[data-w=cancel]")?.click() || closeDialog(); };
-  startWizard({
+  let wizard = null, done = false;
+  // Left by the cross, Escape or another page: a key never used is cleaned up.
+  const d = openDialog(reconnect ? `New connection key` : "Add a home", "", "", () => { if (!done && wizard) wizard.cancel(); });
+  wizard = startWizard({
     mount: d.body, actions: d.actions, reconnect, group,
-    onCancel: () => { closeDialog(); refreshAll(); },
-    onDone: async (id) => { closeDialog(); await refreshAll(); if (!reconnect) location.hash = `#/instance/${encodeURIComponent(id)}`; },
+    onCancel: () => { done = true; if (d.el.isConnected) closeDialog(); refreshAll(); },
+    onDone: async (id) => { done = true; closeDialog(); await refreshAll(); if (!reconnect) location.hash = `#/instance/${encodeURIComponent(id)}`; },
   });
 }
 
 function confirmDialog(title, text, okLabel, danger) {
   return new Promise((resolve) => {
     const d = openDialog(esc(title), `<p>${text}</p>`,
-      `<button class="btn plain" data-r="0">Cancel</button><button class="btn ${danger ? "danger" : "filled"}" data-r="1">${esc(okLabel)}</button>`);
+      `<button class="btn plain" data-r="0">Cancel</button><button class="btn ${danger ? "danger" : "filled"}" data-r="1">${esc(okLabel)}</button>`, () => resolve(false));
     d.el.addEventListener("click", (e) => {
-      const b = e.target.closest("[data-r],[data-close]");
+      const b = e.target.closest("[data-r]");
       if (!b) return;
-      closeDialog();
       resolve(b.dataset.r === "1");
+      closeDialog();
     });
   });
 }
 
 function promptDialog(title, label, value) {
   return new Promise((resolve) => {
-    const d = openDialog(esc(title), `<div class="field"><label for="pd">${esc(label)}</label><input id="pd" maxlength="60" value="${esc(value)}"></div>`,
-      `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1">Save</button>`);
+    const d = openDialog(esc(title), `<form id="pd-form" novalidate><div class="field"><label for="pd">${esc(label)}</label><input id="pd" maxlength="60" value="${esc(value)}"></div></form>`,
+      `<button class="btn plain" type="button" data-x="cancel">Cancel</button><button class="btn filled" type="submit" form="pd-form">Save</button>`, () => resolve(null));
     $("#pd").focus();
-    d.el.addEventListener("click", (e) => {
-      const b = e.target.closest("[data-r],[data-close]");
-      if (!b) return;
-      const v = $("#pd").value;
-      closeDialog();
-      resolve(b.dataset.r === "1" ? v : null);
-    });
+    d.actions.querySelector("[data-x=cancel]").onclick = closeDialog;
+    $("#pd-form").onsubmit = (e) => { e.preventDefault(); resolve($("#pd").value); closeDialog(); };
   });
 }
 
-function closeMenu() {
+// ---- the overflow menus ----
+
+let menu = null; // the open one: what opened it, and where that was
+function closeMenu(back) {
+  const m = menu;
+  menu = null;
   // Also the click that was waiting to close it, or it closes the next menu.
-  document.removeEventListener("click", closeMenu);
-  document.querySelectorAll(".popmenu").forEach((m) => m.remove());
+  document.removeEventListener("click", outsideMenu);
+  document.querySelectorAll(".popmenu").forEach((x) => x.remove());
+  if (!m) return;
+  m.anchor.setAttribute("aria-expanded", "false");
+  if (back === true) focusBack(m.key);
 }
+function outsideMenu(e) { if (!e.target.closest(".popmenu")) closeMenu(); }
 function openMenu(anchor, items, head = "") {
   closeMenu();
   const m = document.createElement("div");
   m.className = "popmenu";
   m.setAttribute("role", "menu");
-  m.innerHTML = (head ? `<div class="head">${head}</div>` : "") + items.map((it, i) => `<button role="menuitem" data-i="${i}" class="${it.danger ? "danger" : ""}">${ic(it.icon)}${esc(it.label)}</button>`).join("");
+  m.innerHTML = (head ? `<div class="head">${head}</div>` : "") + items.map((it, i) => `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? "danger" : ""}">${ic(it.icon)}${esc(it.label)}</button>`).join("");
   document.body.appendChild(m);
-  const r = anchor.getBoundingClientRect();
-  m.style.top = `${Math.min(r.bottom, window.innerHeight - m.offsetHeight - 8)}px`;
+  // Below its button, or above it when there is no room below.
+  const r = anchor.getBoundingClientRect(), h = m.offsetHeight;
+  const below = window.innerHeight - r.bottom - 12, above = r.top - 12;
+  const up = h > below && above > below, room = up ? above : below;
+  if (h > room) m.style.maxHeight = `${room}px`;
+  m.style.top = `${up ? r.top - 4 - Math.min(h, room) : r.bottom + 4}px`;
   m.style.left = `${Math.max(8, Math.min(r.right, window.innerWidth - 8) - m.offsetWidth)}px`;
+  menu = { anchor, key: focusKey(anchor), top: r.top };
+  anchor.setAttribute("aria-expanded", "true");
   m.addEventListener("click", (e) => {
     const b = e.target.closest("[data-i]");
-    if (b) { closeMenu(); items[+b.dataset.i].run(); }
+    if (b) { closeMenu(true); items[+b.dataset.i].run(); }
   });
-  setTimeout(() => document.addEventListener("click", closeMenu, { once: true }), 0);
+  m.addEventListener("keydown", (e) => {
+    const all = [...m.querySelectorAll("[role=menuitem]")], at = all.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: all.length - 1 }[e.key];
+    if (to !== undefined) { e.preventDefault(); all[(to + all.length) % all.length].focus(); }
+    else if (e.key === "Tab") closeMenu(true); // Tab goes on from the button
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeMenu(true); }
+  });
+  m.querySelector("[role=menuitem]")?.focus({ preventScroll: true });
+  setTimeout(() => { if (menu) document.addEventListener("click", outsideMenu); }, 0);
 }
+// A menu does not stay behind when what opened it moves away.
+window.addEventListener("scroll", () => { if (menu && Math.abs(menu.anchor.getBoundingClientRect().top - menu.top) > 2) closeMenu(); }, true);
+window.addEventListener("resize", () => closeMenu());
 
 // ---- shell ------------------------------------------------------------------------
+
+// updatesOf is what the Updates page lists of a home. The counts use it too.
+const updatesOf = (i) => (i.status && !i.status.not_running ? i.status.updates : []);
 
 function counts() {
   let updates = 0, repairs = 0, backups = 0, offline = 0;
   for (const i of S.instances) {
-    if (i.status) { updates += i.status.updates.length; repairs += problems(i); }
+    updates += updatesOf(i).length;
+    if (i.status) repairs += problems(i);
     if (i.backup_overdue) backups++;
     if (!i.online && !waiting(i)) offline++;
   }
@@ -1406,34 +1653,36 @@ const customerName = () => (S.me && S.me.user && S.me.user.customer && S.me.user
 
 function navHtml() {
   let r = route();
-  if (r === "instance") {
-    const i = S.instances.find((x) => x.id === S.detailId);
-    r = !isCustomer() && i && groupName(i.group) ? "customers" : "fleet";
-  }
+  if (r === "instance") r = !isCustomer() && S.groups.length ? "customers" : "fleet";
   if (r === "customer") r = "customers";
   const c = counts();
-  const nav = (id, label, badge) => `<a href="#/${id}" class="${r === id ? "sel" : ""}" ${r === id ? `aria-current="page"` : ""}>${label}${badge ? `<span class="badge">${badge}</span>` : ""}</a>`;
-  if (isCustomer()) return nav("fleet", "My homes", c.offline ? `${c.offline} offline` : "") + nav("updates", "Updates", c.updates) + nav("activity", "History");
-  return nav("fleet", "Overview", c.offline ? `${c.offline} offline` : "") + nav("customers", "Customers") +
-    nav("updates", "Updates", c.updates) + nav("repairs", "Repairs", c.repairs) + nav("activity", "Activity") + nav("settings", "Settings");
+  // word is left out on a phone, where only the number fits.
+  const nav = (id, icon, label, count, word = "", cls = "") => `<a href="#/${id}" class="${r === id ? "sel " : ""}${cls}" ${r === id ? `aria-current="page"` : ""}>${ic(icon)}<span>${label}</span>${count ? `<span class="badge">${count}${word ? `<span class="bw"> ${word}</span>` : ""}</span>` : ""}</a>`;
+  if (isCustomer()) return nav("fleet", "fleet", "My homes", c.offline, "offline") + nav("updates", "update", "Updates", c.updates) + nav("activity", "history", "History");
+  return nav("fleet", "fleet", "Overview", c.offline, "offline") + nav("customers", "folder", "Customers") +
+    nav("updates", "update", "Updates", c.updates) + nav("repairs", "wrench", "Repairs", c.repairs) +
+    nav("activity", "history", "Activity", 0, "", "desk-only") + nav("settings", "cog", "Settings", 0, "", "desk-only") +
+    `<button type="button" class="phone-only ${r === "activity" || r === "settings" ? "sel" : ""}" data-a="more-nav" aria-haspopup="menu">${ic("dots")}<span>More</span></button>`;
 }
 
 function renderShell() {
   const name = S.me.user.username;
+  // On the same page the keyboard stays where it was.
+  const a = document.activeElement, keep = a && app().contains(a) && (S.shownHash === location.hash || a.closest(".appbar")) ? focusKey(a) : null;
   app().innerHTML = `
   <header class="appbar"><div class="appbar-in">
-    <a class="brand" href="#/fleet"><img src="icon.svg" alt="">HassFleet</a>
+    <a class="brand" href="#/fleet">${brandMark()}</a>
     <nav class="navpills" id="nav-main" aria-label="Main">${navHtml()}</nav>
     <div class="gsearch" role="search">${ic("magnify", "s")}<input id="gsearch" type="search" autocomplete="off" placeholder="Search" aria-label="${isCustomer() ? "Find a home" : "Find a customer or home"}"><div class="gresults" id="gresults" hidden></div></div>
     <button class="icon-btn phone-only" data-a="search" aria-label="Search" style="margin-left:auto">${ic("magnify")}</button>
     <button class="userbtn desk-only" data-a="account" aria-haspopup="menu"><span class="initials">${esc(initials(name))}</span><span><span class="un">${esc(name)}</span><span class="ur">${esc(roleLabel())}</span></span></button>
     <button class="icon-btn phone-only" data-a="account" aria-label="Menu: settings and account" aria-haspopup="menu">${ic("menu")}</button>
-  </div></header>
+  </div><div class="downbar" id="down" role="status" hidden></div></header>
   <main id="page"></main>`;
   renderPage();
-  // On a narrow screen the pills scroll sideways; the current one stays in view.
-  const nav = $("#nav-main"), cur = nav.querySelector(".sel");
-  if (cur) nav.scrollLeft = cur.offsetLeft - nav.offsetLeft - (nav.clientWidth - cur.offsetWidth) / 2;
+  showDown();
+  placeToast();
+  focusBack(keep);
 }
 
 function accountMenu(anchor) {
@@ -1460,7 +1709,9 @@ function accountMenu(anchor) {
 async function logOut() {
   await api("POST", "/api/logout").catch(() => {});
   S.me.logged_in = false;
-  S.security = null;
+  S.security = S.settings = S.users = S.notify = S.sso = null;
+  S.events = [];
+  S.down = false;
   render();
 }
 
@@ -1482,7 +1733,7 @@ function renderPage() {
   const page = $("#page");
   if (!page) return;
   // Keep the keyboard where it was: the page is written anew.
-  const a = document.activeElement, keep = a && a.id && page.contains(a) ? { id: a.id, from: a.selectionStart, to: a.selectionEnd } : null;
+  const a = document.activeElement, keep = a && page.contains(a) && S.shownHash === location.hash ? { ...focusKey(a), from: a.selectionStart, to: a.selectionEnd } : null;
   const r = route();
   if (r === "fleet") page.innerHTML = isCustomer() ? myHomesPage(S.instances, S.me.user.username, S.me.user.level || "view") : overviewPage();
   else if (r === "customers") page.innerHTML = customersPage();
@@ -1492,8 +1743,10 @@ function renderPage() {
   else if (r === "activity") page.innerHTML = activityPage();
   else if (r === "settings") page.innerHTML = settingsPage();
   else if (r === "instance") { page.innerHTML = instancePage(); drawTrends(); }
-  if (keep) {
-    const el = document.getElementById(keep.id);
+  S.shownHash = location.hash;
+  Dropdown.enhance(page);
+  if (keep && keep.sel) {
+    const el = document.querySelector(keep.sel);
     if (el) {
       el.focus({ preventScroll: true });
       try { if (keep.from != null) el.setSelectionRange(keep.from, keep.to); } catch (_) { /* not a text field */ }
@@ -1544,7 +1797,7 @@ function homeState(i) {
   const see = (to, label) => ({ to, label });
   if (waiting(i)) return is(6, "wait", "wait", "Not connected", "Waiting for the connector",
     isCustomer() ? "Your IT team is still setting it up." : "It has not connected yet. Paste its connection key into the connector.", see("", isCustomer() ? "View details" : "See what to do"));
-  if (i.restarting) return is(8, "busy", "restart", "Restarting", i.restarting.queued ? "Waiting to restart" : "Restarting", "HassFleet waits until it is running again.", see("", "View home"));
+  if (i.restarting) return is(8, "busy", "restart", "Restarting", i.restarting.queued ? "Waiting to restart" : "Restarting", named("HassFleet waits until it is running again."), see("", "View home"));
   if (i.backing_up && i.online) return is(8, "busy", "backup", "Backing up", i.backing_up.queued ? "Waiting to back up" : "Making a backup", "You can leave this page; it goes on by itself.", see("backups", "View backups"));
   if (!i.online) return is(0, "bad", "offline", "Offline", i.last_ok ? `Offline for ${spanText(i.last_ok)}` : "Offline",
     `${i.last_ok ? `Last seen ${whenText(i.last_ok)}. ` : ""}Check that it has power and internet.`, see("", isCustomer() ? "View details" : "See what to check"));
@@ -1571,9 +1824,10 @@ function homeState(i) {
   const ups = st.not_running ? [] : st.updates;
   if (ups.length) {
     const core = ups.find((u) => u.kind === "core");
-    const here = ups.some((u) => u.can_install);
-    return is(7, "info", "up", plural(ups.length, "update"), here ? `${plural(ups.length, "update")} ${ups.length === 1 ? "is" : "are"} ready` : `${plural(ups.length, "update")} to install on the device`,
-      core ? `Includes Home Assistant Core ${core.latest}.` : `${andList(ups.slice(0, 2).map((u) => u.title))}${ups.length > 2 ? " and more" : ""}.`, see("updates", "Review updates"));
+    // Ready are those HassFleet can install.
+    const here = ups.filter((u) => u.can_install).length, there = ups.length - here;
+    return is(7, "info", "up", plural(ups.length, "update"), here ? `${plural(here, "update")} ${here === 1 ? "is" : "are"} ready` : `${plural(ups.length, "update")} to install on the device`,
+      `${core ? `Includes Home Assistant Core ${core.latest}.` : `${andList(ups.slice(0, 2).map((u) => u.title))}${ups.length > 2 ? " and more" : ""}.`}${here && there ? ` ${there} more to install on the device.` : ""}`, see("updates", "Review updates"));
   }
   return is(9, "ok", "check", "All good", "Everything is working",
     `Online and up to date.${b && b.available && b.last_backup ? ` Backed up ${whenText(b.last_backup)}.` : ""}`, see("", "View home"));
@@ -1643,6 +1897,8 @@ function overviewPage() {
   const homes = byState(S.instances);
   const n = { offline: 0, fix: 0, updates: 0, ok: 0 };
   for (const x of homes) n[category(x.s)]++;
+  // Every home with updates, also one that has something else to look at.
+  const withUpdates = homes.filter((x) => updatesOf(x.i).length).length;
   const need = homes.length - n.ok, total = homes.length;
   const name = sentence(S.me.user.username);
   const title = !need ? (total === 1 ? "Your home is fine" : `All ${total} homes are fine`) : `${word(need)} ${need === 1 ? "home needs" : "homes need"} a look`;
@@ -1653,7 +1909,8 @@ function overviewPage() {
   const q = filterText("overview");
   let body;
   if (q || S.tile) {
-    const list = homes.filter((x) => matches(x.i, q) && (!S.tile || category(x.s) === S.tile));
+    const inTile = (x) => !S.tile || (S.tile === "updates" ? updatesOf(x.i).length > 0 : category(x.s) === S.tile);
+    const list = homes.filter((x) => matches(x.i, q) && inTile(x));
     const groups = q && !S.tile ? S.groups.filter((g) => g.name.toLowerCase().includes(q)) : [];
     body = (groups.length ? `<div class="card">${groups.map(customerRow).join("")}</div>` : "") +
       (list.length ? homeList(list.map((x) => x.i), "ov-match", true, true) : groups.length ? "" : q ? noMatch(q) : `<div class="card"><div class="nomatch">No home is in this group now.</div></div>`);
@@ -1670,7 +1927,7 @@ function overviewPage() {
     <div class="tiles" role="group" aria-label="Show homes by status">
       ${tile("offline", "bad", "offline", n.offline, "offline")}
       ${tile("fix", "warn", "plug", n.fix, "to fix")}
-      ${tile("updates", "info", "up", n.updates, "with updates")}
+      ${tile("updates", "info", "up", withUpdates, "with updates")}
       ${tile("ok", "ok", "check", n.ok, "all good")}
     </div>
     ${total > 6 ? filterBox("overview", "Search homes and customers") : ""}
@@ -1684,7 +1941,7 @@ function attention(homes) {
   const busy = homes.filter((x) => x.s.level === "busy");
   const shown = S.showAll.attention || list.length <= 10 ? list : list.slice(0, 9);
   const card = ({ i, s }, n) => `<article class="att ${s.level === "bad" ? "bad" : ""} ${n ? "fold-phone" : ""}">
-    <div class="att-head">${house(s, 60)}<div><h3><a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a></h3><p class="who">${esc(groupName(i.group) || MODE_LABEL[i.mode] || "")}</p><p class="what phone-only lv-${s.level}">${esc(s.head)}</p></div><span class="go">${ic("arrow")}</span></div>
+    <div class="att-head">${house(s, 60)}<div><h3><a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a></h3><p class="who">${esc(groupName(i.group) || (S.groups.length ? "No customer" : ""))}</p><p class="what phone-only lv-${s.level}">${esc(s.head)}</p></div><span class="go">${ic("arrow")}</span></div>
     <div class="att-body"><p class="what wide-only lv-${s.level}">${esc(s.head)}</p><p class="clamp">${esc(s.text)}</p>${actionBtn(i, s, s.level === "bad" ? "filled" : "outlined")}</div></article>`;
   return (list.length ? `<div class="section-h"><div><h2>Needs attention</h2><p>Most urgent first</p></div></div>
     <div class="grid">${shown.map(card).join("")}</div>
@@ -1708,6 +1965,16 @@ function customerChip(homes) {
   return homes.length ? `<span class="chip ok">${ic("check", "xs")}All good</span>` : `<span class="chip">No homes yet</span>`;
 }
 
+// shortName leaves out the customer's name in front of a home's name, as in
+// "Kestrel Logistics - Head office" on Kestrel Logistics' own card.
+function shortName(name, customer) {
+  const m = /^(.+?)\s*(?:\s[-\u2013\u2014|]|:|\u00b7)\s+(.+)$/.exec(name);
+  if (!m) return name;
+  const words = (s) => s.toLowerCase().split(/\s+/).filter(Boolean);
+  const before = words(m[1]), of = words(customer);
+  return before[0] === of[0] && before.every((w) => of.includes(w)) ? m[2] : name;
+}
+
 function customerCard({ g, homes }) {
   let shown = [...homes];
   if (shown.length > 8) shown = shown.slice(0, 8);
@@ -1716,8 +1983,8 @@ function customerCard({ g, homes }) {
   const href = `#/customers/${encodeURIComponent(g.id)}`;
   return `<article class="cust">
     <div class="cust-h"><div><h3><a href="${href}">${esc(g.name)}</a></h3><p>${plural(homes.length, "home")}</p></div>${customerChip(homes)}</div>
-    ${homes.length ? `<div class="houses">${shown.map(({ i, s }) => `<a class="hs" href="#/instance/${encodeURIComponent(i.id)}"><span class="hs-pic">${house(s, 50)}</span><b>${esc(i.name)}</b><span class="s lv-${s.level}">${esc(s.short)}</span></a>`).join("")}</div>` : ""}
-    <div class="cust-foot"><a href="${href}">Open ${esc(g.name)} ${ic("arrow", "s")}</a>${more ? `<span class="muted small">+${more} more</span>` : ""}</div>
+    ${homes.length ? `<div class="houses">${shown.map(({ i, s }) => `<a class="hs" href="#/instance/${encodeURIComponent(i.id)}"><span class="hs-pic">${house(s, 50)}</span><b title="${esc(i.name)}">${esc(shortName(i.name, g.name))}</b><span class="s lv-${s.level}">${esc(s.short)}</span></a>`).join("")}</div>` : ""}
+    <div class="cust-foot"><a href="${href}" aria-label="Open ${esc(g.name)}">Open ${ic("arrow", "s")}</a>${more ? `<span class="muted small">+${more} more</span>` : ""}</div>
   </article>`;
 }
 
@@ -1771,6 +2038,16 @@ function customersPage() {
     ${body}</div>`;
 }
 
+// crumbs is the path above a title, without the page itself. A phone shows the
+// last step only, as a way back.
+const crumbs = (...links) => `<nav class="crumbs" aria-label="Breadcrumb"><ol>${links.map(([href, label]) => `<li><a href="${href}">${esc(label)}</a></li>`).join("")}</ol></nav>`;
+function homeCrumbs(i) {
+  if (isCustomer()) return crumbs(["#/fleet", "My homes"]);
+  const g = S.groups.find((x) => x.id === i.group);
+  if (!g && !S.groups.length) return crumbs(["#/fleet", "Overview"]);
+  return crumbs(["#/customers", "Customers"], g ? [`#/customers/${encodeURIComponent(g.id)}`, g.name] : ["#/customers/none", "Without a customer"]);
+}
+
 // homeCard is a home on its customer's page.
 function homeCard({ i, s }) {
   const st = i.status;
@@ -1781,7 +2058,7 @@ function homeCard({ i, s }) {
     <div class="band ${s.level}">${house(s, 62)}<div><h3><a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a></h3><p class="lv-${s.level}">${esc(s.head)}</p></div>${menuBtn(i)}</div>
     <div class="hcard-body"><p>${esc(s.text)}</p>
       <dl class="facts-dl"><div><dt>Connection</dt><dd>${waiting(i) ? "Not yet" : i.online ? "Online" : "Offline"}</dd></div><div><dt>Last backup</dt><dd class="${i.backup_overdue ? "err-text" : ""}">${esc(backup)}</dd></div>${disk === null ? "" : `<div><dt>Disk used</dt><dd>${disk}%</dd></div>`}</dl>
-      <div class="btns">${actionBtn(i, s, s.level === "info" || s.level === "bad" ? "filled block" : "outlined block")}${openButton(i, "plain block")}${why ? `<p class="why">${esc(why.text)} ${why.step}</p>` : ""}</div>
+      <div class="btns">${why ? `<p class="why">${esc(why.text)} ${why.step}</p>` : ""}${actionBtn(i, s, s.level === "info" || s.level === "bad" ? "filled block" : "outlined block")}${openButton(i, "plain block")}</div>
     </div></article>`;
 }
 
@@ -1809,8 +2086,7 @@ function customerPage() {
   const fine = shown.filter((x) => !big.includes(x));
   const real = !none && isAdmin();
   return `<div class="page">
-    <p class="crumbs"><a href="#/customers">Customers</a> / ${esc(g.name)}</p>
-    <div class="phead"><div><h1>${esc(g.name)}</h1><p class="lead">${esc(lead)}</p></div>
+    <div class="phead stacked"><div>${crumbs(["#/customers", "Customers"])}<h1>${esc(g.name)}</h1><p class="lead">${esc(lead)}</p></div>
       <div class="actions">
         ${real ? `<a class="btn outlined" href="#/customers/${encodeURIComponent(g.id)}/preview">${ic("eye", "s")}See what they see</a>` : ""}
         ${isAdmin() || g.access === "manage" ? `<button class="btn outlined" data-a="add-home" data-group="${none ? "" : esc(g.id)}">${ic("plus", "s")}Add a home</button>` : ""}
@@ -1829,7 +2105,7 @@ function customerPage() {
 // peopleCard: who of this customer can sign in.
 function peopleCard(g) {
   const u = S.users;
-  if (!u) return `<section class="card"><h2>People with access</h2><div class="empty">Loading…</div></section>`;
+  if (!u) return `<section class="card"><h2>People with access</h2><div class="empty">${loading()}</div></section>`;
   const people = u.users.filter((x) => x.role === "customer" && customerOf(x).id === g.id);
   const invites = u.invites.filter((x) => x.role === "customer" && customerOf(x).id === g.id);
   const rows = people.map((x) => `<div class="li person"><span class="initials soft">${esc(initials(x.username))}</span>
@@ -1910,7 +2186,7 @@ function addEmail() {
 function happened(homes, max, withUser) {
   const ids = new Set(homes.map((i) => i.id));
   const list = S.events.filter((e) => ids.has(e.instance_id)).slice(0, max);
-  return `<section class="card"><h2>What happened lately</h2>${list.length ? list.map((e) => `<div class="li short"><div class="txt"><span class="when">${esc(ago(e.at))}</span><span class="t1">${esc(e.instance ? `${e.instance}: ` : "")}${esc(e.text)}</span>${withUser && e.user ? `<span class="t2">${esc(e.user)}</span>` : ""}</div></div>`).join("") : `<div class="empty">Nothing yet.</div>`}
+  return `<section class="card"><h2>What happened lately</h2>${list.length ? list.map((e) => `<div class="li short"><div class="txt"><span class="when">${esc(stamp(e.at))}</span><span class="t1">${esc(e.instance ? `${e.instance}: ` : "")}${esc(e.text)}</span>${withUser && e.user ? `<span class="t2">${esc(e.user)}</span>` : ""}</div></div>`).join("") : `<div class="empty">${noEvents("Nothing yet.")}</div>`}
     ${list.length ? `<div class="card-actions"><span></span><div class="right"><a class="btn plain" href="#/activity">Show more</a></div></div>` : ""}</section>`;
 }
 
@@ -1963,9 +2239,20 @@ function myHomesPage(list, name, level, preview) {
       </div>
       <div class="stack">
         ${preview ? `<section class="card"><h2>What happened lately</h2><div class="empty">Their own history shows here, without staff names or addresses.</div></section>` : happened(list, 4, false)}
-        <section class="help"><h2>Need a hand?</h2><p>Your IT team looks after these homes with you. Get in touch with them for help, or to add or remove people.</p></section>
+        ${helpPanel()}
       </div>
     </div></div>`;
+}
+
+// helpPanel says who a customer's people ask, with the contact an admin set.
+function helpPanel() {
+  const c = S.me.support || {};
+  const rows = [
+    c.name ? `<li><b>${esc(c.name)}</b></li>` : "",
+    c.phone ? `<li>Phone <a href="${esc(telHref(c.phone))}">${esc(c.phone)}</a></li>` : "",
+    c.email ? `<li>E-mail <a href="${esc(mailHref(c.email))}">${esc(c.email)}</a></li>` : "",
+  ].join("");
+  return `<section class="help"><h2>Need a hand?</h2><p>Your IT team looks after these homes with you. Get in touch with them for help, or to add or remove people.</p>${rows ? `<ul>${rows}</ul>` : ""}</section>`;
 }
 
 function updatesCard(i, titlePrefix) {
@@ -1980,15 +2267,17 @@ function updatesCard(i, titlePrefix) {
     return `<section class="card wide"><h2>${title}</h2><div class="empty">Shown when Home Assistant is running.</div></section>`;
   }
   if (!st.updates.length) {
-    return `<section class="card wide"><h2>${title}</h2><div class="li short"><span class="avatar-ic blue">${ic("ok")}</span><div class="txt"><div class="t1">Everything is up to date</div><div class="t2">Checked ${esc(ago(st.checked_at))}</div></div></div></section>`;
+    return `<section class="card wide"><h2>${title}</h2><div class="li short"><span class="avatar-ic blue">${ic("ok")}</span><div class="txt"><div class="t1">Everything is up to date</div><div class="t2">Checked ${esc(whenText(st.checked_at))}</div></div></div></section>`;
   }
   const iconFor = { core: "chip", os: "fleet", supervisor: "fleet", app: "pkg", other: "puzzle" };
   const kindLabel = { core: "Core", os: "Operating system", supervisor: "Supervisor", app: "App", other: "Integration or device" };
   const notes = (u) => (u.release_url && /^https:\/\//.test(u.release_url) ? ` · <a href="${esc(u.release_url)}" target="_blank" rel="noopener">release notes</a>` : "");
   const here = st.updates.filter((u) => u.can_install), there = st.updates.filter((u) => !u.can_install);
+  // Why nothing can be installed right now, said next to the button.
+  const wait = !i.online ? "They can be installed when the home is back online." : i.restarting ? "They can be installed after the restart." : backupRunning(i) ? "They can be installed when the backup is done." : "";
   const items = here.map((u) => `
     <label class="li">
-      <input type="checkbox" data-a="pick" data-id="${esc(i.id)}" data-e="${esc(u.entity_id)}" ${unpicked.has(u.entity_id) ? "" : "checked"} ${u.in_progress ? "disabled" : ""} aria-label="Select ${esc(u.title)}">
+      <input type="checkbox" data-a="pick" data-id="${esc(i.id)}" data-e="${esc(u.entity_id)}" ${unpicked.has(u.entity_id) ? "" : "checked"} ${u.in_progress || !i.online ? "disabled" : ""} aria-label="Select ${esc(u.title)}">
       <span class="avatar-ic ${u.kind === "core" || u.kind === "os" ? "blue" : ""}">${ic(iconFor[u.kind] || "puzzle")}</span>
       <div class="txt"><div class="t1">${esc(u.title)} ${esc(u.latest)}</div>
         <div class="t2">${esc(kindLabel[u.kind] || "")} · installed ${esc(u.installed || "?")}${u.kind === "os" ? " · reboots" : ""}${u.in_progress ? " · <b>installing…</b>" : ""}${notes(u)}</div></div>
@@ -2015,14 +2304,14 @@ function updatesCard(i, titlePrefix) {
     head = items + `
     <div class="card-actions">
       <div class="switch-row"><button class="switch" role="switch" aria-checked="${S.backupFirst}" aria-label="Back up first" data-a="backup-toggle"></button><span>Back up first</span></div>
+      ${wait && !onPage ? `<span class="muted">${wait}</span>` : ""}
       <div class="right"><button class="btn filled" data-a="install" data-id="${esc(i.id)}" ${n && i.online && !i.not_running && !i.updating && !i.restarting && !backupRunning(i) ? "" : "disabled"}>${i.updating ? "Updating…" : `${ic("up", "s")}Install ${plural(n, "update")}`}</button></div>
     </div>`;
   }
   if (!onPage) return `<section class="card wide"><h2>${title}</h2>${head}${block}</section>`;
-  const count = st.updates.length;
   const [ready, about] = i.updating ? ["Installing updates…", "Home Assistant may restart while it does. You can leave this page; it goes on by itself."]
-    : [here.length ? `${plural(count, "update")} ${count === 1 ? "is" : "are"} ready` : `${plural(count, "update")} to install on the device`,
-      i.online ? "The home is working normally. Pick a quiet moment if it has to restart." : "They can be installed when the home is back online."];
+    : [here.length ? `${plural(here.length, "update")} ${here.length === 1 ? "is" : "are"} ready` : `${plural(there.length, "update")} to install on the device`,
+      `${here.length && there.length ? `${there.length} more to install on the device. ` : ""}${i.online ? "The home is working normally. Pick a quiet moment if it has to restart." : "They can be installed when the home is back online."}`];
   return `<section class="card wide ring"><div class="ready-head">${house({ level: i.updating ? "busy" : "info", icon: "up" }, 60)}<div><h2>${ready}</h2>
     <p>${about}</p></div></div>${head}${block}</section>`;
 }
@@ -2050,7 +2339,7 @@ function repairsCard(i, titlePrefix) {
     `${esc(e.domain)} · ${esc(ENTRY_STATE[e.state] || e.state)}${logNote(e.logs)}`)).join("");
   const issues = st.issues.map((is, n) => row("issue", n, "alert", is.title, `${esc(is.domain)}${is.severity ? " · " + esc(is.severity) : ""}${logNote(is.logs)}`)).join("");
   return `<section class="card"><h2>${title}</h2>${failed}${issues}
-    <div class="card-actions"><span class="muted">${isCustomer() ? "Tap a repair to read more. Your IT team can see these too." : "Tap a repair to see what Home Assistant logged."}</span></div></section>`;
+    <div class="card-actions"><span class="muted">${isCustomer() ? "Select a repair to read more. Your IT team can see these too." : "Select a repair to see what Home Assistant logged."}</span></div></section>`;
 }
 
 // repairDialog shows one repair: what is wrong, the warnings and errors Home
@@ -2086,7 +2375,7 @@ function repairDialog(i, kind, n) {
     ${text ? `<p class="desc">${esc(text)}</p>` : ""}
     ${!isEntry && p.learn_more_url && /^https:\/\//.test(p.learn_more_url) ? `<p style="margin:4px 0 0"><a href="${esc(p.learn_more_url)}" target="_blank" rel="noopener">Learn more</a></p>` : ""}
     ${isCustomer() && !logs.length ? "" : `<div class="sub">Logged by Home Assistant</div>${logHtml}`}
-    ${base || isCustomer() ? "" : `<p class="muted">${can(i, "manage") ? `HassFleet does not know the address of this Home Assistant. <a href="#" data-r="addr">Set it</a> to open it from here.` : "HassFleet does not know the address of this Home Assistant."}</p>`}`,
+    ${base || isCustomer() ? "" : `<p class="muted">${can(i, "manage") ? `${brandHtml()} does not know the address of this Home Assistant. <a href="#" data-r="addr">Set it</a> to open it from here.` : `${brandHtml()} does not know the address of this Home Assistant.`}</p>`}`,
     `<button class="btn plain left" data-r="copy">${ic("copy", "xs")}Copy</button>
      ${logsURL ? `<a class="btn plain" href="${esc(logsURL)}" target="_blank" rel="noopener">Logs</a>` : ""}
      ${fixURL ? `<a class="btn filled" href="${esc(fixURL)}" target="_blank" rel="noopener">${ic("open", "xs")}Open in Home Assistant</a>` : ""}`);
@@ -2096,7 +2385,7 @@ function repairDialog(i, kind, n) {
     if (b.dataset.r === "copy") {
       const lines = [`${i.name}: ${title}`, sub, text].filter(Boolean);
       for (const l of logs) {
-        lines.push("", `${l.level} ${new Date(l.time).toLocaleString()}${l.count > 1 ? ` (${l.count}×)` : ""} ${l.logger}${l.source ? ` (${l.source})` : ""}`, l.message);
+        lines.push("", `${l.level} ${fullText(l.time)}${l.count > 1 ? ` (${l.count}×)` : ""} ${l.logger}${l.source ? ` (${l.source})` : ""}`, l.message);
         if (l.exception) lines.push(l.exception);
       }
       copyText(lines.join("\n"));
@@ -2142,7 +2431,6 @@ function instancePage() {
   else if (read) backup = "Not available";
   const group = S.groups.find((g) => g.id === i.group);
   const staff = !isCustomer();
-  const crumbs = !staff ? `<a href="#/fleet">My homes</a>` : group ? `<a href="#/customers">Customers</a> / <a href="#/customers/${encodeURIComponent(group.id)}">${esc(group.name)}</a>` : `<a href="#/fleet">Overview</a>`;
   const sub = [staff && group ? group.name : "", st ? `Checked ${whenText(st.checked_at)}` : "Not checked yet", subline(i),
     i.access !== "manage" && staff ? `you can ${i.access === "update" ? "view and update" : "view"}` : ""].filter(Boolean).join(" · ");
   const [level, label] = statusWord(i);
@@ -2158,14 +2446,19 @@ function instancePage() {
     </div></section>`;
   const sec = (id, card) => card ? `<div id="sec-${id}">${card}</div>` : "";
   const jumps = [["updates", `Updates${ups ? ` (${ups})` : ""}`], ["repairs", `Repairs${reps ? ` (${reps})` : ""}`], ["backups", "Backups"], ["health", "Health"], ["history", "History"], staff ? ["connection", "Connection"] : null].filter(Boolean);
+  const title = (extra = "") => `<div>${homeCrumbs(i)}<div class="title-row"><h1>${esc(i.name)}</h1><span class="chip ${level}">${level === "ok" ? ic("check", "xs") : ""}${label}</span>${extra}</div><p class="eyebrow" style="margin:8px 0 0">${esc(sub)}</p></div>`;
+  // Until the connector connects there is nothing to show but how to connect it.
+  if (waiting(i)) return `<div class="page">
+    <div class="phead stacked">${title(menuBtn(i))}</div>
+    ${staff ? connectCard(i) + connectionCard(i) : `<div class="banner info">${ic("info")}<span class="grow">Your IT team is still setting ${esc(i.name)} up.</span></div>`}
+  </div>`;
   return `<div class="page">
-    <p class="crumbs">${crumbs} / ${esc(i.name)}</p>
-    <div class="phead"><div><div class="title-row"><h1>${esc(i.name)}</h1><span class="chip ${level}">${level === "ok" ? ic("check", "xs") : ""}${label}</span></div><p class="eyebrow" style="margin:8px 0 0">${esc(sub)}</p></div>
+    <div class="phead stacked home">${title()}
       <div class="actions">
-        ${can(i, "update") ? `<button class="btn plain" data-a="refresh" data-id="${esc(i.id)}">Check now</button>` : ""}
+        ${can(i, "update") ? `<button class="btn plain desk-only" data-a="refresh" data-id="${esc(i.id)}">Check now</button>` : ""}
         ${can(i, "update") && staff ? `<button class="btn outlined" data-a="restart" data-id="${esc(i.id)}" ${canRestartNow(i) ? "" : "disabled"}>${ic("restart", "s")}Restart…</button>` : ""}
         ${can(i, "update") && st && st.backup.available ? `<button class="btn outlined" data-a="backup" data-id="${esc(i.id)}" ${canBackupNow(i) ? "" : "disabled"}>${ic("backup", "s")}Back up now…</button>` : ""}
-        ${openButton(i, "filled")}
+        ${openButton(i, "filled open-btn")}
         ${menuBtn(i)}
       </div></div>
     ${note ? `<p class="open-note">${note}</p>` : ""}
@@ -2173,8 +2466,7 @@ function instancePage() {
     ${restartBanner(i)}${notRunningBanner(i)}${backupBanner(i)}
     ${i.last_error ? `<div class="banner bad">${ic("alert")}<span class="grow">${esc(i.last_error)}</span></div>` : ""}
     ${st && st.warnings && st.warnings.length ? `<div class="banner">${ic("info")}<span class="grow">${esc(st.warnings.join(" "))}</span></div>` : ""}
-    ${waiting(i) ? `<div class="banner info">${ic("info")}<span class="grow">${staff ? `<b>${esc(i.name)} has not connected yet.</b> Paste its connection key into the connector.` : `Your IT team is still setting ${esc(i.name)} up.`}</span>${staff && can(i, "manage") ? `<button class="btn outlined" data-a="rekey" data-id="${esc(i.id)}">New connection key</button>` : ""}</div>` : ""}
-    ${!i.online && staff && !waiting(i) ? `<div class="banner bad">${ic("offline")}<span class="grow"><b>${esc(i.name)} is offline.</b> Check that the machine has power and internet${i.mode === "direct" ? " and that its address still answers" : " and that the connector is running"}. What you see below was read earlier.</span></div>` : ""}
+    ${!i.online && staff ? `<div class="banner bad">${ic("offline")}<span class="grow"><b>${esc(i.name)} is offline.</b> Check that the machine has power and internet${i.mode === "direct" ? " and that its address still answers" : " and that the connector is running"}. What you see below was read earlier.</span></div>` : ""}
     ${facts}
     <div class="detail">
       <div class="stack">
@@ -2192,6 +2484,16 @@ function instancePage() {
         ${sec("connection", staff ? connectionCard(i) : "")}
       </div>
     </div></div>`;
+}
+
+// connectCard is what is left to do for a home that has never connected.
+function connectCard(i) {
+  const name = esc(i.name);
+  return `<section class="card"><h2>${name} has not connected yet</h2><div class="card-content"><ol class="steps">
+    <li><div>${i.mode === "docker" ? `Run the HassFleet Connector container next to ${name}.` : `Install the <b>HassFleet Connector</b> app on ${name}, after <a href="${ADD_REPO_LINK}" target="_blank" rel="noopener">adding its repository</a>.`}</div></li>
+    <li><div>Paste its connection key into the connector and start it. ${can(i, "manage") ? "A key is shown only once: if you do not have it, make a new one with <b>New connection key</b> below." : "Someone who manages this home can make a new key."}</div></li>
+    <li><div>This page fills by itself when the connector connects.</div></li>
+  </ol></div></section>`;
 }
 
 // ---- trends -------------------------------------------------------------------------
@@ -2235,7 +2537,7 @@ function trendsCard(i) {
   const seg = `<div class="seg" role="group" aria-label="Period">${TREND_RANGES.map(([k, l]) => `<button data-a="trend" data-range="${k}" aria-pressed="${k === range[0]}">${l}</button>`).join("")}</div>`;
   const card = (body, foot = "") => `<section class="card" id="trends"><div class="h2row"><h2>Trends</h2>${seg}</div>${body}${foot}</section>`;
   if (!d) return card(`<div class="empty">${h && h.error ? esc(h.error) : "Loading…"}</div>`);
-  if (!d.since) return card(`<div class="empty">HassFleet measures from now on. The first numbers are here within a few minutes.</div>`);
+  if (!d.since) return card(`<div class="empty">${brandHtml()} measures from now on. The first numbers are here within a few minutes.</div>`);
   const last = (k) => { const p = d.points.filter((x) => x[k] != null); return p.length ? p[p.length - 1][k] : null; };
   const disk = last("disk"), mem = last("mem");
   const row = (name, val, plot) => `<div class="ct"><div class="ct-h"><b>${name}</b><span>${val}</span></div>${plot}</div>`;
@@ -2407,16 +2709,15 @@ function connectionCard(i) {
     ["Internal URL", link(st.internal_url)],
     ["Local network", link(st.local_url)],
     ["Home Assistant user", !st.user ? "" : !st.not_admin ? `${esc(st.user)} · administrator` :
-      `${esc(st.user)} · <span class="err-text">not an administrator</span>, so HassFleet cannot read the repairs and logs. ${
+      `${esc(st.user)} · <span class="err-text">not an administrator</span>, so ${brandHtml()} cannot read the repairs and logs. ${
       i.mode === "direct" ? `Make this user an administrator in Home Assistant (Settings › People)${can(i, "manage") ? `, or <a href="#" data-a="token" data-id="${esc(i.id)}">replace the token</a>` : ""}.`
       : "Make this user an administrator in Home Assistant (Settings › People), or put an administrator's long-lived token in <span class=\"mono\">HA_TOKEN</span> and restart the connector."}`],
     ["Last checked", st.checked_at ? esc(ago(st.checked_at)) : "Never"],
     ["Problem", i.last_error ? `<span class="err-text">${esc(i.last_error)}</span>` : ""],
     ["Note", st.warnings && st.warnings.length ? esc(st.warnings.join(" ")) : ""],
-  ], can(i, "manage") ? `<div class="card-actions"><span></span><div class="right">
+  ], can(i, "manage") ? `<div class="card-actions"><span></span><div class="right with-menu">
       ${i.mode !== "direct" ? `<button class="btn outlined" data-a="rekey" data-id="${esc(i.id)}">New connection key</button>` : `<button class="btn outlined" data-a="token" data-id="${esc(i.id)}">Address and token</button>`}
-      <button class="btn plain" data-a="address" data-id="${esc(i.id)}">Home Assistant address</button>
-      <button class="btn danger" data-a="remove-home" data-id="${esc(i.id)}">Remove home</button></div></div>` : "");
+      <button class="icon-btn ring" data-a="connection-menu" data-id="${esc(i.id)}" aria-label="More for the connection" aria-haspopup="menu">${ic("dots")}</button></div></div>` : "");
 }
 
 function instanceActivityCard(i) {
@@ -2424,14 +2725,19 @@ function instanceActivityCard(i) {
   const list = S.events.filter((e) => e.instance_id === i.id).slice(0, 15);
   return `<section class="card"><h2>History</h2>${list.length ? list.map((e) => `
     <div class="li short"><span class="avatar-ic ${e.level === "info" ? "blue" : "red"}">${ic(e.level === "info" ? "history" : "alert")}</span>
-      <div class="txt"><div>${esc(e.text)}</div><div class="t2">${esc(new Date(e.at).toLocaleString())}${e.user ? ` · ${esc(e.user)}` : ""}</div></div></div>`).join("") : `<div class="empty">Nothing yet.</div>`}
+      <div class="txt"><div>${esc(e.text)}</div><div class="t2">${esc(stamp(e.at))}${e.user ? ` · ${esc(e.user)}` : ""}</div></div></div>`).join("") : `<div class="empty">${noEvents("Nothing yet.")}</div>`}
     <div class="card-actions"><span></span><div class="right"><a class="btn plain" href="#/activity">All activity</a></div></div></section>`;
 }
 
 // ---- other pages ------------------------------------------------------------------------
 
-const pageHead = (title, lead, actions = "") => `<div class="phead"><div><h1>${title}</h1>${lead ? `<p class="lead">${lead}</p>` : ""}</div>${actions ? `<div class="actions">${actions}</div>` : ""}</div>`;
+const pageHead = (title, lead, actions = "", above = "") => `<div class="phead"><div>${above}<h1>${title}</h1>${lead ? `<p class="lead">${lead}</p>` : ""}</div>${actions ? `<div class="actions">${actions}</div>` : ""}</div>`;
 const checkAllBtn = () => S.instances.some((i) => can(i, "update")) ? `<button class="btn outlined" data-a="check-all">${ic("refresh", "s")}Check all now</button>` : "";
+
+// noHomes stands in for a page that has nothing to list because there is nothing.
+const noHomes = (title) => `<div class="page narrow">${pageHead(title, "")}<div class="card"><h2>No homes yet</h2>
+  <div class="card-content"><p class="muted">${canAdd() ? "Add a Home Assistant and it shows up here." : isCustomer() ? "Your IT team adds them." : "No Home Assistant has been shared with you yet."}</p></div>
+  ${canAdd() ? `<div class="card-actions"><span></span><div class="right"><button class="btn filled" data-a="add">${ic("plus", "xs")}Add a home</button></div></div>` : ""}</div></div>`;
 
 // homeCards shows one card per home, folded to a line each when there are many.
 function homeCards(list, key, card, summary) {
@@ -2445,7 +2751,8 @@ function homeCards(list, key, card, summary) {
 }
 
 function updatesPage() {
-  const withUpdates = byState(S.instances.filter((i) => i.status && i.status.updates.length)).map((x) => x.i);
+  if (!S.instances.length) return noHomes("Updates");
+  const withUpdates = byState(S.instances.filter((i) => updatesOf(i).length)).map((x) => x.i);
   const rest = S.instances.length - withUpdates.length;
   const lead = !withUpdates.length ? "Everything is up to date." :
     `${plural(withUpdates.length, "home")} ${withUpdates.length === 1 ? "has" : "have"} updates.${rest ? ` ${rest === 1 ? "One is" : `${rest} are`} up to date or not known.` : ""}`;
@@ -2456,6 +2763,7 @@ function updatesPage() {
 }
 
 function repairsPage() {
+  if (!S.instances.length) return noHomes("Repairs");
   const withIssues = byState(S.instances.filter((i) => i.status && problems(i))).map((x) => x.i);
   return `<div class="page narrow">${pageHead("Repairs", withIssues.length ? `${plural(withIssues.length, "home")} ${withIssues.length === 1 ? "has" : "have"} something to fix.` : "Nothing needs fixing right now.", checkAllBtn())}
     ${withIssues.length > 5 ? filterBox("repairs", "Search homes with repairs") : ""}
@@ -2464,7 +2772,7 @@ function repairsPage() {
 }
 
 function eventRow(e, named) {
-  const by = [new Date(e.at).toLocaleString(), e.user, !isCustomer() && e.ip].filter(Boolean).map(esc).join(" · ");
+  const by = [stamp(e.at), e.user, !isCustomer() && e.ip].filter(Boolean).map(esc).join(" · ");
   return `<div class="li short"><span class="avatar-ic ${e.level === "info" ? "blue" : "red"}">${ic(e.level === "info" ? "history" : "alert")}</span>
     <div class="txt"><div>${named && e.instance ? `<b>${esc(e.instance)}</b> · ` : ""}${esc(e.text)}</div><div class="t2">${by}</div></div></div>`;
 }
@@ -2476,7 +2784,7 @@ function activityPage() {
   const title = isCustomer() ? "History" : "Activity";
   return `<div class="page narrow">${pageHead(title, isCustomer() ? "What happened to your homes." : "What happened, and who did it.")}
     ${S.events.length ? filterBox("activity", "Search by home or words") : ""}
-    <div class="card">${list.length ? list.slice(0, max).map((e) => eventRow(e, true)).join("") : `<div class="empty">${q ? `Nothing matches "${esc(q)}".` : "Nothing has happened yet."}</div>`}</div>
+    <div class="card">${list.length ? list.slice(0, max).map((e) => eventRow(e, true)).join("") : `<div class="empty">${q ? `Nothing matches "${esc(q)}".` : noEvents("Nothing has happened yet.")}</div>`}</div>
     ${list.length > max ? `<div><button class="btn outlined" data-a="show-all" data-key="activity">Show all ${list.length}</button></div>` : ""}</div>`;
 }
 
@@ -2489,6 +2797,7 @@ const SETTINGS = [
   { id: "connectors", icon: "lan", color: "green", title: "Connectors", text: "Address connectors dial, checks, backup warning and opening Home Assistant", admin: true },
   { id: "sso", icon: "key", color: "green", title: "Single sign-on", text: "Sign in with Authentik or another provider", admin: true },
   { id: "backups", icon: "backup", color: "blue", title: "Backups", text: "Copies of backups, and HassFleet's own backup", admin: true },
+  { id: "branding", icon: "star", color: "orange", title: "Branding", text: "Your name, logo, colours, sign-in page and support contact", admin: true },
   { id: "appearance", icon: "palette", color: "purple", title: "Appearance", text: "Light, dark or follow your system", customer: true },
   { id: "security", icon: "shield", color: "red", title: "Security", text: "Two-factor sign-in, passkeys, password and sessions", customer: true },
   { id: "about", icon: "info", color: "grey", title: "About", text: "Version, what's new and earlier versions" },
@@ -2501,7 +2810,7 @@ function settingsPage() {
   if (!sec) {
     const rows = settingsFor().map((x) => `
       <a class="li click setting-row" href="#/settings/${x.id}"><span class="avatar-ic tint-${x.color}">${ic(x.icon)}</span>
-        <div class="txt"><div class="t1">${x.title}</div><div class="t2">${x.id === "about" ? `HassFleet ${esc(S.me.version)} · ` : ""}${x.text}</div></div>
+        <div class="txt"><div class="t1">${x.title}</div><div class="t2">${x.id === "about" ? `HassFleet ${esc(S.me.version)} · ` : ""}${namedHtml(x.text)}</div></div>
         <span class="chev">${ic("chevron", "s")}</span></a>`).join("");
     return `<div class="page narrow">${pageHead("Settings", "")}<section class="card settings-list">${rows}</section></div>`;
   }
@@ -2509,13 +2818,14 @@ function settingsPage() {
   if (S.settingsTab === "people") body = usersPage();
   else if (S.settingsTab === "notifications") body = notifySettings();
   else if (S.settingsTab === "sso") body = ssoSettings();
+  else if (S.settingsTab === "branding") body = brandingSettings();
   else if (S.settingsTab === "appearance") body = appearanceSettings();
   else if (S.settingsTab === "security") body = securitySettings();
   else if (S.settingsTab === "about") body = aboutPage();
-  else if (!s) body = `<div class="card"><div class="empty">Loading…</div></div>`;
+  else if (!s) body = `<div class="card"><div class="empty">${loading()}</div></div>`;
   else if (S.settingsTab === "connectors") body = connectorsSettings(s);
   else body = backupSettings(s);
-  return `<div class="page narrow"><p class="crumbs"><a href="#/settings">Settings</a> / ${sec.title}</p>${pageHead(sec.title, "")}${body}</div>`;
+  return `<div class="page narrow">${pageHead(sec.title, "", "", crumbs(["#/settings", "Settings"]))}${body}</div>`;
 }
 
 function appearanceSettings() {
@@ -2526,6 +2836,220 @@ function appearanceSettings() {
       <p class="muted small" style="margin:12px 0 0">Saved in this browser.</p>
     </div></section>`;
 }
+
+// ---- branding ----------------------------------------------------------------------------
+// The draft is what the form shows: the stored branding with what was changed
+// since. The server works out the colours, so the preview shows what is used.
+
+const HEX = /^#[0-9a-f]{6}$/i;
+
+async function loadBranding() {
+  S.brandDraft = null;
+  S.brandError = "";
+  try {
+    const b = await api("GET", "/api/settings/brand");
+    S.brandColours = await api("GET", brandPreviewURL(b));
+    S.brandDraft = { ...b, newLogo: "", noLogo: false };
+  } catch (err) { S.brandError = err.message; }
+}
+
+const draftLogo = (d) => d.newLogo || (d.noLogo ? "" : d.logo);
+// The three colours that can be chosen: the field, its picker and its key.
+const BRAND_COLOURS = [
+  { id: "bra", pick: "brp", key: "accent", label: "Main colour", hint: "Buttons and links." },
+  { id: "brh", pick: "brhp", key: "header", label: "Header colour", hint: "The header bar and the sign-in panel. Empty: it follows the main colour." },
+  { id: "brm", pick: "brmp", key: "highlight", label: "Highlight colour", hint: "Badges, initials and selected marks. Empty: they follow the main colour." },
+];
+const brandPreviewURL = (d) => "/api/settings/brand/preview?" + BRAND_COLOURS.map((c) => `${c.key}=${encodeURIComponent(d[c.key].trim())}`).join("&");
+// pickerColour is what a picker shows: the chosen colour, or the one in use.
+function pickerColour(key) {
+  const value = S.brandDraft[key].trim(), light = (S.brandColours && S.brandColours.light) || {};
+  if (HEX.test(value)) return value.toLowerCase();
+  if (key === "header") return light["--head"] || "#03a9f4";
+  if (key === "highlight") return light["--mark"] || light["--primary"] || "#0270ad";
+  return "#03a9f4";
+}
+
+function brandPreview() {
+  const d = S.brandDraft, colours = S.brandColours || {}, src = draftLogo(d);
+  const mark = src ? `<img class="logo own" src="${esc(src)}" alt="">` : MARK;
+  const name = src && !d.show_name ? "" : `<span class="brandname">${esc(d.name.trim() || "HassFleet")}</span>`;
+  const side = (mode, label) => {
+    const vars = Object.entries(colours[mode] || {}).map(([k, v]) => `${k}:${v}`).join(";");
+    return `<figure><figcaption>${label}</figcaption><div class="bp ${mode}" style="${esc(vars)}" aria-hidden="true">
+      <div class="bp-head">${mark}${name || `<span class="brandname"></span>`}<span class="initials">${esc(initials(S.me.user.username))}</span></div>
+      <div class="bp-nav"><span class="sel">Overview <b>1</b></span><span>Updates <b>3</b></span></div>
+      <div class="bp-body"><span class="bp-pill">Selected</span><span class="bp-link">A link</span><span class="btn filled">Button</span></div>
+      <div class="bp-panel"><b>${esc(d.headline.trim() || d.std_headline)}</b><span>${esc(d.welcome.trim() || d.std_welcome)}</span></div></div></figure>`;
+  };
+  return `<div class="bp-row">${side("light", "Light")}${side("dark", "Dark")}</div>${(colours.notes || []).map((n) => `<p class="muted small">${esc(n)}</p>`).join("")}`;
+}
+
+function showBrandPreview() {
+  const box = $("#br-preview");
+  if (box) box.innerHTML = brandPreview();
+}
+
+// brandColour asks for what the draft's colours lead to, once typing stops.
+let brandTimer = 0;
+function brandColour() {
+  clearTimeout(brandTimer);
+  const d = S.brandDraft;
+  if (BRAND_COLOURS.some((c) => d[c.key].trim() && !HEX.test(d[c.key].trim()))) return;
+  const url = brandPreviewURL(d);
+  brandTimer = setTimeout(async () => {
+    try {
+      const colours = await api("GET", url);
+      if (!S.brandDraft || brandPreviewURL(S.brandDraft) !== url) return; // typed on meanwhile
+      S.brandColours = colours;
+      showBrandPreview();
+      for (const c of BRAND_COLOURS) { const pick = $(`#${c.pick}`); if (pick && !S.brandDraft[c.key].trim()) pick.value = pickerColour(c.key); }
+    } catch (_) { /* the preview stays as it was; Save says what is wrong */ }
+  }, 150);
+}
+
+// readLogo gives the chosen picture as a data: address. A large one is made
+// smaller here first: the server writes it anew as a PNG with a size limit,
+// which a JPEG or a big picture often exceeds. The server checks it either way.
+async function readLogo(file) {
+  if (!["image/png", "image/jpeg"].includes(file.type)) throw new Error("The logo must be a PNG or JPEG picture");
+  if (file.size > 10 << 20) throw new Error("This file is too big for a logo");
+  let pic;
+  try { pic = await createImageBitmap(file); } catch (_) { throw new Error("This picture could not be read"); }
+  const side = Math.max(pic.width, pic.height), thin = Math.min(pic.width, pic.height);
+  if (thin < 32) throw new Error("The logo must be at least 32 pixels wide and high");
+  if (file.type === "image/png" && side <= 1024 && file.size <= 100 << 10) {
+    return await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(new Error("This picture could not be read"));
+      r.readAsDataURL(file);
+    });
+  }
+  const canvas = document.createElement("canvas");
+  for (let want = 600; ; want *= 0.75) {
+    // Never so small that the short side drops under 32 pixels.
+    const scale = Math.min(1, 1024 / side, Math.max(want / side, 32 / thin));
+    canvas.width = Math.round(pic.width * scale);
+    canvas.height = Math.round(pic.height * scale);
+    canvas.getContext("2d").drawImage(pic, 0, 0, canvas.width, canvas.height);
+    const url = canvas.toDataURL("image/png");
+    // About 270 KB of picture, under what the server keeps.
+    if (url.length <= 360000 || want <= 128) return url;
+  }
+}
+
+function brandingSettings() {
+  if (!isAdmin()) return "";
+  const d = S.brandDraft;
+  if (!d) return `<div class="card"><div class="empty">${S.brandError ? esc(S.brandError) : loading()}</div></div>`;
+  const src = draftLogo(d);
+  const field = (id, label, value, extra, hint = "") => `<div class="field"><label for="${id}">${label}</label><input id="${id}" value="${esc(value)}" autocomplete="off" spellcheck="false" ${extra}>${hint ? `<span class="hint">${hint}</span>` : ""}</div>`;
+  const colour = (c) => `<div class="field"><label for="${c.id}">${c.label}</label>
+        <div class="colour-row"><input type="color" id="${c.pick}" aria-label="Pick the ${c.label.toLowerCase()}" value="${esc(pickerColour(c.key))}">
+          <input id="${c.id}" value="${esc(d[c.key])}" maxlength="7" placeholder="Standard" autocomplete="off" spellcheck="false">
+          <button class="btn outlined" type="button" data-br="std-colour" data-key="${c.key}" aria-label="Standard ${c.label.toLowerCase()}">Standard</button></div>
+        <span class="hint">${c.hint}</span></div>`;
+  return `<section class="card"><h2>Preview</h2><div class="card-content" id="br-preview">${brandPreview()}</div></section>
+    <form class="card" id="br-form" novalidate><h2>Name, logo and colours</h2><div class="card-content">
+      ${field("brn", "Name", d.name, `maxlength="40" placeholder="HassFleet"`, "Shown when signing in, in the header, in e-mails and in authenticator apps. Empty means HassFleet.")}
+      <div class="field"><label for="brl">Logo</label><input id="brl" type="file" accept="image/png,image/jpeg"><span class="hint">PNG or JPEG, at least 32 pixels wide and high. A large picture is made smaller. It is also the icon of the browser tab.</span></div>
+      ${src ? `<div class="logo-row"><img class="logo own" src="${esc(src)}" alt="The chosen logo"><button class="btn plain" type="button" data-br="no-logo">Remove logo</button></div>
+        <label class="check"><input type="checkbox" id="brs" ${d.show_name ? "checked" : ""}>Show the name beside the logo</label>` : ""}
+      <h3>Colours</h3>
+      ${BRAND_COLOURS.map(colour).join("")}
+      <p class="muted small">Written as # and six letters or digits. Status colours (green, amber, red, and the blue for updates) never change.</p>
+      <h3>Sign-in page</h3>
+      <p class="muted small">Anyone who can reach ${brandHtml()} sees these.</p>
+      ${field("brhl", "Headline", d.headline, `maxlength="60" placeholder="${esc(d.std_headline)}"`)}
+      ${field("brwl", "Welcome line", d.welcome, `maxlength="160" placeholder="${esc(d.std_welcome)}"`, "Empty means the standard words.")}
+      <h3>Support contact</h3>
+      <p class="muted small">Customers see this under <b>Need a hand?</b> Leave it empty to show none.</p>
+      ${field("brsn", "Support name", d.support_name, `maxlength="60"`)}
+      ${field("brsp", "Phone number", d.support_phone, `maxlength="40" type="tel"`)}
+      ${field("brse", "E-mail address", d.support_email, `maxlength="100" type="email"`)}
+      <div class="switch-row"><button class="switch" type="button" role="switch" aria-checked="${d.signin_support}" aria-label="Show support contact on the sign-in page" data-br="signin-support"></button><span>Show support contact on the sign-in page</span></div>
+      <p class="form-error" id="br-err" role="alert" hidden></p>
+    </div>
+    <div class="card-actions"><span></span><div class="right"><button class="btn plain" type="button" data-br="reset">Reset to default</button><button class="btn filled" type="submit">Save</button></div></div></form>`;
+}
+
+// brandSaved shows the new branding right away, on this page too.
+async function brandSaved(text) {
+  await loadMe();
+  await loadBranding();
+  renderShell();
+  toast(text);
+}
+
+document.addEventListener("input", (e) => {
+  const t = e.target, d = S.brandDraft;
+  if (!d || !t.closest("#br-form")) return;
+  const colour = BRAND_COLOURS.find((c) => t.id === c.id || t.id === c.pick);
+  if (colour) {
+    d[colour.key] = t.value;
+    if (t.id === colour.pick) $(`#${colour.id}`).value = t.value;
+    else if (HEX.test(t.value.trim())) $(`#${colour.pick}`).value = t.value.trim().toLowerCase();
+    return brandColour();
+  }
+  const key = { brn: "name", brhl: "headline", brwl: "welcome", brsn: "support_name", brsp: "support_phone", brse: "support_email" }[t.id];
+  if (!key) return;
+  d[key] = t.value;
+  if (["name", "headline", "welcome"].includes(key)) showBrandPreview();
+});
+
+document.addEventListener("change", async (e) => {
+  const t = e.target, d = S.brandDraft;
+  if (!d || !t.closest("#br-form")) return;
+  if (t.id === "brs") { d.show_name = t.checked; showBrandPreview(); }
+  if (t.id !== "brl" || !t.files[0]) return;
+  try {
+    d.newLogo = await readLogo(t.files[0]);
+    d.noLogo = false;
+    renderPage();
+  } catch (err) { t.value = ""; const box = $("#br-err"); box.textContent = err.message; box.hidden = false; toast(err.message); }
+});
+
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-br]"), d = S.brandDraft;
+  if (!b || !d) return;
+  if (b.dataset.br === "no-logo") { d.newLogo = ""; d.noLogo = true; $("#brl").value = ""; renderPage(); $("#brl").focus(); }
+  if (b.dataset.br === "std-colour") {
+    const c = BRAND_COLOURS.find((x) => x.key === b.dataset.key);
+    d[c.key] = "";
+    $(`#${c.id}`).value = "";
+    $(`#${c.pick}`).value = pickerColour(c.key);
+    brandColour();
+  }
+  if (b.dataset.br === "signin-support") { d.signin_support = !d.signin_support; b.setAttribute("aria-checked", String(d.signin_support)); }
+  if (b.dataset.br === "reset") {
+    if (!(await confirmDialog("Go back to the standard look?", "The name, logo, colours, words on the sign-in page and support contact are removed. Authenticator apps and passkeys set up before keep the name they have.", "Reset", true))) return;
+    try {
+      await api("DELETE", "/api/settings/brand");
+      await brandSaved("Branding reset");
+    } catch (err) { toast(err.message); }
+  }
+});
+
+document.addEventListener("submit", async (e) => {
+  if (e.target.id !== "br-form") return;
+  e.preventDefault();
+  const d = S.brandDraft;
+  if (!d) return;
+  try {
+    await api("PUT", "/api/settings/brand", {
+      name: d.name, accent: d.accent.trim(), header: d.header.trim(), highlight: d.highlight.trim(), show_name: d.show_name,
+      headline: d.headline, welcome: d.welcome, signin_support: d.signin_support,
+      support_name: d.support_name, support_phone: d.support_phone, support_email: d.support_email,
+      logo: d.newLogo ? d.newLogo.slice(d.newLogo.indexOf(",") + 1) : undefined, remove_logo: d.noLogo,
+    });
+    await brandSaved("Branding saved");
+  } catch (err) {
+    const box = $("#br-err");
+    if (!box) return toast(err.message);
+    box.textContent = err.message; box.hidden = false; box.scrollIntoView({ block: "nearest" });
+  }
+});
 
 // openChecklist is what it takes to open homes through HassFleet, and how far
 // this HassFleet is with it.
@@ -2539,7 +3063,7 @@ function openChecklist(s) {
     [false, "Wildcard certificate", `A certificate for <span class="mono">*.${esc(d)}</span> in the reverse proxy.`],
     [false, "Proxy rule", `The proxy (for example Zoraxy) sends <span class="mono">*.${esc(d)}</span> to the address of this dashboard, with WebSockets and no limit on the size of uploads (backups are large).`],
     [allowed > 0, "Connector permission", `Turn on <b>Allow opening from HassFleet</b> in the connector of each home. ${allowed} of ${plural(homes.length, "home")} with a connector allow it.`],
-    [on > 0, "Switch", `Switch it on on each home's page. ${on} switched on. For a customer's own people, also tick <b>Let their people open their homes</b> on the customer's page.`],
+    [on > 0, "Switch", `Switch it on from each home's page. ${on} switched on. For a customer's own people, also tick <b>Let their people open their homes</b> on the customer's page.`],
   ];
   return `<ul class="check-list">${steps.map(([done, t, text], n) => `<li><span class="mark ${done ? "done" : ""}">${done ? ic("check", "xs") : n + 1}</span><span><b>${t}</b><br><span class="small muted">${text}</span></span></li>`).join("")}</ul>
     ${s.open_domain ? `<p class="muted small" style="margin:0">Test opens an address under the domain and shows whether DNS, certificate and proxy lead here.</p>` : ""}`;
@@ -2551,11 +3075,13 @@ function connectorsSettings(s) {
       <div class="field"><label for="pa">Domain or IP address for connectors</label><input id="pa" value="${esc(s.public_address)}"><span class="hint">Where connectors dial in: https:// for your web proxy, or name:port for the connector port. Used in new connection keys.</span></div>
       <div class="field"><label for="ps">Check every (seconds)</label><input id="ps" type="number" min="30" max="3600" value="${esc(s.poll_seconds)}"></div>
       <div class="field"><label for="bd">Warn when the last backup is older than (days)</label><input id="bd" type="number" min="1" max="90" value="${esc(s.backup_days)}"></div>
+      <div class="field"><label for="hpc">Homes staff can add per customer</label><input id="hpc" type="number" required min="0" max="10000" value="${esc(s.limits.homes_per_customer)}"><span class="hint">Admins are not held to this.</span></div>
+      <div class="field"><label for="dpc">Of those, direct connections</label><input id="dpc" type="number" required min="0" max="10000" value="${esc(s.limits.direct_per_customer)}"><span class="hint">0 means only admins add direct connections or change their address.</span></div>
       <p class="muted small">Certificate fingerprint: <span class="mono">${esc(s.fingerprint)}</span></p>
     </div><div class="card-actions"><span></span><div class="right"><button class="btn filled" type="submit">Save</button></div></div></form>
     <form class="card" id="od-form"><h2>Open Home Assistant</h2><div class="card-content">
-      <p class="muted" style="margin-top:0">People can open a home's Home Assistant from HassFleet, also when that home cannot be reached from outside. Every home gets its own address, such as <span class="mono">julian.${esc(s.open_domain || "ha.example.com")}</span>.</p>
-      <div class="field"><label for="od">Domain for homes</label><input id="od" value="${esc(s.open_domain || "")}" placeholder="ha.example.com" autocapitalize="off" spellcheck="false"><span class="hint">Empty means nobody can open a home through HassFleet.</span></div>
+      <p class="muted" style="margin-top:0">People can open a home's Home Assistant from ${brandHtml()}, also when that home cannot be reached from outside. Every home gets its own address, such as <span class="mono">julian.${esc(s.open_domain || "ha.example.com")}</span>.</p>
+      <div class="field"><label for="od">Domain for homes</label><input id="od" value="${esc(s.open_domain || "")}" placeholder="ha.example.com" autocapitalize="off" spellcheck="false"><span class="hint">Empty means nobody can open a home through ${brandHtml()}.</span></div>
       ${openChecklist(s)}
     </div><div class="card-actions"><span></span><div class="right">${s.open_test ? `<a class="btn plain" href="${esc(s.open_test)}" target="_blank" rel="noopener noreferrer">Test</a>` : ""}<button class="btn filled" type="submit">Save</button></div></div></form>`;
 }
@@ -2564,16 +3090,20 @@ function backupSettings(s) {
   if (!isAdmin()) return "";
   const on = S.instances.filter((i) => i.copy_backups);
   const used = s.disk_total ? Math.round(((s.disk_total - s.disk_free) / s.disk_total) * 100) : null;
-  return `<form class="card" id="bk-form"><h2>Backups in HassFleet</h2><div class="card-content">
-      <div class="field"><label for="kc">Copies to keep per home</label><input id="kc" type="number" min="1" max="50" value="${esc(s.keep_copies || 3)}"><span class="hint">When there are more, the oldest copy is removed; the newest automatic copy is always kept. Lowering it removes the oldest copies right away.</span></div>
+  return `<form class="card" id="bk-form"><h2>Backups in ${brandHtml()}</h2><div class="card-content">
+      <div class="field"><label for="kc">Copies to keep per home</label><input id="kc" type="number" min="1" max="50" value="${esc(s.keep_copies || 3)}"><span class="hint">When there are more, the oldest copy is removed, or first one that a newer copy of the same day replaces; the newest automatic copy is always kept. Lowering it removes copies right away.</span></div>
+      <div class="field"><label for="cgh">Most space for the copies of one home (GB)</label><input id="cgh" type="number" required min="1" max="1000000" value="${esc(s.limits.copy_gb_home)}"></div>
+      <div class="field"><label for="cgc">Most space for the copies of one customer (GB)</label><input id="cgc" type="number" required min="1" max="1000000" value="${esc(s.limits.copy_gb_customer)}"><span class="hint">A copy that would go over is not made. Copies that are there stay.</span></div>
+      <label class="check"><input type="checkbox" id="eco" ${s.encrypted_copies_only ? "checked" : ""}>Only keep encrypted copies</label>
+      <p class="muted small">A home whose backups have no encryption key then gets no copies.${s.copies_plain ? ` <span class="warn-text">${s.copies_plain} cop${s.copies_plain === 1 ? "y" : "ies"} here ${s.copies_plain === 1 ? "is" : "are"} not encrypted.</span>` : ""}</p>
     </div>
     <div class="kv">
       <div class="k">Stored</div><div>${s.copies ? `${s.copies} cop${s.copies === 1 ? "y" : "ies"} · ${sizeText(s.copies_size)}` : "No copies yet"}</div>
-      ${used !== null ? `<div class="k">Free space</div><div>${sizeText(s.disk_free)} free on the disk of HassFleet<div class="meter ${used >= DISK_FULL ? "high" : ""}"><span style="width:${used}%"></span></div></div>` : ""}
+      ${used !== null ? `<div class="k">Free space</div><div>${sizeText(s.disk_free)} free on the disk of ${brandHtml()}<div class="meter ${used >= DISK_FULL ? "high" : ""}"><span style="width:${used}%"></span></div></div>` : ""}
       <div class="k">Copy automatically</div><div>${on.length ? on.slice(0, 8).map((i) => `<a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a>`).join(", ") + (on.length > 8 ? ` and ${on.length - 8} more` : "") : "None yet. Switch it on in the Backups card of a home."}</div>
     </div>
     <div class="card-actions"><span class="muted">A failed or damaged copy is sent as a backup notification</span><div class="right"><button class="btn filled" type="submit">Save</button></div></div></form>
-    <form class="card" id="sb-form"><h2>HassFleet's own backup</h2>
+    <form class="card" id="sb-form"><h2>${brandHtml()}'s own backup</h2>
     <div class="li short"><span class="avatar-ic blue">${ic("shield")}</span><div class="txt"><div class="t1">Homes, people, settings and keys</div><div class="t2">Without it, every connector needs a new key when this machine breaks.</div></div></div>
     <div class="kv">
       <div class="k">Last download</div><div>${s.self_backup_at ? esc(ago(s.self_backup_at)) : `<span class="warn-text">Never</span>`}</div>
@@ -2583,7 +3113,7 @@ function backupSettings(s) {
       <div class="field"><label for="sbp">Password for the backup</label><input id="sbp" type="password" autocomplete="new-password" minlength="10" maxlength="200" required><span class="hint">At least 10 characters. Without this password the backup cannot be opened.</span></div>
       <div class="field"><label for="sbp2">Repeat password</label><input id="sbp2" type="password" autocomplete="new-password" maxlength="200" required></div>
     </div>
-    <div class="card-actions"><span class="muted">Restore it in the setup of a new HassFleet</span><div class="right"><button class="btn filled" type="submit">${ic("download", "xs")}Download</button></div></div></form>`;
+    <div class="card-actions"><span class="muted">Restore it in the setup of a new ${brandHtml()}</span><div class="right"><button class="btn filled" type="submit">${ic("download", "xs")}Download</button></div></div></form>`;
 }
 
 // ---- single sign-on ----------------------------------------------------------------------
@@ -2627,14 +3157,14 @@ function ssoResult() {
   try { back = JSON.parse(sessionStorage.getItem("hf-after-sso") || "null"); sessionStorage.removeItem("hf-after-sso"); } catch (_) { /* none */ }
   if (back && !String(back.hash).startsWith("#/")) back.hash = "";
   if (code !== null || back) history.replaceState(null, "", location.pathname + ((back && back.hash) || location.hash));
-  const error = code === null ? "" : Object.hasOwn(SSO_ERRORS, code) ? SSO_ERRORS[code]() : "Single sign-on did not work.";
+  const error = code === null ? "" : Object.hasOwn(SSO_ERRORS, code) ? named(SSO_ERRORS[code]()) : "Single sign-on did not work.";
   return { error, purpose: back && back.purpose };
 }
 
 async function loadSSO() {
   S.ssoDraft = null;
   S.ssoTest = null;
-  S.sso = await api("GET", "/api/settings/sso").catch((err) => ({ error: err.message }));
+  S.sso = await api("GET", "/api/settings/sso").catch((err) => (S.sso && !S.sso.error ? S.sso : { error: err.message }));
 }
 
 // readSSOForm keeps what was typed, so a refresh does not lose it.
@@ -2653,7 +3183,7 @@ const callbackURL = (base) => base ? base.replace(/\/+$/, "") + "/api/sso/callba
 function ssoSettings() {
   if (!isAdmin()) return "";
   const s = S.sso;
-  if (!s) return `<div class="card"><div class="empty">Loading…</div></div>`;
+  if (!s) return `<div class="card"><div class="empty">${loading()}</div></div>`;
   if (s.error) return `<div class="card"><div class="empty">${esc(s.error)}</div></div>`;
   const d = S.ssoDraft || { ...s, base_url: s.base_url || location.origin, client_secret: "" };
   const cb = callbackURL(d.base_url) || s.callback_url || "";
@@ -2663,8 +3193,8 @@ function ssoSettings() {
   const withGroup = S.groups.filter((g) => g.sso_group);
   return `<form class="card" id="sso-form" autocomplete="off" novalidate><h2>Provider</h2><div class="card-content">
       <label class="check"><input type="checkbox" id="so-on" ${d.enabled ? "checked" : ""}>Let people sign in with this provider</label>
-      <p class="muted small" style="margin:0 0 16px">Signing in with a HassFleet password keeps working, so you can always get in when the provider is down.</p>
-      ${field("so-base", "Address of HassFleet", d.base_url, "The address people open HassFleet at.", `type="url" placeholder="https://hassfleet.example.com"`)}
+      <p class="muted small" style="margin:0 0 16px">Signing in with a ${brandHtml()} password keeps working, so you can always get in when the provider is down.</p>
+      ${field("so-base", `Address of ${brandHtml()}`, d.base_url, `The address people open ${brandHtml()} at.`, `type="url" placeholder="https://hassfleet.example.com"`)}
       <div class="field"><label for="so-cb">Callback URL (redirect URI)</label><div class="copybox" style="margin:0"><span class="mono" id="so-cb">${esc(cb)}</span><button type="button" class="icon-btn" data-a="copy-callback" aria-label="Copy the callback URL">${ic("copy", "s")}</button></div><span class="hint">Enter exactly this at the provider.</span></div>
       ${field("so-label", "Name on the sign-in button", d.label, "", `maxlength="60" placeholder="Authentik"`)}
       ${field("so-issuer", "Issuer address", d.issuer, "In Authentik: the provider's OpenID Configuration Issuer.", `type="url" placeholder="https://auth.example.com/application/o/hassfleet/"`)}
@@ -2673,7 +3203,7 @@ function ssoSettings() {
         <div class="grow"><div class="field"><label for="so-secret">Client secret</label><input id="so-secret" type="password" autocomplete="new-password" value="${esc(d.client_secret || "")}" placeholder="${s.has_secret ? "Saved; type to replace" : ""}"><span class="hint">Stored encrypted.</span></div></div>
       </div>
       <div class="row2">
-        <div class="grow">${field("so-admin", "Admin group", d.admin_group, "Members become admins of HassFleet.")}</div>
+        <div class="grow">${field("so-admin", "Admin group", d.admin_group, `Members become admins of ${brandHtml()}.`)}</div>
         <div class="grow">${field("so-claim", "Groups claim", d.groups_claim, "Where the provider lists a person's groups.", `placeholder="groups"`)}</div>
       </div>
       ${scopes}
@@ -2703,11 +3233,12 @@ async function testSSO() {
 async function saveSSO() {
   const d = readSSOForm();
   if (!d) return;
-  const v = await stepUpDialog("Save single sign-on", "This decides who can sign in to HassFleet. Confirm it's you.", "Save");
-  if (!v) return;
-  const body = { ...d, password: v.password, code: v.code };
-  if (d.extra_scopes !== undefined && Array.isArray(S.sso.extra_scopes)) body.extra_scopes = d.extra_scopes.split(/[\s,]+/).filter(Boolean);
-  await api("PUT", "/api/settings/sso", body);
+  const done = await stepUpDialog("Save single sign-on", `This decides who can sign in to ${brandHtml()}. Confirm it's you.`, "Save", (v) => {
+    const body = { ...d, password: v.password, code: v.code };
+    if (d.extra_scopes !== undefined && Array.isArray(S.sso.extra_scopes)) body.extra_scopes = d.extra_scopes.split(/[\s,]+/).filter(Boolean);
+    return api("PUT", "/api/settings/sso", body);
+  });
+  if (!done) return;
   await loadSSO();
   await loadMe();
   toast("Single sign-on saved");
@@ -2715,20 +3246,22 @@ async function saveSSO() {
 
 // downloadSelfBackup asks who it is, then saves the encrypted file.
 async function downloadSelfBackup(backupPassword) {
-  const v = await stepUpDialog("Download HassFleet's own backup", "The file holds the keys to your homes, so confirm it's you.", "Download");
-  if (!v) return false;
-  const res = await fetch("/api/self-backup", {
-    method: "POST", credentials: "same-origin", headers: { "X-HassFleet": "1", "Content-Type": "application/json" },
-    body: JSON.stringify({ backup_password: backupPassword, password: v.password, code: v.code }),
+  const done = await stepUpDialog(`Download ${brandHtml()}'s own backup`, "The file holds the keys to your homes, so confirm it's you.", "Download", async (v) => {
+    const res = await fetch("/api/self-backup", {
+      method: "POST", credentials: "same-origin", headers: { "X-HassFleet": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ backup_password: backupPassword, password: v.password, code: v.code }),
+    }).catch(() => { throw unreachable(); });
+    if (!res.ok) {
+      const out = (await res.json().catch(() => null)) || {};
+      if (res.status === 403 && out.sso_confirm) confirmWithSSO(out.sso_confirm);
+      throw new Error(sentence(out.error || `Request failed (${res.status})`));
+    }
+    return { disposition: res.headers.get("Content-Disposition") || "", file: await res.blob() };
   });
-  if (!res.ok) {
-    const out = (await res.json().catch(() => null)) || {};
-    if (res.status === 403 && out.sso_confirm) confirmWithSSO(out.sso_confirm);
-    throw new Error(sentence(out.error || `Request failed (${res.status})`));
-  }
-  const name = (/filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "") || [])[1] || "hassfleet.hfbackup";
+  if (!done) return false;
+  const name = (/filename="([^"]+)"/.exec(done.out.disposition) || [])[1] || "hassfleet.hfbackup";
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(await res.blob());
+  a.href = URL.createObjectURL(done.out.file);
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
@@ -2778,7 +3311,7 @@ async function sendWeekly() {
 }
 
 async function loadNotify() {
-  S.notify = await api("GET", "/api/notify").catch(() => null);
+  S.notify = await api("GET", "/api/notify").catch(() => S.notify);
   S.notifyDraft = null;
   const n = S.notify;
   if (n && n.ha_instance && !(S.notifyServices || {})[n.ha_instance]) loadNotifyServices(n.ha_instance, false);
@@ -2811,22 +3344,26 @@ function readNotifyForm() {
   };
 }
 
-function channelState(n, ch) {
+// Older messages said instance where HassFleet now says home.
+const homeWords = (s) => sentence(named(String(s || "").replace(/\binstance\b/g, "home")));
+// said is an error the form shows already.
+function channelState(n, ch, said = "") {
   const err = (n.last_error || {})[ch], sent = (n.last_sent || {})[ch];
-  if (err) return `<p class="err-text" style="margin:8px 0 0;font-size:14px">Last try failed: ${esc(err)}</p>`;
-  if (sent) return `<p class="muted" style="margin:8px 0 0;font-size:14px">Last sent ${esc(ago(sent))}.</p>`;
+  if (err) return homeWords(err).toLowerCase() === homeWords(said).toLowerCase() ? "" : `<p class="err-text" style="margin:8px 0 0;font-size:14px">Last try failed: ${esc(homeWords(err))}</p>`;
+  if (sent) return `<p class="muted" style="margin:8px 0 0;font-size:14px">Last sent ${esc(whenText(sent))}.</p>`;
   return "";
 }
 
 function notifySettings() {
   if (!isAdmin()) return "";
   const n = S.notifyDraft || S.notify;
-  if (!n) return `<div class="card"><div class="empty">Loading…</div></div>`;
+  if (!n) return `<div class="card"><div class="empty">${loading()}</div></div>`;
   const svc = (S.notifyServices || {})[n.ha_instance] || {};
   const insts = (S.instances || []).slice().sort(byName);
   let svcField;
   if (!n.ha_instance) svcField = `<select id="nhs" class="select" disabled><option value="">Choose a home first</option></select>`;
-  else if (svc.loading) svcField = `<select id="nhs" class="select" disabled><option value="${esc(n.ha_service)}">Loading…</option></select>`;
+  // Not disabled while it loads: Tab from the home would lose the keyboard.
+  else if (svc.loading) svcField = `<select id="nhs" class="select"><option value="${esc(n.ha_service)}">Loading…</option></select>`;
   else if (svc.error) svcField = `<select id="nhs" class="select"><option value="${esc(n.ha_service)}">${esc(n.ha_service || "—")}</option></select><span class="hint err-text">${esc(svc.error)}</span>`;
   else {
     const list = svc.list || [];
@@ -2849,7 +3386,7 @@ function notifySettings() {
         <div class="field"><label for="nhi">Home</label><select id="nhi" class="select"><option value="">Choose…</option>${insts.map((i) => `<option value="${esc(i.id)}" ${i.id === n.ha_instance ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select>
           <span class="hint">Pick a home that is online most of the time. Needs connector 0.5.0 or later.</span></div>
         <div class="field"><label for="nhs">Notify service</label>${svcField}</div>
-        ${channelState(n, "ha")}
+        ${channelState(n, "ha", svc.error)}
       </div>
     </div><div class="card-actions"><span></span><div class="right"><button class="btn outlined" type="button" data-nt="test-ha" ${n.ha_enabled ? "" : "disabled"}>Send test</button></div></div></section>
 
@@ -2866,7 +3403,7 @@ function notifySettings() {
           <div class="field grow"><label for="nmu">Username</label><input id="nmu" value="${esc(n.mail_user)}" autocomplete="off"><span class="hint">Leave empty if the server needs no sign-in.</span></div>
           <div class="field grow"><label for="nmw">Password</label><input id="nmw" type="password" value="${esc(n.mail_password || "")}" autocomplete="new-password" placeholder="${n.has_password ? "Saved; type to replace" : ""}"><span class="hint">Stored encrypted.</span></div>
         </div>
-        <div class="field"><label for="nmf">From</label><input id="nmf" value="${esc(n.mail_from)}" placeholder="HassFleet <fleet@example.com>"></div>
+        <div class="field"><label for="nmf">From</label><input id="nmf" value="${esc(n.mail_from)}" placeholder="${brandHtml()} &lt;fleet@example.com&gt;"></div>
         <div class="field"><label for="nmt">To</label><input id="nmt" value="${esc((n.mail_to || []).join(", "))}" placeholder="you@example.com"><span class="hint">Separate more addresses with commas.</span></div>
         ${channelState(n, "mail")}
       </div>
@@ -2967,9 +3504,10 @@ function showWhatsNew(all = false) {
 
 function aboutPage() {
   const v = S.me.version;
-  return `<section class="card"><div class="about-head"><img src="icon.svg" alt="" width="48" height="48">
+  return `<section class="card"><div class="about-head">${MARK}
       <div><div class="t1">HassFleet</div><div class="muted">Look after many Home Assistants from one place</div></div>
       <span class="tag big">${esc(v)}</span></div>
+      <div class="card-content muted small">HassFleet is open source under the MIT licence. Copyright (c) 2026 Mirano. Copyright (c) 2026 TheTractorHacker.</div>
       <div class="card-actions"><span></span><div class="right">
         <button class="btn outlined" data-a="whats-new">${ic("star", "xs")}What's new</button>
         <a class="btn plain" href="${REPO}${known(v) ? `/releases/tag/v${encodeURIComponent(v)}` : "/releases"}" target="_blank" rel="noopener">${ic("open", "xs")}Release notes</a>
@@ -2979,13 +3517,13 @@ function aboutPage() {
 }
 
 async function loadSettings() {
-  S.settings = isCustomer() ? null : await api("GET", "/api/settings").catch(() => null);
-  S.security = await api("GET", "/api/security").catch(() => null);
+  S.settings = isCustomer() ? null : await api("GET", "/api/settings").catch(() => S.settings);
+  S.security = await api("GET", "/api/security").catch(() => S.security);
 }
 
 function securityCard() {
   const sec = S.security;
-  if (!sec) return `<section class="card"><div class="empty">Loading…</div></section>`;
+  if (!sec) return `<section class="card"><div class="empty">${loading()}</div></section>`;
   const pk = sec.passkeys || [];
   const others = sec.sessions > 1 ? `<button class="btn plain" data-sec="others">Log out other sessions</button>` : "";
   if (!hasPassword()) return `<section class="card"><h2>Sessions</h2><div class="card-actions"><span class="muted">${sec.sessions} active session${sec.sessions === 1 ? "" : "s"}</span><div class="right">${others}</div></div></section>`;
@@ -2993,8 +3531,8 @@ function securityCard() {
     <div class="li short"><span class="avatar-ic blue">${ic("shield")}</span><div class="txt"><div class="t1">Two-factor sign-in is on</div>
       <div class="t2">${sec.recovery_left} of 10 recovery codes left${sec.recovery_left < 3 ? ` · <span class="err-text">make new ones</span>` : ""}</div></div></div>
     <div class="li short"><span class="avatar-ic">${ic("key")}</span><div class="txt"><div class="t1">Passkeys</div>
-      <div class="t2">${passkeysAvailable() ? "Sign in with your fingerprint, face or device PIN. A passkey replaces password and code." : "Passkeys need HTTPS. Open HassFleet through its HTTPS address (for example via your reverse proxy) to add one."}</div></div></div>
-    ${pk.map((p) => `<div class="li short sub"><div class="txt"><div class="t1">${esc(p.name)}</div><div class="t2">${esc(p.rp_id)} · added ${esc(new Date(p.created).toLocaleDateString())}${p.last_used ? ` · last used ${esc(ago(p.last_used))}` : " · never used"}</div></div>
+      <div class="t2">${passkeysAvailable() ? "Sign in with your fingerprint, face or device PIN. A passkey replaces password and code." : `Passkeys need HTTPS. Open ${brandHtml()} through its HTTPS address (for example via your reverse proxy) to add one.`}</div></div></div>
+    ${pk.map((p) => `<div class="li short sub"><div class="txt"><div class="t1">${esc(p.name)}</div><div class="t2">${esc(p.rp_id)} · added ${esc(dateText(p.created, true))}${p.last_used ? ` · last used ${esc(whenText(p.last_used))}` : " · never used"}</div></div>
       <button class="btn danger" data-sec="pk-del" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Remove</button></div>`).join("")}
     <div class="card-actions"><span class="muted">${sec.sessions} active session${sec.sessions === 1 ? "" : "s"}</span><div class="right">
       ${others}
@@ -3005,31 +3543,111 @@ function securityCard() {
 }
 
 // stepUpDialog asks for the password and a code again before a sensitive
-// change. Resolves to {password, code, name} or null. An account without a
+// change, and makes the change from inside the dialog: a typo shows there, and
+// nothing typed before is lost. run gets {password, code, name}. Resolves to
+// {out}, what run gave, or to null when it was cancelled. An account without a
 // password has nothing to type here. When it has to sign in again at the
 // provider, nothing is asked: the server's refusal brings up confirmWithSSO.
 // Once confirmed, it is only asked to go on.
-async function stepUpDialog(title, text, okLabel, extra = "") {
+async function stepUpDialog(title, text, okLabel, run, extra = "") {
   // Whether it is confirmed changes with time, so ask again for those.
   if (!S.security || !hasPassword()) S.security = await api("GET", "/api/security").catch(() => S.security);
   const pw = hasPassword();
-  if (!pw && !extra && !(S.security.sso && S.security.sso.confirmed)) return { password: "", code: "", name: "" };
+  if (!pw && !extra && !(S.security.sso && S.security.sso.confirmed)) return { out: await run({ password: "", code: "", name: "" }) };
   return new Promise((resolve) => {
+    let busy = false;
     const d = openDialog(title, `<p class="muted" style="margin-top:0">${text}</p>
-      <form id="su-form">${extra}
+      <form id="su-form" novalidate>${extra}
         ${pw ? `<div class="field"><label for="sup">Password</label><input id="sup" type="password" autocomplete="current-password"></div>
         <div class="field"><label for="suc">Code from your authenticator app</label><input id="suc" inputmode="numeric" autocomplete="one-time-code" maxlength="9"><span class="hint">Or a recovery code.</span></div>` : ""}
+        <p class="form-error" id="su-error" role="alert" hidden></p>
         <button type="submit" hidden></button>
       </form>`,
-      `<button class="btn plain" data-x="cancel">Cancel</button><button class="btn filled" data-x="ok">${okLabel}</button>`);
+      `<button class="btn plain" data-x="cancel">Cancel</button><button class="btn filled" data-x="ok">${okLabel}</button>`,
+      () => { if (!busy) resolve(null); });
     (extra ? $("#suname") : pw ? $("#sup") : d.actions.querySelector("[data-x=ok]")).focus();
-    const done = (v) => { closeDialog(); resolve(v); };
-    const ok = () => done({ password: pw ? $("#sup").value : "", code: pw ? $("#suc").value.trim() : "", name: $("#suname") ? $("#suname").value.trim() : "" });
-    d.actions.querySelector("[data-x=cancel]").onclick = () => done(null);
-    d.actions.querySelector("[data-x=ok]").onclick = ok;
+    const button = d.actions.querySelector("[data-x=ok]");
+    const ok = async () => {
+      if (busy) return;
+      const v = { password: pw ? $("#sup").value : "", code: pw ? $("#suc").value.trim() : "", name: $("#suname") ? $("#suname").value.trim() : "" };
+      const error = d.body.querySelector("#su-error");
+      error.hidden = true;
+      busy = true; button.disabled = true;
+      try {
+        resolve({ out: await run(v) });
+        if (d.el.isConnected) closeDialog();
+      } catch (err) {
+        busy = false; button.disabled = false;
+        // Gone: cancelled meanwhile, or the provider's question took its place.
+        if (!d.el.isConnected) { resolve(null); toast(err.message); return; }
+        error.textContent = err.message;
+        error.hidden = false;
+        if (pw) { $("#suc").value = ""; $("#sup").select(); }
+      }
+    };
+    d.actions.querySelector("[data-x=cancel]").onclick = closeDialog;
+    button.onclick = ok;
     $("#su-form").onsubmit = (e) => { e.preventDefault(); ok(); };
-    d.el.querySelector("[data-close]").onclick = () => done(null);
   });
+}
+
+// confirmItsYou gets this session confirmed, which downloading a backup copy
+// and removing a home ask for. Resolves to true once it is; it then counts for
+// a few minutes. An account without a password signs in at the provider again
+// and then does the step once more.
+async function confirmItsYou(title, text, okLabel) {
+  S.security = await api("GET", "/api/security");
+  if (S.security.unlocked) return true;
+  if (!hasPassword()) {
+    await api("POST", "/api/security/confirm", {}).catch((err) => { toast(err.message); });
+    return false;
+  }
+  const passkey = passkeysAvailable() && (S.security.passkeys || []).some((p) => p.rp_id === location.hostname);
+  return new Promise((resolve) => {
+    const d = openDialog(title, `<p class="muted" style="margin-top:0">${text}</p>
+      <form id="cf-form" novalidate>
+        <div class="field"><label for="cfp">Password</label><input id="cfp" type="password" autocomplete="current-password"></div>
+        <div class="field"><label for="cfc">Code from your authenticator app</label><input id="cfc" inputmode="numeric" autocomplete="one-time-code" maxlength="9"><span class="hint">Or a recovery code.</span></div>
+        <p class="form-error" id="cf-error" hidden></p>
+        <button type="submit" hidden></button>
+      </form>`,
+      `<button class="btn plain" data-x="cancel">Cancel</button>${passkey ? `<button class="btn plain" data-x="passkey">${ic("key", "xs")}Use a passkey</button>` : ""}<button class="btn filled" data-x="ok">${okLabel}</button>`,
+      () => resolve(false));
+    const done = (v) => { resolve(v); if (d.el.isConnected) closeDialog(); };
+    const fail = (err) => {
+      const at = d.body.querySelector("#cf-error");
+      at.textContent = err.name === "NotAllowedError" ? "Cancelled" : err.message;
+      at.hidden = false;
+    };
+    const ok = async () => {
+      try {
+        await api("POST", "/api/security/confirm", { password: $("#cfp").value, code: $("#cfc").value.trim() });
+        done(true);
+      } catch (err) { fail(err); }
+    };
+    d.actions.querySelector("[data-x=cancel]").onclick = () => done(false);
+    d.actions.querySelector("[data-x=ok]").onclick = ok;
+    if (passkey) d.actions.querySelector("[data-x=passkey]").onclick = async () => {
+      try {
+        const begin = await api("POST", "/api/security/confirm/passkey/begin");
+        const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
+        await api("POST", "/api/security/confirm/passkey/finish", assertionJSON(cred));
+        done(true);
+      } catch (err) { fail(err); }
+    };
+    d.body.querySelector("#cf-form").onsubmit = (e) => { e.preventDefault(); ok(); };
+    $("#cfp").focus();
+  });
+}
+
+async function downloadCopy(inst, copy) {
+  try {
+    if (!(await confirmItsYou("Download this copy", `A backup copy holds everything of ${esc(inst.name)}, including passwords. Confirm it's you.`, "Download"))) return;
+  } catch (err) { toast(err.message); return; }
+  const a = document.createElement("a");
+  a.href = `/api/instances/${encodeURIComponent(inst.id)}/copies/${encodeURIComponent(copy)}`;
+  a.download = "";
+  a.click();
 }
 
 function showCodesDialog(title, text, codes) {
@@ -3039,58 +3657,68 @@ function showCodesDialog(title, text, codes) {
   d.actions.querySelector("[data-x=done]").onclick = closeDialog;
 }
 
+// scanDialog shows the new authenticator's QR code and takes its first code.
+// Resolves to the new recovery codes, or null when it was closed.
+function scanDialog(t) {
+  return new Promise((resolve) => {
+    const d = openDialog("Scan the new QR code", `<form id="rtc-form" novalidate><div class="qr"><img src="${esc(t.qr)}" alt="QR code" width="180" height="180"></div>
+      <p class="muted" style="font-size:14px">Key: <span class="mono">${esc(t.secret.replace(/(.{4})/g, "$1 ").trim())}</span></p>
+      <div class="field"><label for="rtc">Code from the new app</label><input id="rtc" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div>
+      <p class="form-error" id="rtc-error" role="alert" hidden></p></form>`,
+      `<button class="btn plain" type="button" data-x="cancel">Cancel</button><button class="btn filled" type="submit" form="rtc-form">Verify</button>`, () => resolve(null));
+    $("#rtc").focus();
+    d.actions.querySelector("[data-x=cancel]").onclick = closeDialog;
+    $("#rtc-form").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api("POST", "/api/2fa/confirm", { code: $("#rtc").value.trim() });
+        resolve(r.recovery_codes);
+        if (d.el.isConnected) closeDialog();
+      } catch (err) {
+        const box = d.body.querySelector("#rtc-error");
+        box.textContent = err.message; box.hidden = false;
+        $("#rtc").select();
+      }
+    };
+  });
+}
+
 async function securityAction(kind, el) {
   try {
     if (kind === "sso-link") {
-      const v = await stepUpDialog(`Connect ${esc(ssoLabel())}`, "Who signs in there gets into this account. Confirm it's you.", "Continue");
-      if (!v) return;
-      await api("POST", "/api/sso/link", { password: v.password, code: v.code });
+      const done = await stepUpDialog(`Connect ${esc(ssoLabel())}`, "Who signs in there gets into this account. Confirm it's you.", "Continue",
+        (v) => api("POST", "/api/sso/link", { password: v.password, code: v.code }));
+      if (!done) return;
       return goSSO("/api/sso/start?purpose=link", "#/settings/security", "link");
     } else if (kind === "sso-unlink") {
-      const v = await stepUpDialog(`Disconnect ${esc(ssoLabel())}?`, "You sign in with your password and authenticator app again. Your other sessions are logged out. Confirm it's you.", "Disconnect");
-      if (!v) return;
-      await api("DELETE", "/api/sso/link", { password: v.password, code: v.code });
+      const done = await stepUpDialog(`Disconnect ${esc(ssoLabel())}?`, "You sign in with your password and authenticator app again. Your other sessions are logged out. Confirm it's you.", "Disconnect",
+        (v) => api("DELETE", "/api/sso/link", { password: v.password, code: v.code }));
+      if (!done) return;
       toast("Disconnected");
     } else if (kind === "others") {
       await api("POST", "/api/security/logout-others");
       toast("Other sessions logged out");
     } else if (kind === "recovery") {
-      const v = await stepUpDialog("New recovery codes", "Your old recovery codes stop working.", "Make new codes");
-      if (!v) return;
-      const r = await api("POST", "/api/security/recovery", v);
-      showCodesDialog("Your new recovery codes", "Each code works once. Store them somewhere safe.", r.recovery_codes);
+      const done = await stepUpDialog("New recovery codes", "Your old recovery codes stop working.", "Make new codes", (v) => api("POST", "/api/security/recovery", v));
+      if (!done) return;
+      showCodesDialog("Your new recovery codes", "Each code works once. Store them somewhere safe.", done.out.recovery_codes);
     } else if (kind === "totp") {
-      const v = await stepUpDialog("Replace authenticator", "You will scan a new QR code. The current app stops working once the new one is confirmed.", "Continue");
-      if (!v) return;
-      const t = await api("POST", "/api/2fa/begin", v);
-      const d = openDialog("Scan the new QR code", `<div class="qr"><img src="${esc(t.qr)}" alt="QR code" width="180" height="180"></div>
-        <p class="muted" style="font-size:14px">Key: <span class="mono">${esc(t.secret.replace(/(.{4})/g, "$1 ").trim())}</span></p>
-        <div class="field"><label for="rtc">Code from the new app</label><input id="rtc" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div>`,
-        `<button class="btn plain" data-x="cancel">Cancel</button><button class="btn filled" data-x="ok">Verify</button>`);
-      $("#rtc").focus();
-      d.actions.querySelector("[data-x=cancel]").onclick = closeDialog;
-      await new Promise((resolve) => {
-        d.actions.querySelector("[data-x=ok]").onclick = async () => {
-          try {
-            const r = await api("POST", "/api/2fa/confirm", { code: $("#rtc").value.trim() });
-            closeDialog();
-            showCodesDialog("Your new recovery codes", "The authenticator is replaced and other sessions are logged out. Your recovery codes are new too.", r.recovery_codes);
-            resolve();
-          } catch (err) { toast(err.message); }
-        };
-      });
+      const done = await stepUpDialog("Replace authenticator", "You will scan a new QR code. The current app stops working once the new one is confirmed.", "Continue", (v) => api("POST", "/api/2fa/begin", v));
+      if (!done) return;
+      const codes = await scanDialog(done.out);
+      if (codes) showCodesDialog("Your new recovery codes", "The authenticator is replaced and other sessions are logged out. Your recovery codes are new too.", codes);
     } else if (kind === "pk-add") {
-      const v = await stepUpDialog("Add a passkey", "Confirm it's you, then follow your browser or phone.", "Continue",
+      const done = await stepUpDialog("Add a passkey", "Confirm it's you, then follow your browser or phone.", "Continue",
+        async (v) => ({ name: v.name, options: await api("POST", "/api/passkeys/begin", { password: v.password, code: v.code }) }),
         `<div class="field"><label for="suname">Name</label><input id="suname" placeholder="e.g. iPhone, YubiKey, Windows Hello" maxlength="60"></div>`);
-      if (!v) return;
-      const opts = await api("POST", "/api/passkeys/begin", { password: v.password, code: v.code });
-      const cred = await navigator.credentials.create({ publicKey: creationOptions(opts.publicKey) });
-      await api("POST", `/api/passkeys/finish?name=${encodeURIComponent(v.name || "Passkey")}`, attestationJSON(cred));
+      if (!done) return;
+      const cred = await navigator.credentials.create({ publicKey: creationOptions(done.out.options.publicKey) });
+      await api("POST", `/api/passkeys/finish?name=${encodeURIComponent(done.out.name || "Passkey")}`, attestationJSON(cred));
       toast("Passkey added");
     } else if (kind === "pk-del") {
-      const v = await stepUpDialog(`Remove ${esc(el.dataset.name)}?`, "You can no longer sign in with this passkey.", "Remove");
-      if (!v) return;
-      await api("DELETE", `/api/passkeys/${encodeURIComponent(el.dataset.id)}`, v);
+      const done = await stepUpDialog(`Remove ${esc(el.dataset.name)}?`, "You can no longer sign in with this passkey.", "Remove",
+        (v) => api("DELETE", `/api/passkeys/${encodeURIComponent(el.dataset.id)}`, v));
+      if (!done) return;
       toast("Passkey removed");
     }
   } catch (err) {
@@ -3143,20 +3771,20 @@ function signInText(x) {
     if (x.passkeys) parts.push(plural(x.passkeys, "passkey"));
     if (x.sso) parts.push(`${esc(ssoLabel())} connected`);
   }
-  parts.push(x.last_login ? `last login ${esc(ago(x.last_login))}` : "never logged in");
+  parts.push(x.last_login ? `last login ${esc(whenText(x.last_login))}` : "never logged in");
   return parts.join(" · ");
 }
 
 // ---- users page ----------------------------------------------------------------------
 
 async function loadUsers() {
-  S.users = await api("GET", "/api/users").catch(() => null);
+  S.users = await api("GET", "/api/users").catch(() => S.users);
   S.allGroups = S.groups;
 }
 
 function usersPage() {
   const u = S.users;
-  if (!u) return `<div class="card"><div class="empty">Loading…</div></div>`;
+  if (!u) return `<div class="card"><div class="empty">${loading()}</div></div>`;
   const q = filterText("people");
   const found = u.users.filter((x) => !q || [x.username, accessSummary(x)].join(" ").toLowerCase().includes(q));
   const row = (x) => `
@@ -3199,10 +3827,10 @@ function accessDialog(title, init, okLabel) {
       <option value="">No access</option>${LEVELS.map((l) => `<option value="${l}" ${cur[key] === l ? "selected" : ""}>${LEVEL_LABEL[l]}</option>`).join("")}</select>`;
     const groups = S.groups.map((g) => {
       const n = homesOf(g.id).length;
-      return `<div class="acc-row" data-name="${esc(g.name.toLowerCase())}"><span>${ic("folder", "s")}<b>${esc(g.name)}</b> <span class="muted">${plural(n, "home")}</span></span>${sel(`g:${g.id}`, g.name)}</div>`;
+      return `<div class="acc-row" data-name="${esc(g.name.toLowerCase())}"><span>${ic("folder", "s")}<span><b>${esc(g.name)}</b><small>${plural(n, "home")}</small></span></span>${sel(`g:${g.id}`, g.name)}</div>`;
     }).join("");
     const insts = [...S.instances].sort((a, b) => (groupName(a.group) || "￿").localeCompare(groupName(b.group) || "￿") || byName(a, b))
-      .map((i) => `<div class="acc-row" data-name="${esc(`${i.name} ${groupName(i.group)}`.toLowerCase())}"><span>${esc(i.name)}${i.group ? ` <span class="muted">· ${esc(groupName(i.group))}</span>` : ""}</span>${sel(`i:${i.id}`, i.name)}</div>`).join("");
+      .map((i) => `<div class="acc-row" data-name="${esc(`${i.name} ${groupName(i.group)}`.toLowerCase())}"><span><span>${esc(i.name)}${i.group ? `<small>${esc(groupName(i.group))}</small>` : ""}</span></span>${sel(`i:${i.id}`, i.name)}</div>`).join("");
     const choice = (v, t1, t2) => `<label class="choice"><input type="radio" name="role" value="${v}" ${init.role === v ? "checked" : ""}><div><div class="t1">${t1}</div><div class="t2">${t2}</div></div></label>`;
     const d = openDialog(esc(title), `
       <div class="choices">
@@ -3220,16 +3848,15 @@ function accessDialog(title, init, okLabel) {
         ${insts ? `<h3 class="acc-h">Single homes</h3><p class="muted acc-note">Adds to what the home's customer gives. The highest level counts.</p>
           ${S.instances.length > 8 ? `<label class="fbox">${ic("magnify", "s")}<input type="search" data-dfilter placeholder="Search homes" aria-label="Search homes"></label>` : ""}${insts}` : `<p class="muted">Add homes first.</p>`}
       </div>`,
-      `<button class="btn plain" data-x="cancel">Cancel</button><button class="btn filled" data-x="ok">${esc(okLabel)}</button>`);
+      `<button class="btn plain" data-x="cancel">Cancel</button><button class="btn filled" data-x="ok">${esc(okLabel)}</button>`, () => resolve(null));
     d.el.querySelector(".dialog").classList.add("wide-dialog");
     d.body.addEventListener("change", (e) => {
       if (e.target.name !== "role") return;
       $("#acc-rights").hidden = e.target.value !== "user";
       $("#acc-cust").hidden = e.target.value !== "customer";
     });
-    const done = (v) => { closeDialog(); resolve(v); };
+    const done = (v) => { resolve(v); closeDialog(); };
     d.actions.querySelector("[data-x=cancel]").onclick = () => done(null);
-    d.el.querySelector("[data-close]").onclick = () => done(null);
     d.actions.querySelector("[data-x=ok]").onclick = () => {
       const role = d.body.querySelector("input[name=role]:checked").value;
       if (role === "customer") return done({ role, customer: $("#acc-c").value, level: d.body.querySelector("input[name=clevel]:checked").value });
@@ -3264,22 +3891,20 @@ async function userAction(kind, el) {
       const init = g ? { role: "customer", customer: g.id, level: g.sso_level || "view" } : { role: "user", access: [] };
       const v = await accessDialog(g ? `Invite someone of ${g.name}` : "Invite person", init, "Make invite link");
       if (!v) return;
+      let r;
       if (v.role === "admin") {
-        const s = await stepUpDialog("Invite an admin", "An admin can do everything. Confirm it's you.", "Make invite link");
-        if (!s) return;
-        Object.assign(v, s);
-      }
-      const r = await api("POST", "/api/invites", v);
+        const done = await stepUpDialog("Invite an admin", "An admin can do everything. Confirm it's you.", "Make invite link", (c) => api("POST", "/api/invites", { ...v, ...c }));
+        if (!done) return;
+        r = done.out;
+      } else r = await api("POST", "/api/invites", v);
       linkDialog("Invite link", `Send this link to the person you invite. They choose a username and password, and set up their authenticator app.`, r.token);
     } else if (kind === "edit" && user) {
       const v = await accessDialog(`Rights of ${user.username}`, user, "Save");
       if (!v) return;
+      const save = (c) => api("PATCH", `/api/users/${encodeURIComponent(id)}`, { ...v, ...c });
       if (v.role === "admin" && user.role !== "admin") {
-        const s = await stepUpDialog(`Make ${esc(user.username)} an admin?`, "An admin can do everything. Confirm it's you.", "Make admin");
-        if (!s) return;
-        Object.assign(v, s);
-      }
-      await api("PATCH", `/api/users/${encodeURIComponent(id)}`, v);
+        if (!(await stepUpDialog(`Make ${esc(user.username)} an admin?`, "An admin can do everything. Confirm it's you.", "Make admin", save))) return;
+      } else await save();
       toast("Rights saved");
     } else if (kind === "menu" && user) {
       const items = [];
@@ -3288,11 +3913,11 @@ async function userAction(kind, el) {
       openMenu(el, items);
       return;
     } else if (kind === "reset" && user) {
-      const s = await stepUpDialog(`Reset sign-in for ${esc(user.username)}?`,
-        "You get a link with which they set a new password and authenticator app. Their passkeys are removed and they are logged out once they use it.", "Make reset link");
-      if (!s) return;
-      const r = await api("POST", `/api/users/${encodeURIComponent(id)}/reset`, s);
-      linkDialog("Reset link", `Send this link to ${esc(user.username)}.`, r.token);
+      const done = await stepUpDialog(`Reset sign-in for ${esc(user.username)}?`,
+        "You get a link with which they set a new password and authenticator app. Their passkeys are removed and they are logged out once they use it.", "Make reset link",
+        (c) => api("POST", `/api/users/${encodeURIComponent(id)}/reset`, c));
+      if (!done) return;
+      linkDialog("Reset link", `Send this link to ${esc(user.username)}.`, done.out.token);
     } else if (kind === "remove" && user) {
       if (!(await confirmDialog(`Remove ${user.username}?`, "They are logged out and can no longer sign in. The activity log keeps their name.", "Remove", true))) return;
       await api("DELETE", `/api/users/${encodeURIComponent(id)}`);
@@ -3331,10 +3956,9 @@ function moveDialog(inst) {
     const d = openDialog(`Move ${esc(inst.name)}`, `<div class="field"><label for="mg">Customer</label>
       <select id="mg" class="select"><option value="">No customer</option>${S.groups.map((g) => `<option value="${esc(g.id)}" ${inst.group === g.id ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select>
       <span class="hint">The old customer's people lose access right away, a waiting connection key stops working and open sessions end. Your team's rights on a customer count for its homes.</span></div>`,
-      `<button class="btn plain" data-x="cancel">Cancel</button><button class="btn filled" data-x="ok">Move</button>`);
-    const done = (v) => { closeDialog(); resolve(v); };
+      `<button class="btn plain" data-x="cancel">Cancel</button><button class="btn filled" data-x="ok">Move</button>`, () => resolve(null));
+    const done = (v) => { resolve(v); closeDialog(); };
     d.actions.querySelector("[data-x=cancel]").onclick = () => done(null);
-    d.el.querySelector("[data-close]").onclick = () => done(null);
     d.actions.querySelector("[data-x=ok]").onclick = () => done($("#mg").value);
   });
 }
@@ -3343,31 +3967,28 @@ function moveDialog(inst) {
 
 async function renderInvite(token) {
   if (S.me.logged_in) {
-    app().innerHTML = onboardCard("inv-form", `
-      <h2 style="margin:0 0 8px;font-size:24px;font-weight:400">Invite link</h2>
-      <p class="muted">You are logged in as <b>${esc(S.me.user.username)}</b>. Log out first to use this link, or open it in a private window.</p>`,
-      `<a class="btn plain" href="#/fleet">Back to the overview</a><div class="right"><button class="btn filled" type="button" id="inv-out">Log out</button></div>`);
+    formScreen("inv-form", "Invite link",
+      `<p class="lead">You are logged in as <b>${esc(S.me.user.username)}</b>. Log out first to use this link, or open it in a private window.</p>`,
+      `<button class="btn filled" type="button" id="inv-out">Log out</button><a class="btn plain" href="#/fleet">Back to the overview</a>`);
     $("#inv-out").onclick = async () => { await api("POST", "/api/logout").catch(() => {}); await loadMe(); render(); };
     return;
   }
   let iv;
   try { iv = await api("POST", "/api/invite/check", { token }); }
   catch (err) {
-    app().innerHTML = onboardCard("inv-form", `<h2 style="margin:0 0 8px;font-size:24px;font-weight:400">Link not valid</h2><p class="form-error">${esc(err.message)}</p>`,
-      `<span></span><div class="right"><a class="btn filled" href="#/">Go to login</a></div>`);
+    formScreen("inv-form", "Link not valid", `<p class="form-error" role="alert">${esc(err.message)}</p>`, `<a class="btn filled" href="#/">Go to login</a>`);
     return;
   }
   const reset = iv.kind === "reset";
   const draw = () => {
-    app().innerHTML = onboardCard("inv-form", `
-      <h2 style="margin:0 0 8px;font-size:24px;font-weight:400">${reset ? "Set a new password" : "Join HassFleet"}</h2>
-      <p class="muted" style="margin-top:0">${reset ? `For <b>${esc(iv.username)}</b>. Afterwards you set up your authenticator app again; your passkeys are removed.`
+    formScreen("inv-form", reset ? "Set a new password" : `Join ${brandHtml()}`, `
+      <p class="lead">${reset ? `For <b>${esc(iv.username)}</b>. Afterwards you set up your authenticator app again; your passkeys are removed.`
         : `${esc(iv.by)} invited you${iv.role === "admin" ? " as an <b>admin</b>" : ""}. Choose a username and password; next you set up an authenticator app.`}</p>
       <p class="form-error" id="inv-err" role="alert" hidden></p>
       ${reset ? `<input type="text" autocomplete="username" value="${esc(iv.username)}" hidden>` : `<div class="field"><label for="iu">Username</label><input id="iu" autocomplete="username" maxlength="40" required></div>`}
       <div class="field"><label for="ip">Password</label><input id="ip" type="password" autocomplete="new-password" required><span class="hint">At least 10 characters.</span></div>
       <div class="field"><label for="ip2">Repeat password</label><input id="ip2" type="password" autocomplete="new-password" required></div>`,
-      `<span class="muted" style="font-size:14px">Link expires ${esc(until(iv.expires))}</span><div class="right"><button class="btn filled" type="submit">Continue</button></div>`);
+      `<button class="btn filled" type="submit">Continue</button><p class="signin-note">Link expires ${esc(until(iv.expires))}</p>`);
     ($("#iu") || $("#ip")).focus();
     $("#inv-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -3417,11 +4038,14 @@ function assertionJSON(c) {
 
 async function refreshAll(poll = false) {
   if (!S.me || !S.me.logged_in) return; // a check that was due after logging out
+  const was = S.down;
   try {
     await loadInstances(poll);
-    if (wantsEvents()) S.events = await api("GET", "/api/events", undefined, poll);
-    if (route() === "instance") await loadHistory(S.detailId, poll);
-  } catch (_) { /* shown on next render */ }
+    if (wantsEvents()) await loadEvents(poll);
+    if (route() === "instance" && S.instances.some((i) => i.id === S.detailId)) await loadHistory(S.detailId, poll);
+    // Back again: what else the page shows is read too, unless a form was being filled in.
+    if (was && !S.down && !S.notifyDraft && !S.ssoDraft && !S.brandDraft) await loadRouteData();
+  } catch (_) { setDown(true); } // what was read before stays on the page
   if (!S.me || !S.me.logged_in || !S.me.setup_done || $("#dialog")) return;
   if ($(".appbar")) {
     $("#nav-main").innerHTML = navHtml();
@@ -3442,9 +4066,12 @@ function rowMenu(inst, anchor) {
   const page = () => { location.hash = `#/instance/${encodeURIComponent(id)}`; };
   const items = [];
   if (!onPage) items.push({ icon: "info", label: "Details", run: page });
-  if (haURL(inst)) items.push({ icon: "open", label: "Open Home Assistant", run: () => openHA(inst) });
-  else if (!canOpenThrough(inst) && can(inst, "manage")) items.push({ icon: "open", label: "Open Home Assistant…", run: () => addressDialog(inst) });
-  if (canOpenThrough(inst)) items.push({ icon: "open", label: "Open through HassFleet", run: () => openThrough(inst) });
+  // One way to open it, the best there is; its own address too when both work.
+  if (canOpenThrough(inst)) {
+    items.push({ icon: "open", label: "Open Home Assistant", run: () => openThrough(inst) });
+    if (haURL(inst)) items.push({ icon: "arrow", label: "Open at its own address", run: () => openHA(inst) });
+  } else if (haURL(inst)) items.push({ icon: "open", label: "Open Home Assistant", run: () => openHA(inst) });
+  else if (can(inst, "manage")) items.push({ icon: "open", label: "Open Home Assistant…", run: () => addressDialog(inst) });
   if (problems(inst) && !onPage) items.push({ icon: "wrench", label: `Repairs (${problems(inst)})`, run: () => { S.jump = "repairs"; page(); } });
   if (canRestartNow(inst)) items.push({ icon: "restart", label: "Restart…", run: () => restartDialog([inst]) });
   if (canBackupNow(inst)) items.push({ icon: "backup", label: "Back up now…", run: () => backupDialog([inst]) });
@@ -3466,9 +4093,20 @@ function rowMenu(inst, anchor) {
 
 async function removeHome(inst) {
   const n = (inst.copies || []).length;
-  const ok = await confirmDialog(`Remove ${inst.name}?`, `HassFleet stops watching this home and its connector is disconnected. You can add it again later with a new key.${n ? ` The ${n} backup cop${n === 1 ? "y" : "ies"} in HassFleet are deleted; download them first if you want to keep them.` : ""}`, "Remove", true);
+  const ok = await confirmDialog(`Remove ${inst.name}?`, `${brandHtml()} stops watching this home and its connector is disconnected. You can add it again later with a new key. Its trends are deleted.${n ? ` The ${n} backup cop${n === 1 ? "y" : "ies"} in ${brandHtml()} are deleted too; download them first if you want to keep them.` : ""}`, "Remove", true);
   if (!ok) return;
-  await api("DELETE", `/api/instances/${inst.id}`).catch((err) => toast(err.message));
+  const remove = () => api("DELETE", `/api/instances/${inst.id}`);
+  try {
+    await remove();
+  } catch (err) {
+    if (!err.confirm) toast(err.message);
+    else {
+      try {
+        if (!(await confirmItsYou(`Remove ${esc(inst.name)}`, `What ${brandHtml()} keeps of this home cannot be brought back. Confirm it's you.`, "Remove"))) return;
+        await remove();
+      } catch (again) { toast(again.message); return; }
+    }
+  }
   if (route() === "instance") location.hash = "#/fleet";
   refreshAll();
 }
@@ -3502,6 +4140,14 @@ document.addEventListener("click", async (e) => {
   e.preventDefault();
   switch (a) {
     case "account": accountMenu(el); break;
+    case "more-nav": openMenu(el, [
+      { icon: "history", label: "Activity", run: () => { location.hash = "#/activity"; } },
+      { icon: "cog", label: "Settings", run: () => { location.hash = "#/settings"; } },
+    ]); break;
+    case "connection-menu": if (inst) openMenu(el, [
+      { icon: "link", label: "Home Assistant address", run: () => addressDialog(inst) },
+      { icon: "close", label: "Remove home", danger: true, run: () => removeHome(inst) },
+    ]); break;
     case "search": {
       const open = $(".appbar").classList.toggle("searching");
       if (open) $("#gsearch").focus();
@@ -3530,7 +4176,7 @@ document.addEventListener("click", async (e) => {
     }
     case "jump": jumpTo(el.dataset.to); break;
     case "address": if (inst) addressDialog(inst); break;
-    case "remove-home": if (inst) removeHome(inst); break;
+    case "copy-download": if (inst) downloadCopy(inst, el.dataset.copy); break;
     case "mail-add": if (addEmail()) renderPage(); $("#c-mail")?.focus(); break;
     case "mail-del": {
       const d = readCustomerForm();
@@ -3580,7 +4226,7 @@ document.addEventListener("click", async (e) => {
     case "logs": if (inst) logDialog(inst); break;
     case "open-through": if (inst) openThrough(inst); break;
     case "open-close": {
-      if (!inst || !(await confirmDialog(`Close ${inst.name} for everyone?`, "Everyone who has it open through HassFleet is disconnected right away. What they did not save there is lost.", "Close all", true))) break;
+      if (!inst || !(await confirmDialog(`Close ${inst.name} for everyone?`, `Everyone who has it open through ${brandHtml()} is disconnected right away. What they did not save there is lost.`, "Close all", true))) break;
       try { await api("DELETE", `/api/instances/${id}/open`); toast("Closed"); } catch (err) { toast(err.message); }
       refreshAll();
       break;
@@ -3589,7 +4235,7 @@ document.addEventListener("click", async (e) => {
       if (!inst) break;
       const on = !inst.open.on;
       const g = S.groups.find((x) => x.id === inst.group);
-      if (on && !(await confirmDialog(`Open ${inst.name} through HassFleet?`, `Everyone who may manage ${esc(inst.name)} in HassFleet${g && g.allow_open ? `, and ${esc(g.name)}'s people,` : ""} can then reach its Home Assistant from anywhere HassFleet can be reached. Home Assistant sees them come from the connector, so on the local network: users who may only log in locally can log in too.`, "Switch on"))) break;
+      if (on && !(await confirmDialog(`Open ${inst.name} through ${brandName()}?`, `Everyone who may manage ${esc(inst.name)} in ${brandHtml()}${g && g.allow_open ? `, and ${esc(g.name)}'s people,` : ""} can then reach its Home Assistant from anywhere ${brandHtml()} can be reached. Home Assistant sees them come from the connector, so on the local network: users who may only log in locally can log in too.`, "Switch on"))) break;
       try { await api("PUT", `/api/instances/${id}/open`, { on }); toast(on ? "Switched on" : "Switched off"); } catch (err) { toast(err.message); }
       refreshAll();
       break;
@@ -3598,8 +4244,8 @@ document.addEventListener("click", async (e) => {
       if (!inst) break;
       const on = !inst.copy_backups;
       if (on && !(await confirmDialog(`Keep copies of ${inst.name}'s backups?`,
-        `HassFleet copies each new backup of ${esc(inst.name)}, starting with the newest one now, and keeps ${keepText()}. A backup holds everything of that Home Assistant, including passwords: only people who may manage it can download the copies.${inst.copies_allowed ? "" : " " + esc(copiesHint(inst))}`, "Keep copies"))) break;
-      try { await api("PUT", `/api/instances/${id}/copy-backups`, { on }); toast(on ? "Copies switched on" : "Copies switched off. The copies HassFleet has stay."); }
+        `${brandHtml()} copies each new backup of ${esc(inst.name)}, starting with the newest one now, and keeps ${keepText()}. A backup holds everything of that Home Assistant, including passwords: only people who may manage it can download the copies.${inst.copies_allowed ? "" : " " + esc(copiesHint(inst))}`, "Keep copies"))) break;
+      try { await api("PUT", `/api/instances/${id}/copy-backups`, { on }); toast(on ? "Copies switched on" : named("Copies switched off. The copies HassFleet has stay.")); }
       catch (err) { toast(err.message); }
       refreshAll();
       break;
@@ -3622,7 +4268,7 @@ document.addEventListener("click", async (e) => {
       const names = inst.status.updates.filter((u) => ids.includes(u.entity_id)).map((u) => esc(u.title)).join(", ");
       const reboot = inst.status.updates.some((u) => ids.includes(u.entity_id) && (u.kind === "os" || u.kind === "core"));
       const ok = await confirmDialog(`Update ${inst.name}?`,
-        `${names}.${S.backupFirst ? " A backup is made first where possible." : ""}${reboot ? " Home Assistant restarts during this update." : ""}${reboot && inst.copying ? ` ${COPY_CUT}` : ""}`, "Update");
+        `${names}.${S.backupFirst ? " A backup is made first where possible." : ""}${reboot ? " Home Assistant restarts during this update." : ""}${reboot && inst.copying ? ` ${namedHtml(COPY_CUT)}` : ""}`, "Update");
       if (!ok) break;
       try { await api("POST", `/api/instances/${id}/install`, { entity_ids: ids, backup: S.backupFirst }); toast(`Updating ${inst.name}…`); }
       catch (err) { toast(err.message); }
@@ -3671,7 +4317,8 @@ document.addEventListener("submit", async (e) => {
   if (e.target.id === "set-form") {
     e.preventDefault();
     try {
-      await api("PUT", "/api/settings", { public_address: $("#pa").value, poll_seconds: +$("#ps").value, backup_days: +$("#bd").value, keep_copies: S.settings.keep_copies });
+      await api("PUT", "/api/settings", { public_address: $("#pa").value, poll_seconds: +$("#ps").value, backup_days: +$("#bd").value, keep_copies: S.settings.keep_copies,
+        homes_per_customer: +$("#hpc").value, direct_per_customer: +$("#dpc").value });
       S.settings = await api("GET", "/api/settings");
       toast("Settings saved");
     } catch (err) { toast(err.message); }
@@ -3693,7 +4340,8 @@ document.addEventListener("submit", async (e) => {
     const drop = S.instances.reduce((n, i) => n + copiesDropped(i.copies || [], keep), 0);
     if (drop && !(await confirmDialog("Remove older copies?", `Keeping ${keep} per home removes ${drop} older cop${drop === 1 ? "y" : "ies"} now.`, "Remove", true))) return;
     try {
-      await api("PUT", "/api/settings", { public_address: s.public_address, poll_seconds: s.poll_seconds, backup_days: s.backup_days, keep_copies: keep });
+      await api("PUT", "/api/settings", { public_address: s.public_address, poll_seconds: s.poll_seconds, backup_days: s.backup_days, keep_copies: keep,
+        copy_gb_home: +$("#cgh").value, copy_gb_customer: +$("#cgc").value, encrypted_copies_only: $("#eco").checked });
       S.settings = await api("GET", "/api/settings");
       await loadInstances();
       toast("Settings saved");
@@ -3724,8 +4372,9 @@ document.addEventListener("submit", async (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && $(".popmenu")) return closeMenu();
+  if (e.key === "Escape" && $(".popmenu")) return closeMenu(true);
   if (e.key === "Escape" && $("#dialog")) $("#dialog [data-close]")?.click();
+  if (e.key === "Tab" && $("#dialog")) trapTab(e, $("#dialog"));
   if (e.target.id === "gsearch") {
     if (e.key === "Enter") $("#gresults a")?.click();
     if (e.key === "Escape") { e.target.value = ""; searchResults(); }
@@ -3734,7 +4383,9 @@ document.addEventListener("keydown", (e) => {
 
 window.addEventListener("hashchange", async () => {
   closeMenu();
+  closeDialog(false); // a dialog belongs to the page it was opened on
   S.showAll = {};
+  S.brandDraft = null;
   if (route() === "invite" || (S.me && !S.me.logged_in)) return render();
   // What was typed for one customer or page is not carried to the next.
   if (route() !== "customer") { S.custDraft = null; S.filters.customer = ""; }
@@ -3775,13 +4426,14 @@ document.addEventListener("change", (e) => {
 let lastPoll = Date.now();
 setInterval(() => {
   if (document.hidden || !S.me || !S.me.logged_in || !S.me.setup_done) return;
-  if ($("#dialog") || $(".popmenu") || $(".plot.on") || document.activeElement?.closest("form")) return;
-  if (Date.now() - lastPoll < 15000 && !S.instances.some((i) => i.restarting || i.backing_up || i.copying)) return;
+  if ($("#dialog") || $(".popmenu") || $(".dd-open") || $(".plot.on") || document.activeElement?.closest("form")) return;
+  if (Date.now() - lastPoll < (S.down ? 5000 : 15000) && (S.down || !S.instances.some((i) => i.restarting || i.backing_up || i.copying))) return;
   lastPoll = Date.now();
   refreshAll(true);
 }, 3000);
 
-(async function boot() {
+async function boot() {
+  themeColor();
   try {
     await loadMe();
     const sso = ssoResult();
@@ -3798,6 +4450,8 @@ setInterval(() => {
       if (route() !== "invite") showWhatsNew();
     }
   } catch (err) {
-    app().innerHTML = `<div class="boot">Cannot reach HassFleet: ${esc(err.message)}</div>`;
+    signedOut(`<div role="status"><h1>${err.unreachable ? `Cannot reach ${brandHtml()}` : "Something went wrong"}</h1><p class="lead">${err.unreachable ? "Retrying." : esc(err.message)}</p></div>`);
+    if (err.unreachable) setTimeout(boot, 5000);
   }
-})();
+}
+boot();

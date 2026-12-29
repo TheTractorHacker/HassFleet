@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/TheTractorHacker/HassFleet/internal/ha"
@@ -200,7 +201,7 @@ func (m *Manager) apiRestartMany(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.IDs) == 0 || len(req.IDs) > 200 {
-		writeErr(w, http.StatusBadRequest, "choose the instances to restart")
+		writeErr(w, http.StatusBadRequest, "choose the homes to restart")
 		return
 	}
 	var list []Instance
@@ -208,7 +209,7 @@ func (m *Manager) apiRestartMany(w http.ResponseWriter, r *http.Request) {
 	for _, id := range req.IDs {
 		in, _, found := m.findInstance(id)
 		if !found || m.levelOf(r, id) < lvlUpdate {
-			writeErr(w, http.StatusForbidden, "you may not restart one of these instances")
+			writeErr(w, http.StatusForbidden, "you may not restart one of these homes")
 			return
 		}
 		if !seen[id] {
@@ -229,7 +230,7 @@ func (m *Manager) apiRestartMany(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Unlock()
 	for _, in := range list {
-		m.audit(r, "info", &in, restartWhat[req.Kind]+" (one by one with other instances)")
+		m.audit(r, "info", &in, restartWhat[req.Kind]+" (one by one with other homes)")
 	}
 	go m.restartOneByOne(list, req.Kind, currentUser(r).ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -310,9 +311,5 @@ func joinNames(names []string) string {
 	case 1:
 		return names[0]
 	}
-	out := names[0]
-	for _, n := range names[1 : len(names)-1] {
-		out += ", " + n
-	}
-	return out + " and " + names[len(names)-1]
+	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 }

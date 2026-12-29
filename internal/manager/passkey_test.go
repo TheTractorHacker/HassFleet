@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -219,6 +221,38 @@ func TestPasskeys(t *testing.T) {
 	_ = r2
 	if r, _ := call("POST", "/api/login/passkey/finish?token="+begin["token"].(string), rp, true, body, ""); r.StatusCode != 401 {
 		t.Fatalf("replayed assertion accepted: %d", r.StatusCode)
+	}
+
+	// It also confirms a download, for the session that used it.
+	_ = m.store.Update(func(d *Data) error {
+		d.Instances = append(d.Instances, &Instance{ID: "h", Name: "Thuis", Mode: "app"})
+		return nil
+	})
+	_ = os.MkdirAll(m.copyDir("h"), 0o700)
+	_ = os.WriteFile(filepath.Join(m.copyDir("h"), "abc.tar"), []byte("secret"), 0o600)
+	m.mu.Lock()
+	m.copies["h"] = []Copy{{ID: "abc"}}
+	m.mu.Unlock()
+	if r, out := call("GET", "/api/instances/h/copies/abc", rp, true, nil, session); r.StatusCode != 403 || out["confirm"] != true {
+		t.Fatalf("download before confirming: %d %v", r.StatusCode, out)
+	}
+	confirm := func(flags byte) int {
+		r, begin := call("POST", "/api/security/confirm/passkey/begin", rp, true, nil, session)
+		if r.StatusCode != 200 {
+			t.Fatalf("confirm begin: %d %v", r.StatusCode, begin)
+		}
+		ch := begin["publicKey"].(map[string]any)["challenge"].(string)
+		r, _ = call("POST", "/api/security/confirm/passkey/finish", rp, true, key.assert(t, rp, origin, ch, flags), session)
+		return r.StatusCode
+	}
+	if code := confirm(0x01); code != 403 {
+		t.Fatalf("confirmed without user verification: %d", code)
+	}
+	if code := confirm(0x05); code != 200 {
+		t.Fatalf("confirm with a passkey: %d", code)
+	}
+	if r, _ := call("GET", "/api/instances/h/copies/abc", rp, true, nil, session); r.StatusCode != 200 {
+		t.Fatalf("download after confirming: %d", r.StatusCode)
 	}
 
 	// Removing it needs the password and a fresh code.

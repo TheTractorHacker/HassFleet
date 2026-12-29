@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/TheTractorHacker/HassFleet/internal/jsonlimit"
 )
 
 // Update feature flags from Home Assistant's UpdateEntityFeature.
@@ -32,6 +34,10 @@ const (
 // maxResponse is the most read of one answer. A direct instance's address
 // can point at any server. A variable so tests can shorten it.
 var maxResponse int64 = 32 << 20
+
+// maxValues is the most values, such as list items, of one answer: decoded,
+// each takes far more memory than its bytes did.
+var maxValues = 2_000_000
 
 // Client is a small Home Assistant API client.
 type Client struct {
@@ -238,8 +244,8 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 		return nil
 	}
 	lr := &io.LimitedReader{R: resp.Body, N: maxResponse + 1}
-	err = json.NewDecoder(lr).Decode(out)
-	if lr.N <= 0 {
+	err = json.NewDecoder(jsonlimit.Reader(lr, maxValues)).Decode(out)
+	if lr.N <= 0 || errors.Is(err, jsonlimit.ErrTooMany) {
 		return fmt.Errorf("%s %s: the answer is too large", method, url)
 	}
 	return c.hide(err)
@@ -567,7 +573,11 @@ func (w *wsConn) call(msg map[string]any, out any) error {
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		if err := w.c.ReadJSON(&resp); err != nil {
+		_, r, err := w.c.NextReader()
+		if err != nil {
+			return w.client.hide(err)
+		}
+		if err := json.NewDecoder(jsonlimit.Reader(r, maxValues)).Decode(&resp); err != nil {
 			return w.client.hide(err)
 		}
 		if resp.ID != w.id || resp.Type != "result" {

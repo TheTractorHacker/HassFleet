@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -559,6 +561,39 @@ func TestSSOConfirmStandsInForThePassword(t *testing.T) {
 	}
 	if w := f.local(f.boss).do("POST", "/api/invites", invite); w.Code != 403 || strings.Contains(w.Body.String(), "sso_confirm") {
 		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+// An account without a password confirms a download or a removal at the
+// provider.
+func TestSSOConfirmBeforeDownloadAndRemoval(t *testing.T) {
+	f := newSSO(t)
+	claims := person("s", "ada", "it-admins")
+	ada, _ := f.signIn(t, claims)
+	id := addHome(f.m, "Kantoor", "app", "")
+	_ = os.MkdirAll(f.m.copyDir(id), 0o700)
+	_ = os.WriteFile(filepath.Join(f.m.copyDir(id), "abc.tar"), []byte("secret"), 0o600)
+	f.m.mu.Lock()
+	f.m.copies[id] = []Copy{{ID: "abc"}}
+	f.m.mu.Unlock()
+	for _, c := range [][3]string{
+		{"GET", "/api/instances/" + id + "/copies/abc", ""},
+		{"DELETE", "/api/instances/" + id, ""},
+		{"POST", "/api/security/confirm", `{}`},
+	} {
+		w := ada.do(c[0], c[1], c[2])
+		if w.Code != 403 || !strings.Contains(w.Body.String(), `"sso_confirm":"/api/sso/start?purpose=confirm"`) {
+			t.Fatalf("%s %s before confirming: %d %s", c[0], c[1], w.Code, w.Body)
+		}
+	}
+	if got := f.goThrough(t, ada, "confirm", signedInNow(claims)).Header().Get("Location"); got != "/" {
+		t.Fatal(got)
+	}
+	if w := ada.do("GET", "/api/instances/"+id+"/copies/abc", ""); w.Code != 200 || w.Body.String() != "secret" {
+		t.Fatalf("download after confirming: %d %s", w.Code, w.Body)
+	}
+	if w := ada.do("DELETE", "/api/instances/"+id, ""); w.Code != 200 {
+		t.Fatalf("removal after confirming: %d %s", w.Code, w.Body)
 	}
 }
 

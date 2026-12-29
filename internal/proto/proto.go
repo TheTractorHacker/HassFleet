@@ -16,12 +16,17 @@ import (
 	"io"
 
 	"github.com/TheTractorHacker/HassFleet/internal/ha"
+	"github.com/TheTractorHacker/HassFleet/internal/jsonlimit"
 )
 
 // ProtocolVersion is bumped when messages change incompatibly.
 const ProtocolVersion = 1
 
 const maxFrame = 8 << 20
+
+// maxValues is the most values, such as list items, one message may hold. The
+// status of a large Home Assistant has a small part of it.
+const maxValues = 200_000
 
 // MaxHello is the largest Hello a manager reads: it comes from someone who
 // has not signed in yet.
@@ -171,6 +176,9 @@ func ReadLimit(r io.Reader, v any, limit uint32) error {
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
+		return err
+	}
+	if err := jsonlimit.Check(buf, maxValues); err != nil {
 		return err
 	}
 	return json.Unmarshal(buf, v)

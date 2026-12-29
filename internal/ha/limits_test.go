@@ -62,3 +62,42 @@ func TestLargeAnswersRefused(t *testing.T) {
 		t.Fatal("large websocket message accepted")
 	}
 }
+
+func TestAnswersOfTooManyValuesRefused(t *testing.T) {
+	old := maxValues
+	maxValues = 100
+	t.Cleanup(func() { maxValues = old })
+	many := "[" + strings.Repeat("{},", 200) + "{}]"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/websocket" {
+			_, _ = w.Write([]byte(`{"version":"1","components":` + many + `}`))
+			return
+		}
+		ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		var msg map[string]any
+		_ = ws.WriteJSON(map[string]string{"type": "auth_required"})
+		_ = ws.ReadJSON(&msg)
+		_ = ws.WriteJSON(map[string]string{"type": "auth_ok"})
+		_ = ws.ReadJSON(&msg)
+		_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"id":1,"type":"result","success":true,"result":`+many+`}`))
+		_ = ws.ReadJSON(&msg)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "t")
+	if _, err := c.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("over HTTP: %v", err)
+	}
+	ws, err := c.dialWS(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.c.Close()
+	var out []struct{}
+	if err := ws.call(map[string]any{"type": "x"}, &out); err == nil || !strings.Contains(err.Error(), "too many values") {
+		t.Fatalf("over the websocket: %v, %d read", err, len(out))
+	}
+}

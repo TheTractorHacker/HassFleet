@@ -173,6 +173,7 @@ func TestSampleOnline(t *testing.T) {
 	if code, _ := api.send("GET", "/api/instances/"+id+"/history?range=2d", ""); code != 400 {
 		t.Fatalf("unknown range: %d", code)
 	}
+	unlockSession(m, api.cookie)
 	if code, _ := api.send("DELETE", "/api/instances/"+id, ""); code != 200 || len(m.history.get(id).Days) != 0 {
 		t.Fatal("history of a removed instance is kept")
 	}

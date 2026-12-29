@@ -34,6 +34,7 @@ VOLUME /data
 ENTRYPOINT ["/usr/local/bin/hassfleet-connector"]
 
 FROM base AS manager
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/licenses/hassfleet/
 COPY --from=build /out/hassfleet /usr/local/bin/hassfleet
 VOLUME /data
 EXPOSE 8080 7443
