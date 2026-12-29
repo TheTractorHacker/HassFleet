@@ -166,6 +166,11 @@ func TestOpenThroughHassFleet(t *testing.T) {
 		t.Fatalf("enter: %d %s", code, body)
 	}
 
+	// Home Assistant has had nothing yet, so it is not open.
+	if v := f.m.testView(f.id).Open; len(v.Now) != 0 || f.opened() != 0 {
+		t.Fatalf("open before the first answer: %+v, %d in the activity", v.Now, f.opened())
+	}
+
 	// The instance's own page, not the dashboard and not HassFleet's API.
 	if code, body, h := b.do("GET", f.base+"/", nil); code != 200 || !strings.Contains(body, "Welcome home!") || h.Get("Content-Security-Policy") != "" {
 		t.Fatalf("home: %d %v %s", code, h, body)
@@ -250,8 +255,9 @@ func TestOpenThroughHassFleet(t *testing.T) {
 	if v == nil || !v.Allowed || !v.On || v.Address != f.base || len(v.Now) != 1 || v.Now[0].Name != "admin" {
 		t.Fatalf("view: %+v", v)
 	}
-	if !f.m.hasEvent("Thuis & Zo", "Home Assistant opened through HassFleet") || !f.m.hasEvent("Thuis & Zo", "Opening through HassFleet switched on") {
-		t.Fatal("not in the activity")
+	// Once, however many requests there were.
+	if f.opened() != 1 || !f.m.hasEvent("Thuis & Zo", "Home Assistant opened through HassFleet") || !f.m.hasEvent("Thuis & Zo", "Opening through HassFleet switched on") {
+		t.Fatalf("activity: opened %d times", f.opened())
 	}
 	// Opening again in the same browser is the same session.
 	if code, _ := b.enter(f.link(t)); code != 200 || len(f.m.testView(f.id).Open.Now) != 1 {
@@ -445,6 +451,84 @@ func TestOpenTrustedNetworks(t *testing.T) {
 	if _, err := b.socket(f.base); err == nil {
 		t.Fatal("the websocket works")
 	}
+	// What the connector refused was never open.
+	if v := f.m.testView(f.id).Open; len(v.Now) != 0 || f.opened() != 0 {
+		t.Fatalf("refused, but open: %+v, %d in the activity", v.Now, f.opened())
+	}
+	// It is once the connector, which asks again, lets it through.
+	f.fake.SetTrusted(false)
+	waitFor(t, "opened after all", func() bool {
+		code, _, _ := b.do("GET", f.base+"/", nil)
+		return code == 200
+	})
+	if v := f.m.testView(f.id).Open; len(v.Now) != 1 || f.opened() != 1 {
+		t.Fatalf("open: %+v, %d in the activity", v.Now, f.opened())
+	}
+}
+
+// Closing what never reached Home Assistant closes nothing that was open.
+func TestOpenCloseBeforeReached(t *testing.T) {
+	f := newOpenFleet(t, true)
+	f.fake.SetTrusted(true)
+	f.on(t)
+	b := newBrowser(t, f.addr)
+	if code, body := b.enter(f.link(t)); code != 200 {
+		t.Fatalf("enter: %d %s", code, body)
+	}
+	b.do("GET", f.base+"/", nil)
+	if code, out := f.api.send("DELETE", "/api/instances/"+f.id+"/open", ""); code != 200 || out["closed"] != 0.0 {
+		t.Fatalf("close all: %d %v", code, out)
+	}
+	if f.m.hasEvent("Thuis & Zo", "Home Assistant closed for everyone") {
+		t.Fatal("in the activity")
+	}
+	// The session itself is gone all the same.
+	if code, body, _ := b.do("GET", f.base+"/", nil, "Accept", "text/html"); code != 403 {
+		t.Fatalf("after: %d %s", code, body)
+	}
+}
+
+// A request that was passed on but not answered may have done something, so it
+// counts: else giving up early would leave no trace.
+func TestOpenGivenUpBeforeTheAnswer(t *testing.T) {
+	f := newOpenFleet(t, true)
+	f.on(t)
+	b := newBrowser(t, f.addr)
+	if code, body := b.enter(f.link(t)); code != 200 {
+		t.Fatalf("enter: %d %s", code, body)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", f.base+"/hang", strings.NewReader("x"))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if resp, err := b.c.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	waitFor(t, "request at Home Assistant", func() bool { return f.fake.Hanging() > 0 })
+	if f.opened() != 0 {
+		t.Fatal("recorded before there was an outcome")
+	}
+	cancel()
+	<-done
+	waitFor(t, "in the activity", func() bool { return f.opened() == 1 })
+	if v := f.m.testView(f.id).Open; len(v.Now) != 1 {
+		t.Fatalf("open now: %+v", v.Now)
+	}
+}
+
+// opened counts the lines of the activity log that say it was opened.
+func (f openFleet) opened() (n int) {
+	f.m.mu.Lock()
+	defer f.m.mu.Unlock()
+	for _, e := range f.m.events {
+		if e.Text == textOpened && e.InstID == f.id && e.User == "admin" && e.IP == "127.0.0.1" {
+			n++
+		}
+	}
+	return n
 }
 
 func TestOpenDomain(t *testing.T) {
@@ -633,8 +717,12 @@ func TestOpenFollowsSigningInAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, _ := b.enter(other()); code != 200 || !closes(ws) || len(f.m.testView(f.id).Open.Now) != 1 {
+	// The new one is not listed before Home Assistant answers it.
+	if code, _ := b.enter(other()); code != 200 || !closes(ws) || len(f.m.testView(f.id).Open.Now) != 0 {
 		t.Fatalf("the replaced session goes on: %d %+v", code, f.m.testView(f.id).Open.Now)
+	}
+	if code, _, _ := b.do("GET", f.base+"/echo", nil); code != 200 || len(f.m.testView(f.id).Open.Now) != 1 {
+		t.Fatalf("the new session: %d %+v", code, f.m.testView(f.id).Open.Now)
 	}
 }
 

@@ -4,7 +4,7 @@
 
 Customer accounts, and security fixes. Connectors need no update.
 
-- Groups are now called customers. A customer can have an external ID, a single sign-on group and level, **allow opening** and alert e-mail addresses.
+- Groups are now called customers. A customer can have an external ID, a single sign-on group and level, **let their people open their homes** and alert e-mail addresses.
 - Single sign-on through OpenID Connect, written for Authentik: groups at the provider make admins and customer accounts, existing accounts can be connected (with password and code; changing the password disconnects), and signing in with a password keeps working. HassFleet keeps at least one admin with a password. See [docs/single-sign-on.md](docs/single-sign-on.md).
 - New role **customer**: an account for a customer's own people, at view or update on that customer only. It sees that customer's instances and may use only a fixed list of things; staff names, network addresses and the state of keys and tokens are left out of what it is sent. It reads activity and trends only of the time an instance has been its customer's; lines from before this update are not shown to it.
 - Single sign-on: confirming a sensitive change needs the provider to say when the sign-in was (`auth_time`). Authentik does; **Dex does not**, so accounts made by single sign-on through Dex can no longer confirm such changes.
@@ -13,6 +13,8 @@ Customer accounts, and security fixes. Connectors need no update.
 - Alert addresses get the offline, back online and backup alerts of their own customer's instances, through the e-mail notification channel.
 - Moving an instance to another customer ends an unused connection key and what is open of it through HassFleet. Removing a customer also removes its customer accounts and invite links.
 - Instance views say whether the caller can open Home Assistant now, and if not, why.
+- Opening through HassFleet: what the connector refuses (for example because of `trusted_networks`) is no longer listed under **Open now** or recorded as opened. Both now begin when Home Assistant gets the first request, not when the link is used.
+- The guides say that a reverse proxy must allow large uploads for opened homes, with an nginx example, and that a customer's own people need **Let their people open their homes**.
 - Do not go back to an older HassFleet while customer accounts exist: it reads one as a user with rights on that group, and shows it more.
 
 - Activity log: each person has their own share of it (2000 lines, 6000 for everyone together), so one person's repeated actions no longer push out what others did. Security matters (sign-in settings, rights, backup copy downloads, opening Home Assistant) have shares of their own of the same size, and within a share what is repeated most goes first, so nobody can push out their own record by repeating something. What happens by itself is shared out by instance. Actions that change nothing are not recorded.

@@ -47,6 +47,7 @@ type Fake struct {
 	downloads []string
 	damaged   bool // downloads miss an app
 	trusted   bool // trusted_networks holds the address of whoever asks
+	hanging   int  // requests to /hang that arrived
 	// The state of update entities that was set by a test.
 	updStates map[string]string
 	haState   string // what /api/config reports; "" leaves it out
@@ -78,6 +79,13 @@ func (s *Fake) SetTrusted(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.trusted = on
+}
+
+// Hanging is how many requests to /hang, which is never answered, arrived.
+func (s *Fake) Hanging() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hanging
 }
 
 // SetUpdateState gives an update entity a state, such as "unavailable" or
@@ -401,6 +409,13 @@ func NewFake() *Fake {
 		_ = http.NewResponseController(w).Flush()
 		time.Sleep(900 * time.Millisecond)
 		_, _ = w.Write([]byte("b"))
+	})
+	mux.HandleFunc("/hang", func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // or the server does not see the other side go
+		s.mu.Lock()
+		s.hanging++
+		s.mu.Unlock()
+		<-r.Context().Done()
 	})
 	mux.HandleFunc("GET /api/config", auth(func(w http.ResponseWriter, r *http.Request) {
 		cfg := map[string]any{

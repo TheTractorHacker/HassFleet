@@ -206,15 +206,19 @@ later.
 People who may manage an instance can open its Home Assistant from HassFleet,
 also when that instance cannot be reached from outside: the pages go over the
 connector's connection. They still log in to Home Assistant itself. It works
-for instances with a connector (0.12.0 or later) and is off until you do three
-things.
+for instances with a connector (0.12.0 or later) and is off until you do the
+first three things below. A customer's own people need the fourth as well.
 
 1. **Give instances a domain.** Every instance gets its own name, such as
    `julian.ha.example.com`. Make a DNS record for `*.ha.example.com` that
    leads to your reverse proxy, and in the proxy a host `*.ha.example.com`
    to HassFleet's dashboard (port 8080), with a wildcard certificate (that
    needs a DNS challenge). The proxy must pass on the host name,
-   `X-Forwarded-Proto` and WebSockets; Zoraxy does. HassFleet itself needs a
+   `X-Forwarded-Proto` and WebSockets; Zoraxy does. It must also let large
+   and slow uploads through for `*.ha.example.com`: a backup uploaded in an
+   opened Home Assistant is one request as big as the backup, and nginx refuses
+   more than 1 MB unless told otherwise (`client_max_body_size 0;`). See the
+   [nginx example](docs/admin-guide.md#nginx-example). HassFleet itself needs a
    name outside that domain, such as `hassfleet.example.com`. Then fill in
    `ha.example.com` under **Settings › Connectors** and choose **Test**.
 2. **Allow it on the instance.** Turn on **Allow opening from HassFleet** in
@@ -222,12 +226,18 @@ things.
    `HASSFLEET_ALLOW_OPENING=true`. HassFleet cannot turn this on itself.
 3. **Switch it on** in the card *Open through HassFleet* on the instance's
    page.
+4. **For a customer's own people:** on the customer's page, tick **Let their
+   people open their homes**, and **Save**. They then open it from **My homes**
+   and sign in with their Home Assistant login.
 
-An open instance closes when you log out of HassFleet, when you lose the
-rights to manage it, after 30 minutes without use and after 12 hours. When you
-sign in to HassFleet again in the same browser it stays open, and logging out
-still closes it; when someone else signs in there it closes. The card shows who
-has it open, and **Close all** disconnects everyone.
+An open instance closes when you log out of HassFleet, when you lose the right
+to open it (for a customer's people also when that box is unticked or the
+instance moves to another customer), after 30 minutes without use and after 12
+hours. When you sign in to HassFleet again in the same browser it stays open,
+and logging out still closes it; when someone else signs in there it closes.
+The card shows who has it open, and **Close all** disconnects everyone. Someone
+counts as having it open, and **Activity** says it was opened, once Home
+Assistant gets their first request; not when the connector refuses it.
 
 The name of a removed instance is not used again, because the browser keeps
 that Home Assistant's login at its address: add `Julian` anew and it opens at

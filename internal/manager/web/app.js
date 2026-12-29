@@ -2537,9 +2537,9 @@ function openChecklist(s) {
     [!!s.open_domain, "Domain for homes", s.open_domain ? `Set to <span class="mono">${esc(s.open_domain)}</span>.` : "Enter it above."],
     [false, "Wildcard DNS", `A DNS record for <span class="mono">*.${esc(d)}</span> that points at your reverse proxy.`],
     [false, "Wildcard certificate", `A certificate for <span class="mono">*.${esc(d)}</span> in the reverse proxy.`],
-    [false, "Proxy rule", `The proxy (for example Zoraxy) sends <span class="mono">*.${esc(d)}</span> to the address of this dashboard, with WebSockets.`],
+    [false, "Proxy rule", `The proxy (for example Zoraxy) sends <span class="mono">*.${esc(d)}</span> to the address of this dashboard, with WebSockets and no limit on the size of uploads (backups are large).`],
     [allowed > 0, "Connector permission", `Turn on <b>Allow opening from HassFleet</b> in the connector of each home. ${allowed} of ${plural(homes.length, "home")} with a connector allow it.`],
-    [on > 0, "Switch", `Switch it on on each home's page. ${on} switched on. For a customer's own people, also allow opening on the customer's page.`],
+    [on > 0, "Switch", `Switch it on on each home's page. ${on} switched on. For a customer's own people, also tick <b>Let their people open their homes</b> on the customer's page.`],
   ];
   return `<ul class="check-list">${steps.map(([done, t, text], n) => `<li><span class="mark ${done ? "done" : ""}">${done ? ic("check", "xs") : n + 1}</span><span><b>${t}</b><br><span class="small muted">${text}</span></span></li>`).join("")}</ul>
     ${s.open_domain ? `<p class="muted small" style="margin:0">Test opens an address under the domain and shows whether DNS, certificate and proxy lead here.</p>` : ""}`;

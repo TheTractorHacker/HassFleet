@@ -43,21 +43,28 @@ Tried on 2026-12-28 with HassFleet 0.13.0 and Home Assistant Container
 - Restarting Home Assistant.
 - Inviting a person, and that person's setup.
 
+Tried later, on a build of the version after 0.14.0 with Home Assistant
+Container 2026.12.4: opening Home Assistant through HassFleet, as an admin and
+as a customer account, directly and behind nginx with a test certificate.
+
 **Not tried.** These are described from the program's code and its README, so
 they may not work as written:
 
 - The Home Assistant app connector.
 - Home Assistant OS and Supervised.
 - Sending notifications.
-- Opening Home Assistant through HassFleet.
+- Opening through HassFleet with the connector app on Home Assistant OS or
+  Supervised (its way of working was only tried with a stand-in for the
+  Supervisor).
 - Passkeys.
-- A reverse proxy.
+- A reverse proxy with a certificate from a public authority, or one that is
+  reached over the internet.
 - Restoring HassFleet's own backup.
 - Restart in safe mode and rebooting the machine.
 - Downloading a backup copy, and downloading HassFleet's own backup.
 
-Anything else in this guide that is not in the first list was also taken from
-the code, not tried.
+Anything else in this guide that is not said to be tried above was also taken
+from the code, not tried.
 
 ## Before you connect someone else's Home Assistant
 
@@ -463,8 +470,8 @@ For each customer an admin can set:
   identity provider whose members are this customer's people. It must differ
   from every other customer's and from the admin group. See
   [Single sign-on](single-sign-on.md).
-- **Allow opening**: the customer's own people may open their Home Assistant
-  through HassFleet. The connector there must still allow it, opening must be
+- **Let their people open their homes**: the customer's own people may open
+  their Home Assistant through HassFleet. The connector there must still allow it, opening must be
   switched on for the instance, and Home Assistant still asks for its login.
 - **Alert e-mails**: these addresses get the offline, back online and backup
   alerts of this customer's instances, and nothing about other instances. It
@@ -480,7 +487,7 @@ with an invite link for that customer, or change an existing person's role.
 |---|---|---|
 | See the customer's instances: status, updates, repairs, trends, backups and activity | yes | yes |
 | Check now, install and skip updates, make a backup | no | yes |
-| Open Home Assistant through HassFleet, when **Allow opening** is on | yes | yes |
+| Open Home Assistant through HassFleet, when the customer has **Let their people open their homes** ticked | yes | yes |
 | Change their own password, two-factor, passkeys and sessions | yes | yes |
 
 They cannot do anything else: no settings, people, restarts, logs, keys, tokens
@@ -605,20 +612,31 @@ Only admins see **People**, **Notifications**, **Connectors** and **Backups**.
 - **Check every (seconds)**: 120 by default, from 30 to 3600.
 - **Warn when the last backup is older than (days)**: 7 by default.
 
-### Open Home Assistant through HassFleet (not tried)
+### Open Home Assistant through HassFleet
 
-This lets people with **Manage** open an instance's own Home Assistant through
-HassFleet. It works only with a connector and needs:
+This lets people with **Manage**, and a customer's own people when you allow
+that, open an instance's own Home Assistant through HassFleet. It works only
+with a connector and needs:
 
 1. A domain such as `ha.example.com`, a DNS record for `*.ha.example.com`, and
    a reverse proxy with a wildcard certificate that sends those names to the
-   dashboard. Enter the domain under **Domain for instances**, choose **Save**,
-   then **Test**. The dashboard itself needs a name outside that domain, for
-   example `hassfleet.example.com`.
+   dashboard. The proxy must allow large and slow uploads for them; see
+   [Reverse proxy and trusted proxies](#reverse-proxy-and-trusted-proxies).
+   Enter the domain under **Domain for homes**, choose **Save**, then **Test**.
+   The dashboard itself needs a name outside that domain, for example
+   `hassfleet.example.com`.
 2. The owner's permission in the connector: **Allow opening from HassFleet** in
    the app's **Configuration** tab, or `HASSFLEET_ALLOW_OPENING: "true"` for
    Docker.
 3. The switch in the **Open through HassFleet** card on the instance page.
+4. For a customer's own people: on the customer's page, tick **Let their people
+   open their homes**, and **Save**. They then open it from **My homes** and
+   sign in with their Home Assistant login. Without this they read *You may not
+   open this home.*
+
+The card shows who has it open, and **Activity** says it was opened, once Home
+Assistant has had their first request. When the connector refuses to open it,
+for example because of `trusted_networks`, neither happens.
 
 What people do there, including their Home Assistant login, passes through
 HassFleet. See
@@ -656,7 +674,8 @@ address. Then choose **Add passkey** under **Settings › Security**.
 ## Reverse proxy and trusted proxies
 
 A reverse proxy gives you HTTPS and a name. The connector part was tried with
-Dunree and a test certificate, not with a real internet connection.
+Dunree, and opening Home Assistant with nginx, both with test certificates and
+not with a real internet connection.
 
 1. Point the proxy at the dashboard, port 8080. It should pass
    `X-Forwarded-For` and `X-Forwarded-Proto`.
@@ -676,6 +695,54 @@ Without this setting, everyone shares one sign-in limit: one person's wrong
 passwords can lock the others out. List only the proxy, because a listed
 address can claim to be anyone.
 
+To [open Home Assistant through HassFleet](#open-home-assistant-through-hassfleet),
+the proxy also sends `*.ha.example.com` to port 8080, and for those names it
+must:
+
+- pass on the host name, `X-Forwarded-Proto` and WebSockets;
+- **allow requests of any size.** A backup uploaded in an opened Home Assistant
+  is one request as big as the backup, many MB or several GB;
+- allow it time: the upload can be slow, and Home Assistant may take long to
+  answer.
+
+A proxy that does the first but keeps its usual limits refuses such an upload,
+often with error 413.
+
+### nginx example
+
+One server block for both names. It goes in nginx's `http` part, such as a file
+in `conf.d`. The certificate must cover `hassfleet.example.com` and
+`*.ha.example.com`; put your HassFleet machine's address in `proxy_pass`.
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name hassfleet.example.com *.ha.example.com;
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    client_max_body_size    0;    # no limit: a backup can be several GB
+    proxy_request_buffering off;  # pass an upload on, do not store it first
+    proxy_read_timeout      1h;
+    proxy_send_timeout      1h;
+
+    location / {
+        proxy_pass http://192.168.1.10:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        $connection_upgrade;
+    }
+}
+```
+
 ## Cloudflare
 
 Not tried. You can keep DNS at Cloudflare and use your own reverse proxy:
@@ -688,7 +755,8 @@ Not tried. You can keep DNS at Cloudflare and use your own reverse proxy:
 - **Dashboard with the orange cloud:** Cloudflare sees what people send,
   passwords included. Uploads over 100 MB fail. The free certificate does not
   cover `*.ha.example.com`, so opening instances through HassFleet needs a paid
-  certificate. Add Cloudflare's
+  certificate, and the 100 MB limit then also stops larger backups uploaded in
+  an opened Home Assistant. Add Cloudflare's
   [address ranges](https://www.cloudflare.com/ips/) to
   `HASSFLEET_TRUSTED_PROXIES` next to your proxy's, or everyone who signs in
   shows a Cloudflare address.
@@ -713,6 +781,7 @@ The HassFleet log is the first place to look: `docker logs hassfleet`.
 | Connector says **connection key rejected** | Make a new one: ⋮ › **New connection key**. App: paste it in **Configuration** and restart. Docker: put it in `HASSFLEET_KEY` and run `docker compose up -d`. |
 | Instance **Offline** | Check the machine and its network. For a connector, check its app or container is running. |
 | Copy fails: **copying backups is switched off** | App: switch on **Allow backup copies** and restart it. Docker: set `HASSFLEET_BACKUP_COPIES: "true"` and run `docker compose up -d`. |
+| Uploading a backup in an opened Home Assistant fails, for example with error 413 | The reverse proxy limits the size of a request. Lift the limit for `*.ha.example.com`; see [nginx example](#nginx-example). |
 | Copy fails: **not enough room** | Free disk space, or keep fewer copies. |
 | Backup fails: no place to store backups | Set up backups in Home Assistant (Settings › System › Backups). |
 | **Update selected** or **Restart…** is greyed out | The instance is offline, updating, restarting or busy with a backup. **Update selected** is also greyed out when nothing is ticked. |

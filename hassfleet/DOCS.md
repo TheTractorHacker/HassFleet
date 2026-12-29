@@ -25,7 +25,8 @@ password you choose, and restore it on the first screen of a new HassFleet.
 People can open the Home Assistant of other instances through HassFleet when
 you give it a domain under **Settings › Connectors**, such as
 `ha.example.com`. That needs a reverse proxy with a wildcard certificate that
-sends `*.ha.example.com` to port 8080. The
+sends `*.ha.example.com` to port 8080 and lets large uploads through (a backup
+uploaded in an opened Home Assistant is one request). The
 [README](https://github.com/TheTractorHacker/HassFleet#open-home-assistant-through-hassfleet)
 has the steps.
 

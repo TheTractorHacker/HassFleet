@@ -251,7 +251,8 @@ Copies that HassFleet already has stay there.
 This lets people who have Manage rights on your instance, and your own
 customer accounts when the owner allows that, open your Home Assistant in their
 browser through HassFleet, even if it cannot be reached from outside. They still have to sign in to your Home Assistant. It only works with
-a connector. This feature was not tried as part of this guide.
+a connector. It was tried with the Docker connector on Home Assistant
+Container, not with the app on Home Assistant OS or Supervised.
 
 It is off until you allow it. App: switch on **Allow opening from HassFleet** in
 its **Configuration** tab and restart it. Docker: add this line under

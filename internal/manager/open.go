@@ -23,12 +23,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -60,7 +62,8 @@ type openSession struct {
 	inst, user, name string
 	parent           string // the dashboard session it came from
 	started, seen    time.Time
-	busy             int // requests that are running, such as Home Assistant's websocket
+	busy             int  // requests that are running, such as Home Assistant's websocket
+	reached          bool // Home Assistant has had a request of it: only then is it open
 	ctx              context.Context
 	end              context.CancelFunc
 }
@@ -84,9 +87,9 @@ func (m *Manager) newOpener() *opener {
 			IdleConnTimeout:     time.Minute,
 		},
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			id, _ := pr.In.Context().Value(openKey).(string)
+			req := pr.In.Context().Value(openKey).(*openRequest)
 			// The transport keeps connections per host; the ID in hex is one.
-			pr.Out.URL.Scheme, pr.Out.URL.Host = "http", hex.EncodeToString([]byte(id))
+			pr.Out.URL.Scheme, pr.Out.URL.Host = "http", hex.EncodeToString([]byte(req.s.inst))
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = pr.In.Host
 			dropOwnCookies(pr.Out.Header)
@@ -95,6 +98,7 @@ func (m *Manager) newOpener() *opener {
 			if why := oneLine(resp.Header.Get(proto.OpenErrorHeader), maxError); why != "" {
 				return openError(trimTo(why, 400))
 			}
+			m.reached(resp.Request)
 			cleanSetCookie(resp.Header)
 			resp.Header.Del("Alt-Svc")
 			// Its "cookies" would clear the whole domain: HassFleet's cookies
@@ -106,6 +110,11 @@ func (m *Manager) newOpener() *opener {
 			var why openError
 			if !errors.As(err, &why) {
 				why = "the connection to the instance was lost"
+				// Sent and not refused, only not answered: the browser gave up
+				// or the link broke. Home Assistant may well have had it.
+				if r.Context().Value(openKey).(*openRequest).sent.Load() {
+					m.reached(r)
+				}
 			}
 			// The connector's reason can name addresses in the home's network.
 			if r.Context().Value(openCustomerKey) != nil && why != errOpenOffline {
@@ -117,7 +126,13 @@ func (m *Manager) newOpener() *opener {
 	return o
 }
 
+// openKey holds the *openRequest of a request that is passed on.
 const openKey ctxKey = 2
+
+type openRequest struct {
+	s    *openSession
+	sent atomic.Bool // it went out to the connector
+}
 
 // openCustomerKey marks a request of a customer's own person.
 const openCustomerKey ctxKey = 3
@@ -138,6 +153,20 @@ func sentence(s string) string {
 		s += "."
 	}
 	return s
+}
+
+// reached is told of each request of a session that the connector passed on to
+// Home Assistant. With the first one the instance counts as opened: not before,
+// as the connector may refuse.
+func (m *Manager) reached(r *http.Request) {
+	s := r.Context().Value(openKey).(*openRequest).s
+	m.opener.mu.Lock()
+	first := !s.reached
+	s.reached = true
+	m.opener.mu.Unlock()
+	if first {
+		m.addEvent(Event{Level: "info", InstID: s.inst, Text: textOpened, User: s.name, UserID: s.user, IP: clientIP(r)})
+	}
 }
 
 // dialInstance opens a stream to the instance's connector for HTTP.
@@ -389,7 +418,8 @@ func (m *Manager) openBlocker(in Instance, allowed, domain bool) string {
 	return ""
 }
 
-// closeOpen ends the sessions that match and returns how many.
+// closeOpen ends the sessions that match and returns how many of them had the
+// instance open.
 func (m *Manager) closeOpen(match func(s *openSession) bool) int {
 	o := m.opener
 	o.mu.Lock()
@@ -399,7 +429,9 @@ func (m *Manager) closeOpen(match func(s *openSession) bool) int {
 		if match(s) {
 			s.end()
 			delete(o.byKey, k)
-			n++
+			if s.reached {
+				n++
+			}
 		}
 	}
 	return n
@@ -484,12 +516,12 @@ func (m *Manager) serveOpen(w http.ResponseWriter, r *http.Request, name string)
 		openRefuse(w, r, http.StatusForbidden, "Not allowed", "Another website asked for this.")
 		return
 	}
-	s, id := m.openSessionFor(r, name)
+	s := m.openSessionFor(r, name)
 	if s == nil {
 		openRefuse(w, r, http.StatusForbidden, "Open it from HassFleet", "Go to the instance in HassFleet and choose Open. You are asked to do that again when you log out of HassFleet, after 30 minutes without use and after 12 hours.")
 		return
 	}
-	if err := m.mayOpen(s.user, id); err != nil {
+	if err := m.mayOpen(s.user, s.inst); err != nil {
 		m.closeOpen(func(x *openSession) bool { return x == s })
 		openRefuse(w, r, http.StatusForbidden, "Home Assistant cannot be opened", sentence(err.Error()))
 		return
@@ -504,7 +536,9 @@ func (m *Manager) serveOpen(w http.ResponseWriter, r *http.Request, name string)
 		s.seen = time.Now()
 		o.mu.Unlock()
 	}()
-	base := context.WithValue(r.Context(), openKey, id)
+	req := &openRequest{s: s}
+	base := context.WithValue(r.Context(), openKey, req)
+	base = httptrace.WithClientTrace(base, &httptrace.ClientTrace{WroteHeaders: func() { req.sent.Store(true) }})
 	m.store.View(func(d *Data) {
 		if u := d.userByID(s.user); u != nil && u.Role == roleCustomer {
 			base = context.WithValue(base, openCustomerKey, true)
@@ -536,9 +570,8 @@ func fromOwnPage(r *http.Request) bool {
 	return r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document"
 }
 
-// openSessionFor returns the session of a request to an instance's address,
-// and the instance.
-func (m *Manager) openSessionFor(r *http.Request, name string) (*openSession, string) {
+// openSessionFor returns the session of a request to an instance's address.
+func (m *Manager) openSessionFor(r *http.Request, name string) *openSession {
 	id := ""
 	m.store.View(func(d *Data) {
 		for _, in := range d.Instances {
@@ -553,17 +586,17 @@ func (m *Manager) openSessionFor(r *http.Request, name string) (*openSession, st
 	}
 	c, err := r.Cookie(cookie)
 	if id == "" || err != nil {
-		return nil, ""
+		return nil
 	}
 	o := m.opener
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	s := o.byKey[hashKey(c.Value)]
 	if s == nil || s.inst != id || s.over(time.Now()) {
-		return nil, ""
+		return nil
 	}
 	s.seen = time.Now()
-	return s, id
+	return s
 }
 
 // serveOpenOwn answers the few pages HassFleet itself has on these addresses.
@@ -636,7 +669,7 @@ func (m *Manager) enter(w http.ResponseWriter, r *http.Request, name string, sec
 		writeErr(w, http.StatusForbidden, sentence(err.Error()))
 		return
 	}
-	had, _ := m.openSessionFor(r, name)
+	had := m.openSessionFor(r, name)
 	token, now := randomToken(32), time.Now()
 	o.mu.Lock()
 	// Checked under the lock, so that logging out cannot slip in between.
@@ -662,7 +695,6 @@ func (m *Manager) enter(w http.ResponseWriter, r *http.Request, name string, sec
 			c.Name, c.Secure = openCookieSecure, true
 		}
 		http.SetCookie(w, c)
-		m.addEvent(Event{Level: "info", Instance: in.Name, InstID: in.ID, Text: "Home Assistant opened through HassFleet", User: t.name, UserID: t.user, IP: clientIP(r)})
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -730,7 +762,7 @@ func (m *Manager) openViewOf(in Instance, allowed bool) *openView {
 	m.opener.mu.Lock()
 	defer m.opener.mu.Unlock()
 	for _, s := range m.opener.byKey {
-		if s.inst == in.ID && !s.over(now) {
+		if s.inst == in.ID && s.reached && !s.over(now) {
 			v.Now = append(v.Now, openNow{s.name, s.started})
 		}
 	}
