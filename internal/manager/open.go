@@ -91,7 +91,7 @@ func (m *Manager) newOpener() *opener {
 			dropOwnCookies(pr.Out.Header)
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			if why := resp.Header.Get(proto.OpenErrorHeader); why != "" {
+			if why := oneLine(resp.Header.Get(proto.OpenErrorHeader), maxError); why != "" {
 				return openError(trimTo(why, 400))
 			}
 			cleanSetCookie(resp.Header)
@@ -159,7 +159,7 @@ func (m *Manager) dialInstance(ctx context.Context, _, addr string) (net.Conn, e
 		err = proto.Read(stream, &resp)
 	}
 	if err == nil && !resp.OK {
-		err = openError(resp.Error)
+		err = openError(oneLine(resp.Error, maxError))
 	}
 	if err != nil {
 		stream.Close()
@@ -404,9 +404,10 @@ func (s *openSession) over(now time.Time) bool {
 
 // dropUser ends all sessions of a user, on the dashboard and on instances,
 // except those of keep.
-func (m *Manager) dropUser(userID, keep string) {
-	m.sessions.dropUser(userID, keep)
+func (m *Manager) dropUser(userID, keep string) (ended int) {
+	ended = m.sessions.dropUser(userID, keep)
 	m.closeOpen(func(s *openSession) bool { return s.user == userID && (keep == "" || s.parent != keep) })
+	return ended
 }
 
 // endSession ends a dashboard session and the instances opened from it.
@@ -620,7 +621,7 @@ func (m *Manager) enter(w http.ResponseWriter, r *http.Request, name string, sec
 			c.Name, c.Secure = openCookieSecure, true
 		}
 		http.SetCookie(w, c)
-		m.addEvent(Event{Level: "info", Instance: in.Name, InstID: in.ID, Text: "Home Assistant opened through HassFleet", User: t.name, IP: clientIP(r)})
+		m.addEvent(Event{Level: "info", Instance: in.Name, InstID: in.ID, Text: "Home Assistant opened through HassFleet", User: t.name, UserID: t.user, IP: clientIP(r)})
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -736,6 +737,7 @@ func (m *Manager) apiOpenSwitch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	changed := false
 	err := m.store.Update(func(d *Data) error {
 		p := d.instance(in.ID)
 		if p == nil {
@@ -754,6 +756,7 @@ func (m *Manager) apiOpenSwitch(w http.ResponseWriter, r *http.Request) {
 			now := time.Now().UTC()
 			p.OpenSince = &now
 		}
+		changed = req.On || p.OpenOn
 		p.OpenOn = req.On
 		return nil
 	})
@@ -762,10 +765,12 @@ func (m *Manager) apiOpenSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.On {
-		m.audit(r, "info", in.Name, "Opening through HassFleet switched on")
+		m.audit(r, "info", &in, "Opening through HassFleet switched on")
 	} else {
 		m.closeOpen(func(s *openSession) bool { return s.inst == in.ID })
-		m.audit(r, "info", in.Name, "Opening through HassFleet switched off")
+		if changed {
+			m.audit(r, "info", &in, "Opening through HassFleet switched off")
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -778,7 +783,7 @@ func (m *Manager) apiOpenClose(w http.ResponseWriter, r *http.Request) {
 	}
 	n := m.closeOpen(func(s *openSession) bool { return s.inst == in.ID })
 	if n > 0 {
-		m.audit(r, "info", in.Name, "Home Assistant closed for everyone who had it open through HassFleet")
+		m.audit(r, "info", &in, "Home Assistant closed for everyone who had it open through HassFleet")
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"closed": n})
 }
@@ -808,9 +813,9 @@ func (m *Manager) apiOpenDomain(w http.ResponseWriter, r *http.Request) {
 	if changed {
 		m.closeOpen(func(*openSession) bool { return true })
 		if domain == "" {
-			m.audit(r, "info", "", "Domain for opening Home Assistant removed")
+			m.audit(r, "info", nil, "Domain for opening Home Assistant removed")
 		} else {
-			m.audit(r, "info", "", "Domain for opening Home Assistant set to "+domain)
+			m.audit(r, "info", nil, "Domain for opening Home Assistant set to "+domain)
 		}
 	}
 	out := map[string]string{"domain": domain}

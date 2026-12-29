@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -311,15 +312,20 @@ func (s *sessions) rotate(old, state string) string {
 
 func (s *sessions) drop(t string) { s.mu.Lock(); delete(s.byToken, t); s.mu.Unlock() }
 
-// dropUser ends all sessions of a user except keep.
-func (s *sessions) dropUser(userID, keep string) {
+// dropUser ends all sessions of a user except keep, and returns how many of
+// them were signed in.
+func (s *sessions) dropUser(userID, keep string) (ended int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for t, ss := range s.byToken {
 		if ss.userID == userID && t != keep {
+			if ss.state == stateFull {
+				ended++
+			}
 			delete(s.byToken, t)
 		}
 	}
+	return ended
 }
 
 func (s *sessions) count(userID string) int {
@@ -466,7 +472,9 @@ func (s *sessions) usePasskeyLogin(pl *passkeyLogin) bool {
 	return true
 }
 
-func lockKeysIP(ip string) string { return "ip:" + ip }
+// lockKeysIP names an address in the sign-in limits: as on the connector port,
+// an IPv6 one by its /64, see sourceOf.
+func lockKeysIP(ip string) string { return "ip:" + sourceOf(ip) }
 
 // accountKey names an account in the sign-in limit: by its ID, so that every
 // spelling that reaches the account shares one count, and by the name when
@@ -488,7 +496,31 @@ func (m *Manager) tooManyAttempts(ip string) bool {
 // that a single address cannot use up all tries of an account.
 func (m *Manager) signInAttempt(ip, account string) (release func(), ok bool) {
 	return m.sessions.reserve(limit{lockKeysIP(ip), maxAttempts}, limit{account, maxAttempts},
-		limit{account + " from " + ip, maxAttemptsBoth})
+		limit{account + " from " + sourceOf(ip), maxAttemptsBoth})
+}
+
+// bcryptWait is how long a request waits for its turn to hash a password. A
+// variable so tests can shorten it.
+var bcryptWait = 10 * time.Second
+
+const errBusy = "HassFleet is busy checking passwords; try again in a moment"
+
+// bcryptSlots is how many passwords are hashed at once for people who are not
+// signed in: half the processors, so that the rest of HassFleet goes on.
+func bcryptSlots() chan struct{} { return make(chan struct{}, max(2, runtime.NumCPU()/2)) }
+
+// bcryptTurn waits for a free slot; done frees it again. Anyone can ask for a
+// password to be hashed, and each one takes a good part of a second.
+func (m *Manager) bcryptTurn(ctx context.Context) (done func(), ok bool) {
+	wait := time.NewTimer(bcryptWait)
+	defer wait.Stop()
+	select {
+	case m.bcrypting <- struct{}{}:
+		return func() { <-m.bcrypting }, true
+	case <-ctx.Done():
+	case <-wait.C:
+	}
+	return nil, false
 }
 
 // ---- request helpers -----------------------------------------------------------
@@ -616,10 +648,15 @@ func (m *Manager) pending(states ...string) func(r *http.Request) (*session, str
 	}
 }
 
-// audit records something a person did, with who and from where.
-func (m *Manager) audit(r *http.Request, level, instance, text string) {
+// audit records something a person did, with who and from where. in is the
+// instance it was done to, or nil.
+func (m *Manager) audit(r *http.Request, level string, in *Instance, text string) {
 	u := currentUser(r)
-	m.addEvent(Event{Level: level, Instance: instance, Text: text, User: u.Name, IP: clientIP(r), Kind: auditKind(text)})
+	e := Event{Level: level, Text: text, User: u.Name, UserID: u.ID, IP: clientIP(r), Kind: auditKind(text)}
+	if in != nil {
+		e.Instance, e.InstID = in.Name, in.ID
+	}
+	m.addEvent(e)
 }
 
 // auditKind marks account and access changes as security notifications.
@@ -784,7 +821,7 @@ func (m *Manager) stepUp(r *http.Request, password, code string) error {
 		return errors.New("too many attempts; wait a few minutes")
 	}
 	wrong := func() error {
-		m.addEvent(Event{Level: "warning", Text: "Wrong password or code for a sensitive change", User: u.Name, IP: ip, Kind: kindSecurity})
+		m.addEvent(Event{Level: "warning", Text: "Wrong password or code for a sensitive change", User: u.Name, UserID: u.ID, IP: ip, Kind: kindSecurity})
 		return errors.New("password or code is wrong")
 	}
 	var hash string
@@ -880,11 +917,21 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
 	}
-	if hash == "" {
-		// Same work as a real check, so timing does not reveal usernames.
-		_ = bcrypt.CompareHashAndPassword(m.dummyHash, []byte(req.Password))
+	done, ok := m.bcryptTurn(r.Context())
+	if !ok {
+		release() // no password was tried
+		writeErr(w, http.StatusServiceUnavailable, errBusy)
+		return
 	}
-	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
+	// Same work when there is no such account, so timing does not reveal
+	// usernames.
+	check := []byte(hash)
+	if hash == "" {
+		check = m.dummyHash
+	}
+	wrong := bcrypt.CompareHashAndPassword(check, []byte(req.Password)) != nil
+	done()
+	if hash == "" || wrong {
 		m.addEvent(Event{Level: "warning", Text: fmt.Sprintf("Failed login for %q", trimTo(req.Username, 40)), IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "wrong username or password")
 		return
@@ -904,7 +951,7 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	setSessionCookie(w, r, tok)
 	if state == stateEnroll {
-		m.addEvent(Event{Level: "info", Text: "Password accepted; two-factor setup required", User: name, IP: ip})
+		m.addEvent(Event{Level: "info", Text: "Password accepted; two-factor setup required", User: name, UserID: id, IP: ip})
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"next": next})
 }
@@ -944,7 +991,7 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 		// account and hour is kept with the audit trail, where strangers cannot
 		// push it out; repeats cannot fill that up either.
 		repeated := !m.wrongCodes.list(ss.userID, time.Now())
-		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, IP: ip, Kind: kindSecurity, Unauth: repeated})
+		m.addEvent(Event{Level: "warning", Text: "Wrong two-factor code", User: name, UserID: ss.userID, IP: ip, Kind: kindSecurity, Unauth: repeated})
 		writeErr(w, http.StatusUnauthorized, "that code is not right")
 		return
 	}
@@ -964,7 +1011,7 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 	if recovery {
 		text = fmt.Sprintf("Logged in with a recovery code (%d left)", left)
 	}
-	m.addEvent(Event{Level: "info", Text: text, User: name, IP: ip})
+	m.addEvent(Event{Level: "info", Text: text, User: name, UserID: ss.userID, IP: ip})
 	out := map[string]any{"ok": true}
 	if recovery {
 		out["recovery_left"] = left
@@ -986,7 +1033,7 @@ func (m *Manager) apiLogout(w http.ResponseWriter, r *http.Request) {
 					name = u.Username
 				}
 			})
-			m.addEvent(Event{Level: "info", Text: "Logged out", User: name, IP: clientIP(r)})
+			m.addEvent(Event{Level: "info", Text: "Logged out", User: name, UserID: ss.userID, IP: clientIP(r)})
 		}
 		m.endSession(t)
 	}
@@ -1100,7 +1147,7 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		if ss.state == stateFull && kept {
 			m.dropUser(ss.userID, "")
 		}
-		m.addEvent(Event{Level: "info", Text: "Authenticator app set up by a sign-in that had ended", User: name, IP: clientIP(r), Kind: kindSecurity})
+		m.addEvent(Event{Level: "info", Text: "Authenticator app set up by a sign-in that had ended", User: name, UserID: ss.userID, IP: clientIP(r), Kind: kindSecurity})
 		clearSessionCookies(w, r)
 		writeErr(w, http.StatusUnauthorized, "your sign-in ended; log in again with the new authenticator")
 		return
@@ -1108,11 +1155,11 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	setSessionCookie(w, r, newTok)
 	if ss.state == stateFull {
 		m.dropUser(ss.userID, newTok)
-		m.addEvent(Event{Level: "info", Text: "Authenticator app replaced", User: name, IP: clientIP(r), Kind: kindSecurity})
+		m.addEvent(Event{Level: "info", Text: "Authenticator app replaced", User: name, UserID: ss.userID, IP: clientIP(r), Kind: kindSecurity})
 	} else {
 		m.replaceSession(tok, newTok, ss.userID)
 		m.signedIn(ss.userID)
-		m.addEvent(Event{Level: "info", Text: "Two-factor sign-in set up", User: name, IP: clientIP(r)})
+		m.addEvent(Event{Level: "info", Text: "Two-factor sign-in set up", User: name, UserID: ss.userID, IP: clientIP(r)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 }
@@ -1143,7 +1190,7 @@ func (m *Manager) apiRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 		writeCredentialError(w, err)
 		return
 	}
-	m.audit(r, "info", "", "New recovery codes made (old ones no longer work)")
+	m.audit(r, "info", nil, "New recovery codes made (old ones no longer work)")
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 }
 
@@ -1169,8 +1216,11 @@ func (m *Manager) apiSecurity(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) apiLogoutOthers(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	m.dropUser(u.ID, u.Token)
-	m.audit(r, "info", "", "Logged out other sessions")
+	// Nothing to record when there was nothing to end: anyone could fill the
+	// activity log with it.
+	if m.dropUser(u.ID, u.Token) > 0 {
+		m.audit(r, "info", nil, "Logged out other sessions")
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1211,7 +1261,7 @@ func (m *Manager) apiPassword(w http.ResponseWriter, r *http.Request) {
 	// This session goes on; anything it had half set up does not.
 	m.sessions.with(u.Token, func(s *session) { s.pwHash, s.totpPending, s.waPending = string(nh), nil, nil })
 	m.dropUser(u.ID, u.Token)
-	m.audit(r, "info", "", "Password changed (other sessions logged out)")
+	m.audit(r, "info", nil, "Password changed (other sessions logged out)")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1326,7 +1376,7 @@ func (m *Manager) apiPasskeyRegisterFinish(w http.ResponseWriter, r *http.Reques
 		writeCredentialError(w, err)
 		return
 	}
-	m.audit(r, "info", "", fmt.Sprintf("Passkey %q added for %s", name, rpid))
+	m.audit(r, "info", nil, fmt.Sprintf("Passkey %q added for %s", name, rpid))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1364,7 +1414,7 @@ func (m *Manager) apiPasskeyDelete(w http.ResponseWriter, r *http.Request) {
 		writeNotSaved(w, err)
 		return
 	}
-	m.audit(r, "info", "", fmt.Sprintf("Passkey %q removed", name))
+	m.audit(r, "info", nil, fmt.Sprintf("Passkey %q removed", name))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1446,7 +1496,7 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if cred.Authenticator.CloneWarning {
-		m.addEvent(Event{Level: "error", Text: "Passkey refused: its counter went backwards (possible copy)", User: name, IP: ip, Kind: kindSecurity})
+		m.addEvent(Event{Level: "error", Text: "Passkey refused: its counter went backwards (possible copy)", User: name, UserID: userID, IP: ip, Kind: kindSecurity})
 		writeErr(w, http.StatusUnauthorized, "the passkey was not accepted")
 		return
 	}
@@ -1476,7 +1526,7 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 	}
 	setSessionCookie(w, r, next)
 	m.signedIn(userID)
-	m.addEvent(Event{Level: "info", Text: "Logged in with a passkey", User: name, IP: ip})
+	m.addEvent(Event{Level: "info", Text: "Logged in with a passkey", User: name, UserID: userID, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Security fixes. Connectors need no update.
+
+- Activity log: each person has their own share of it (2000 lines, 6000 for everyone together), so one person's repeated actions no longer push out what others did. Security matters (sign-in settings, rights, backup copy downloads, opening Home Assistant) have shares of their own of the same size, and within a share what is repeated most goes first, so nobody can push out their own record by repeating something. What happens by itself is shared out by instance. Actions that change nothing are not recorded.
+- Updates can only be started for updates the instance lists, and not while HassFleet is already updating it.
+- Lines are linked to instances and people by ID, never by name, so a renamed or reused name shows nothing of an earlier one. Lines recorded by older versions without an ID are now shown to admins only; this includes people's own sign-in history from before the update.
+- People who are not admins no longer get others' network addresses in the activity log.
+- What instances send is limited in size and number, and line breaks and other control characters are removed from it and from instance and group names. Very long texts are shortened with …
+- Keeping a copy of a backup made with **Back up now…** needs manage rights on the instance, unless copies are switched on for it.
+- A backup whose size Home Assistant does not report is no longer copied.
+- The invite link is checked before a password is processed, only a few passwords are processed at once (sign-in may answer "busy"), and sign-in limits count an IPv6 /64 network as one address.
+
 ## 0.14.0
 
 - Connectors can come in through your web proxy: set the connector address to `https://` and the dashboard's name, and no port besides 443 is needed. They open a WebSocket on the dashboard port (`/connect`) and run the same pinned TLS inside it, so the proxy cannot read or change what passes. Port 7443 works as before; the dashboard port takes connectors whatever address is set. List your proxy in `HASSFLEET_TRUSTED_PROXIES`. An address with `https://` used to be turned into `name:7443`.

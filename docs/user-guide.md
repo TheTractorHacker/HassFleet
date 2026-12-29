@@ -80,7 +80,8 @@ shown there if you can manage it.
 | **Check now** | no | yes | yes |
 | Install updates, or skip a version | no | yes | yes |
 | Restart Home Assistant, or reboot the machine | no | yes | yes |
-| Make a backup with **Back up now…**, also with a copy in HassFleet if the instance allows copies | no | yes | yes |
+| Make a backup with **Back up now…** | no | yes | yes |
+| Ask for a copy of that backup in HassFleet (with update rights only where **Copy every new backup** is on) | no | no | yes |
 | **Rename**, set the **Home Assistant address**, **Remove** | no | no | yes |
 | **New connection key**, or **Address and token** for a direct connection | no | no | yes |
 | Switch on **Copy every new backup to HassFleet**, and download copies | no | no | yes |
@@ -93,7 +94,7 @@ Signing in to Home Assistant itself is separate: HassFleet does not give you a
 Home Assistant account.
 
 Note that **Activity** shows who did what on the instances you can see,
-including their username and network address.
+including their username. Only admins see the network address of others.
 
 ## Check how things are
 

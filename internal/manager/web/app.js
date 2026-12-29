@@ -348,24 +348,42 @@ function sizeText(n) {
   return `${n} bytes`;
 }
 
+// noCopyWhy says why no copy in HassFleet can be asked for with a backup of
+// these instances, or "". The server refuses it the same way.
+function noCopyWhy(sel) {
+  if (!sel.length) return "Choose an instance first.";
+  const names = (l) => l.map((i) => i.name).join(", ");
+  const denied = sel.filter((i) => !can(i, "manage") && !i.copy_backups);
+  if (denied.length) return `Only someone who manages ${names(denied)} can have HassFleet keep a copy of its backups.`;
+  const off = sel.filter((i) => !i.copies_allowed);
+  if (off.length) return `${sel.length > 1 ? `Copies are not allowed on ${names(off)}. ` : ""}${copiesHint(off[0])}`;
+  return "";
+}
+
 // backupDialog asks what to back up. With one instance it backs up that one;
 // with more it asks which, and backs them up one after another.
 function backupDialog(list) {
   if (!list.length) return toast("None of the instances can make backups from here.");
   const one = list.length === 1;
   const ok = (i) => canBackupNow(i);
-  const anyCopies = list.some((i) => i.copies_allowed);
   const d = openDialog(one ? `Back up ${esc(list[0].name)}` : "Back up instances", `
     ${Object.entries(BACKUP).map(([k, b], n) => `<label class="radio"><input type="radio" name="bk" value="${k}" ${n ? "" : "checked"}><span><span class="t1">${b.title}</span><span class="muted">${b.text}</span></span></label>`).join("")}
     ${one ? "" : `<div class="sub">Instances</div><div class="picks">${list.map((i) => `<label class="li short"><input type="checkbox" name="inst" value="${esc(i.id)}" ${ok(i) ? "checked" : "disabled"}><span class="txt"><span class="t1" style="display:block">${esc(i.name)}</span>${ok(i) ? "" : `<span class="t2" style="display:block">${esc(backupWhy(i))}</span>`}</span></label>`).join("")}</div>`}
-    <label class="check"><input type="checkbox" id="bk-copy" ${anyCopies ? "" : "disabled"}>Also keep a copy in HassFleet</label>
-    <p class="muted small">${anyCopies ? "An encrypted backup stays encrypted with the instance's backup key: HassFleet cannot open it, so keep that key." : esc(copiesHint(list[0]))}</p>
+    <label class="check"><input type="checkbox" id="bk-copy">Also keep a copy in HassFleet</label>
+    <p class="muted small" id="bk-copy-why"></p>
     ${one ? "" : `<p class="muted small">HassFleet does them <b>one at a time</b>. If one fails, the next still goes ahead.</p>`}`,
     `<button class="btn plain" data-r="0">Cancel</button><button class="btn filled" data-r="1">Back up</button>`);
   const go = d.actions.querySelector('[data-r="1"]');
+  const box = d.body.querySelector("#bk-copy");
   const sync = () => {
+    const ids = [...d.body.querySelectorAll("input[name=inst]:checked")].map((x) => x.value);
+    const sel = one ? list : list.filter((i) => ids.includes(i.id));
+    const why = noCopyWhy(sel);
+    box.disabled = !!why;
+    if (why) box.checked = false;
+    d.body.querySelector("#bk-copy-why").textContent = why || "An encrypted backup stays encrypted with the instance's backup key: HassFleet cannot open it, so keep that key.";
     if (one) return;
-    const n = d.body.querySelectorAll("input[name=inst]:checked").length;
+    const n = sel.length;
     go.disabled = !n; go.textContent = n > 1 ? `Back up ${n} one by one` : "Back up";
   };
   sync();
@@ -1850,7 +1868,8 @@ function connectionCard(i) {
 }
 
 function instanceActivityCard(i) {
-  const list = S.events.filter((e) => e.instance_id ? e.instance_id === i.id : e.instance === i.name).slice(0, 15);
+  // By ID only: the name may have been another instance's before.
+  const list = S.events.filter((e) => e.instance_id === i.id).slice(0, 15);
   return `<section class="card"><h2>Activity</h2>${list.length ? list.map((e) => `
     <div class="li short"><span class="avatar-ic ${e.level === "info" ? "blue" : "red"}">${ic(e.level === "info" ? "history" : "alert")}</span>
       <div class="txt"><div>${esc(e.text)}</div><div class="t2">${esc(new Date(e.at).toLocaleString())}${e.user ? ` · ${esc(e.user)}` : ""}</div></div></div>`).join("") : `<div class="empty">Nothing yet.</div>`}</section>`;

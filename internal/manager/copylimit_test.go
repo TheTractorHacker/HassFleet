@@ -42,7 +42,7 @@ func TestBackupCopyIsLimited(t *testing.T) {
 	freeSpace = func(string) (int64, int64, error) { return free, 1 << 30, nil }
 	// Too little room from the start.
 	copyIt(1000, "not enough room")
-	// The disk fills up while a copy of unknown size runs.
+	// The disk fills up while the copy runs.
 	looks := 0
 	freeSpace = func(string) (int64, int64, error) {
 		if looks++; looks > 3 {
@@ -50,5 +50,5 @@ func TestBackupCopyIsLimited(t *testing.T) {
 		}
 		return 1 << 30, 1 << 30, nil
 	}
-	copyIt(0, "not enough room")
+	copyIt(8<<20, "not enough room")
 }

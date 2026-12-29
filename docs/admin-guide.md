@@ -85,8 +85,8 @@ can see:
 
 | Who | Can do |
 |---|---|
-| **Update** level or higher | Install or skip updates, make a backup (and keep that one copy in HassFleet, if copies are allowed), restart Home Assistant, and reboot the machine (Home Assistant OS and Supervised) |
-| **Manage** level or admin | Also switch on automatic backup copies and download copies, open Home Assistant through HassFleet (if the owner allowed it), change how the instance is connected, rename and remove it |
+| **Update** level or higher | Install or skip updates, make a backup, restart Home Assistant, and reboot the machine (Home Assistant OS and Supervised) |
+| **Manage** level or admin | Also keep a copy of a backup in HassFleet, switch on automatic backup copies and download copies, open Home Assistant through HassFleet (if the owner allowed it), change how the instance is connected, rename and remove it |
 | Admin only | Send HassFleet's notifications through one of the instance's notify services, for example to the owner's phone |
 
 **A backup holds everything** of that Home Assistant, including passwords.
@@ -435,8 +435,8 @@ give each connector a new key.
 | Level | Can |
 |---|---|
 | **View** | See status, updates, repairs, the log and activity |
-| **Update** | Also install and skip updates, check now, make backups (with a copy in HassFleet if copies are allowed), and restart or reboot |
-| **Manage** | Also rename, replace the token, make connection keys, remove, switch on and download backup copies, and open through HassFleet. Given on a whole group, it also lets the person add instances to that group |
+| **Update** | Also install and skip updates, check now, make backups, and restart or reboot |
+| **Manage** | Also rename, replace the token, make connection keys, remove, keep, switch on and download backup copies, and open through HassFleet. Given on a whole group, it also lets the person add instances to that group |
 | **Admin** | Everything, including people, groups and settings |
 
 Changing the URL of a direct connection also needs the right to add instances

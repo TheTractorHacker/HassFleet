@@ -448,9 +448,9 @@ func (m *Manager) apiPutWeekly(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case changed && req.On:
-		m.audit(r, "info", "", fmt.Sprintf("Weekly summary set to %s, %02d:00", time.Weekday(req.Day), req.Hour))
+		m.audit(r, "info", nil, fmt.Sprintf("Weekly summary set to %s, %02d:00", time.Weekday(req.Day), req.Hour))
 	case changed:
-		m.audit(r, "info", "", "Weekly summary switched off")
+		m.audit(r, "info", nil, "Weekly summary switched off")
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -471,6 +471,6 @@ func (m *Manager) apiSendWeekly(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, strings.Join(failed, "; "))
 		return
 	}
-	m.audit(r, "info", "", "Weekly summary sent now")
+	m.audit(r, "info", nil, "Weekly summary sent now")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

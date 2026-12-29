@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -231,7 +232,7 @@ func (m *Manager) stepUpOK(w http.ResponseWriter, r *http.Request, password, cod
 
 func validUsername(s string) (string, error) {
 	s = strings.TrimSpace(s)
-	if s == "" || len(s) > 40 || strings.ContainsAny(s, "\r\n\t") {
+	if s == "" || len(s) > maxUsername || !utf8.ValidString(s) || strings.IndexFunc(s, breaksLine) >= 0 {
 		return "", errors.New("choose a username of 1 to 40 characters")
 	}
 	return s, nil
@@ -267,7 +268,7 @@ func (m *Manager) apiListGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func groupName(s string) (string, error) {
-	s = strings.TrimSpace(s)
+	s = cleanName(s)
 	if s == "" || len(s) > 40 {
 		return "", errors.New("give the group a name of 1 to 40 characters")
 	}
@@ -299,7 +300,7 @@ func (m *Manager) apiAddGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", "", fmt.Sprintf("Group %q created", name))
+	m.audit(r, "info", nil, fmt.Sprintf("Group %q created", name))
 	writeJSON(w, http.StatusOK, groupView{ID: g.ID, Name: g.Name})
 }
 
@@ -333,7 +334,7 @@ func (m *Manager) apiRenameGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if old != name {
-		m.audit(r, "info", "", fmt.Sprintf("Group %q renamed to %q", old, name))
+		m.audit(r, "info", nil, fmt.Sprintf("Group %q renamed to %q", old, name))
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -379,7 +380,7 @@ func (m *Manager) apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	m.audit(r, "info", "", fmt.Sprintf("Group %q removed; its instances are no longer in a group", name))
+	m.audit(r, "info", nil, fmt.Sprintf("Group %q removed; its instances are no longer in a group", name))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -488,7 +489,7 @@ func (m *Manager) apiCreateInvite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", "", fmt.Sprintf("Invite link made for a new %s (valid 48 hours)", req.Role))
+	m.audit(r, "info", nil, fmt.Sprintf("Invite link made for a new %s (valid 48 hours)", req.Role))
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "expires": iv.Expires})
 }
 
@@ -513,7 +514,7 @@ func (m *Manager) apiDeleteInvite(w http.ResponseWriter, r *http.Request) {
 		writeNotSaved(w, err)
 		return
 	}
-	m.audit(r, "info", "", "Invite link withdrawn")
+	m.audit(r, "info", nil, "Invite link withdrawn")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -570,7 +571,7 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", "", fmt.Sprintf("Rights of %q changed (%s)", name, req.Role))
+	m.audit(r, "info", nil, fmt.Sprintf("Rights of %q changed (%s)", name, req.Role))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -610,7 +611,7 @@ func (m *Manager) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.dropUser(id, "")
-	m.audit(r, "info", "", fmt.Sprintf("User %q removed", name))
+	m.audit(r, "info", nil, fmt.Sprintf("User %q removed", name))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -653,7 +654,7 @@ func (m *Manager) apiResetUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	m.audit(r, "info", "", fmt.Sprintf("Sign-in reset link made for %q (valid 48 hours)", name))
+	m.audit(r, "info", nil, fmt.Sprintf("Sign-in reset link made for %q (valid 48 hours)", name))
 	writeJSON(w, http.StatusOK, map[string]any{"token": token})
 }
 
@@ -724,7 +725,27 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The link is checked before the password is hashed, and the try counts
+	// while it runs, so that guesses made at once cannot all get through.
+	release, ok := m.sessions.reserve(limit{lockKeysIP(ip), maxAttempts})
+	if !ok {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
+		return
+	}
+	live := false
+	m.store.View(func(d *Data) { live = m.findInvite(d, req.Token) != nil })
+	if !live {
+		writeErr(w, http.StatusNotFound, errInvalidInvite.Error())
+		return // the try stays counted
+	}
+	defer release()
+	done, ok := m.bcryptTurn(r.Context())
+	if !ok {
+		writeErr(w, http.StatusServiceUnavailable, errBusy)
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcryptCost)
+	done()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -788,7 +809,7 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 		m.replaceSession(old, next, u.ID)
 	}
 	setSessionCookie(w, r, next)
-	m.addEvent(Event{Level: "info", Text: text, User: u.Username, IP: ip})
+	m.addEvent(Event{Level: "info", Text: text, User: u.Username, UserID: u.ID, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]string{"next": "enroll"})
 }
 

@@ -229,7 +229,11 @@ func (m *Manager) notifyServices(id string) ([]string, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		return c.NotifyServices(ctx)
+		list, err := c.NotifyServices(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return cleanServices(list), nil
 	}
 	resp, err := m.call(id, proto.Request{Op: proto.OpNotifyServices}, 40*time.Second)
 	if resp != nil && !resp.OK {
@@ -238,7 +242,7 @@ func (m *Manager) notifyServices(id string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return resp.Services, nil
+	return cleanServices(resp.Services), nil
 }
 
 // ---- e-mail -------------------------------------------------------------------
@@ -578,7 +582,7 @@ func (m *Manager) apiPutNotify(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", "", "Notification settings changed")
+	m.audit(r, "info", nil, "Notification settings changed")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

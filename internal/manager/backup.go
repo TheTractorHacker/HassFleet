@@ -111,7 +111,7 @@ func rebuildCopy(file, id string) (Copy, error) {
 			} `json:"extra"`
 		}
 		if json.NewDecoder(io.LimitReader(tr, maxBackupJSON)).Decode(&x) == nil {
-			c.Name, c.Protected, c.Automatic = x.Name, x.Protected, x.Extra.Automatic
+			c.Name, c.Protected, c.Automatic = oneLine(x.Name, 300), x.Protected, x.Extra.Automatic
 			if !x.Date.IsZero() {
 				c.Date = x.Date.UTC()
 			}
@@ -156,6 +156,7 @@ func (m *Manager) loadCopies() {
 				m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: d.Name(),
 					Text: "The details of a backup copy were lost; they are rebuilt from the file (" + c.Date.Format("2 Jan 2006 15:04") + ")"})
 			}
+			c.Name, c.Problem = oneLine(c.Name, 300), oneLine(c.Problem, maxError)
 			m.copies[d.Name()] = append(m.copies[d.Name()], c)
 		}
 		sortCopies(m.copies[d.Name()])
@@ -216,21 +217,18 @@ func roomFor(dir string, n int64) error {
 type copyWriter struct {
 	w       io.Writer
 	dir     string
-	size    int64 // of the backup, 0 when not known
+	size    int64 // of the backup
 	n       int64 // written
 	checked int64 // there was room up to here
 }
 
 func (c *copyWriter) Write(p []byte) (int, error) {
 	end := c.n + int64(len(p))
-	if c.size > 0 && end > c.size {
+	if end > c.size {
 		return 0, fmt.Errorf("more arrived than the %s this backup is said to be", sizeText(c.size))
 	}
 	if end > c.checked {
-		next := max(int64(len(p)), spaceCheckEvery)
-		if c.size > 0 {
-			next = min(next, c.size-c.n)
-		}
+		next := min(max(int64(len(p)), spaceCheckEvery), c.size-c.n)
 		if err := roomFor(c.dir, next); err != nil {
 			return 0, err
 		}
@@ -251,14 +249,16 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	if !ha.ValidBackupRef(b.ID, b.Agent) {
 		return errors.New("unknown backup")
 	}
+	// Without it nothing would end what the other end sends.
+	if b.Size <= 0 {
+		return errors.New("Home Assistant did not say how big this backup is, so HassFleet cannot copy it")
+	}
 	dir := m.copyDir(in.ID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if b.Size > 0 {
-		if err := roomFor(dir, b.Size); err != nil {
-			return err
-		}
+	if err := roomFor(dir, b.Size); err != nil {
+		return err
 	}
 	part := filepath.Join(dir, b.ID+".tar.part")
 	f, err := os.OpenFile(part, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -281,7 +281,7 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil && b.Size > 0 && n != b.Size {
+	if err == nil && n != b.Size {
 		err = fmt.Errorf("the copy is incomplete (%s of %s)", sizeText(n), sizeText(b.Size))
 	}
 	if err != nil {
@@ -396,6 +396,7 @@ func (m *Manager) download(in Instance, req proto.Request, w io.Writer) (int64, 
 	if err := proto.Read(stream, &resp); err != nil {
 		return 0, err
 	}
+	resp.Error = oneLine(resp.Error, maxError)
 	if !resp.OK {
 		if resp.Error == "operation not allowed" {
 			return 0, errors.New("update the HassFleet Connector on " + in.Name + " to 0.9.0 to keep copies of its backups")
@@ -541,6 +542,7 @@ func (m *Manager) runBackup(in Instance, kind string, copyIt bool) bool {
 			b = resp.Backup
 		}
 	}
+	cleanBackup(b)
 	if err != nil {
 		// Read while the backup still counts as running, so that refresh
 		// does not report this failure a second time.
@@ -584,6 +586,10 @@ func (m *Manager) apiBackup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if req.Copy && !m.mayKeepCopy(currentUser(r).ID, in.ID) {
+		writeErr(w, http.StatusForbidden, fmt.Sprintf(errNoCopy, in.Name))
+		return
+	}
 	m.mu.Lock()
 	l := m.getLive(in.ID)
 	why := canBackup(in, l, req.Kind)
@@ -596,10 +602,26 @@ func (m *Manager) apiBackup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, why)
 		return
 	}
-	m.audit(r, "info", in.Name, backupWhat[req.Kind]+copyNote(req.Copy))
+	m.audit(r, "info", &in, backupWhat[req.Kind]+copyNote(req.Copy))
 	go m.runBackup(in, req.Kind, req.Copy)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
+
+// mayKeepCopy tells whether a user may have HassFleet keep a copy of a backup
+// of this instance. That is for people who manage it, like switching copies
+// on: a copy puts the whole backup on the manager and can push out older ones.
+// Where copies are switched on, one is kept anyway.
+func (m *Manager) mayKeepCopy(userID, id string) bool {
+	may := false
+	m.store.View(func(d *Data) {
+		if in := d.instance(id); in != nil {
+			may = in.CopyBackups || d.level(d.userByID(userID), in) >= lvlManage
+		}
+	})
+	return may
+}
+
+const errNoCopy = "only someone who manages %s can have HassFleet keep a copy of its backups"
 
 // apiBackupMany makes backups on several instances one after another. A
 // failure is reported and the next one still goes ahead.
@@ -625,6 +647,10 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "you may not back up one of these instances")
 			return
 		}
+		if req.Copy && !m.mayKeepCopy(currentUser(r).ID, id) {
+			writeErr(w, http.StatusForbidden, fmt.Sprintf(errNoCopy, in.Name))
+			return
+		}
 		if !seen[id] {
 			seen[id] = true
 			list = append(list, in)
@@ -644,7 +670,7 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Unlock()
 	for _, in := range list {
-		m.audit(r, "info", in.Name, backupWhat[req.Kind]+copyNote(req.Copy)+" (one by one with other instances)")
+		m.audit(r, "info", &in, backupWhat[req.Kind]+copyNote(req.Copy)+" (one by one with other instances)")
 	}
 	userID := currentUser(r).ID
 	go func() {
@@ -658,7 +684,8 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 				failed = append(failed, in.Name)
 				continue
 			}
-			if !m.runBackup(cur, req.Kind, req.Copy) {
+			// The right to keep the copy may be gone since it was asked.
+			if !m.runBackup(cur, req.Kind, req.Copy && m.mayKeepCopy(userID, in.ID)) {
 				failed = append(failed, in.Name)
 			}
 		}
@@ -682,8 +709,10 @@ func (m *Manager) apiCopyBackups(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	changed := false
 	if err := m.store.Update(func(d *Data) error {
 		if p := d.instance(in.ID); p != nil {
+			changed = p.CopyBackups != req.On
 			p.CopyBackups = req.On
 			in = *p
 		}
@@ -692,13 +721,17 @@ func (m *Manager) apiCopyBackups(w http.ResponseWriter, r *http.Request) {
 		writeNotSaved(w, err)
 		return
 	}
+	if changed {
+		state := "off"
+		if req.On {
+			state = "on"
+		}
+		m.audit(r, "info", &in, "Backup copies switched "+state)
+	}
 	if req.On {
-		m.audit(r, "info", in.Name, "Backup copies switched on")
 		m.mu.Lock()
 		m.autoCopy(in, m.getLive(in.ID))
 		m.mu.Unlock()
-	} else {
-		m.audit(r, "info", in.Name, "Backup copies switched off")
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -727,7 +760,7 @@ func (m *Manager) apiDownloadCopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	m.audit(r, "info", in.Name, "Backup copy downloaded: "+c.Date.Format("2 Jan 2006 15:04"))
+	m.audit(r, "info", &in, "Backup copy downloaded: "+c.Date.Format("2 Jan 2006 15:04"))
 	name := fmt.Sprintf("%s_%s_%s.tar", fileSafe(in.Name), c.Date.Format("2006-01-02_1504"), c.ID)
 	w.Header().Set("Content-Type", "application/x-tar")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
@@ -784,6 +817,7 @@ func (m *Manager) apiLogs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	logs = cleanLogs(logs, maxLogs)
 	if logs == nil {
 		logs = []ha.LogEntry{}
 	}

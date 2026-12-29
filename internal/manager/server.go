@@ -234,11 +234,12 @@ func (m *Manager) apiSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "the setup code is not right; find it in the HassFleet log")
 		return
 	}
-	req.Username = strings.TrimSpace(req.Username)
-	if req.Username == "" || len(req.Username) > 40 {
-		writeErr(w, http.StatusBadRequest, "choose a username of 1 to 40 characters")
+	username, err := validUsername(req.Username)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req.Username = username
 	if err := validPassword(req.Password); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -268,7 +269,7 @@ func (m *Manager) apiSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSessionCookie(w, r, token)
-	m.addEvent(Event{Level: "info", Text: "Admin account created", User: u.Username, IP: ip})
+	m.addEvent(Event{Level: "info", Text: "Admin account created", User: u.Username, UserID: u.ID, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]string{"next": "enroll"})
 }
 
@@ -336,7 +337,7 @@ func (m *Manager) apiSetupAddress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if changed {
-		m.audit(r, "info", "", "Connector address set to "+addr)
+		m.audit(r, "info", nil, "Connector address set to "+addr)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -346,7 +347,7 @@ func (m *Manager) apiSetupFinish(w http.ResponseWriter, r *http.Request) {
 		writeNotSaved(w, err)
 		return
 	}
-	m.audit(r, "info", "", "Setup finished")
+	m.audit(r, "info", nil, "Setup finished")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -420,19 +421,19 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.pruneCopies(req.KeepCopies)
-	m.audit(r, "info", "", fmt.Sprintf("Settings changed: connector address %s, check every %ds, backup warning after %d days, keep %d backup copies", addr, req.PollSeconds, req.BackupDays, req.KeepCopies))
+	m.audit(r, "info", nil, fmt.Sprintf("Settings changed: connector address %s, check every %ds, backup warning after %d days, keep %d backup copies", addr, req.PollSeconds, req.BackupDays, req.KeepCopies))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (m *Manager) apiEvents(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	visible, visibleName := map[string]bool{}, map[string]bool{}
+	visible := map[string]bool{}
 	if u.Role != "admin" {
 		m.store.View(func(d *Data) {
 			me := d.userByID(u.ID)
 			for _, in := range d.Instances {
 				if d.level(me, in) > lvlNone {
-					visible[in.ID], visibleName[in.Name] = true, true
+					visible[in.ID] = true
 				}
 			}
 		})
@@ -441,12 +442,20 @@ func (m *Manager) apiEvents(w http.ResponseWriter, r *http.Request) {
 	out := make([]Event, 0, len(m.events))
 	for i := len(m.events) - 1; i >= 0; i-- {
 		e := m.events[i]
-		// Others see events of their instances and their own actions.
-		// Events from before 0.3.0 carry only the instance name.
-		if u.Role == "admin" || (e.InstID != "" && visible[e.InstID]) || (e.InstID == "" && e.Instance != "" && visibleName[e.Instance]) ||
-			(e.InstID == "" && e.Instance == "" && e.User == u.Name) {
-			out = append(out, e)
+		// Others see events of their instances and their own actions, by ID:
+		// an instance's or a person's name may have been another's before.
+		// Events without an ID are for admins only. Nor do others learn where
+		// someone else signed in from.
+		if u.Role != "admin" {
+			own := e.UserID == u.ID
+			if !(e.InstID != "" && visible[e.InstID]) && !(e.InstID == "" && e.Instance == "" && own) {
+				continue
+			}
+			if !own {
+				e.IP, e.UserID = "", ""
+			}
 		}
+		out = append(out, e)
 	}
 	m.mu.Unlock()
 	writeJSON(w, http.StatusOK, out)
@@ -657,7 +666,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req.Name = strings.TrimSpace(req.Name)
+	req.Name = cleanName(req.Name)
 	if req.Name == "" || len(req.Name) > 60 {
 		writeErr(w, http.StatusBadRequest, "give the instance a name (up to 60 characters)")
 		return
@@ -679,7 +688,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		_, err = c.Check(ctx)
 		cancel()
 		if err != nil {
-			m.audit(r, "warning", "", fmt.Sprintf("Could not add %q as a direct connection to %s", req.Name, trimTo(c.BaseURL, 200)))
+			m.audit(r, "warning", nil, fmt.Sprintf("Could not add %q as a direct connection to %s", req.Name, trimTo(c.BaseURL, 200)))
 			m.writeNoConnection(w, r, c.BaseURL, err)
 			return
 		}
@@ -718,7 +727,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", in.Name, "Instance added ("+in.Mode+")")
+	m.audit(r, "info", in, "Instance added ("+in.Mode+")")
 	if in.Mode == "direct" {
 		go m.refresh(in.ID)
 	}
@@ -756,7 +765,7 @@ func (m *Manager) apiNewKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", name, "New connection key made")
+	m.audit(r, "info", &Instance{ID: id, Name: name}, "New connection key made")
 	writeJSON(w, http.StatusOK, map[string]string{"connection_key": key})
 }
 
@@ -781,7 +790,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	var name string
 	if req.Name != nil {
-		name = strings.TrimSpace(*req.Name)
+		name = cleanName(*req.Name)
 		if name == "" || len(name) > 60 {
 			writeErr(w, http.StatusBadRequest, "name must be 1 to 60 characters")
 			return
@@ -796,6 +805,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		req.OpenURL = &u
 	}
 	var old, oldGroup, newGroup string
+	var renamed Instance
 	moved, opened := false, false
 	err := m.store.Update(func(d *Data) error {
 		in := d.instance(r.PathValue("id"))
@@ -826,7 +836,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		if req.OpenURL != nil && *req.OpenURL != in.OpenURL {
 			in.OpenURL, opened = *req.OpenURL, true
 		}
-		name = in.Name
+		name, renamed = in.Name, *in
 		return nil
 	})
 	if err != nil {
@@ -834,10 +844,10 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if opened {
-		m.audit(r, "info", name, "Home Assistant address set to "+orNone(*req.OpenURL))
+		m.audit(r, "info", &renamed, "Home Assistant address set to "+orNone(*req.OpenURL))
 	}
 	if old != name {
-		m.audit(r, "info", name, fmt.Sprintf("Renamed from %q", old))
+		m.audit(r, "info", &renamed, fmt.Sprintf("Renamed from %q", old))
 	}
 	if moved {
 		label := func(s string) string {
@@ -846,7 +856,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 			}
 			return fmt.Sprintf("%q", s)
 		}
-		m.audit(r, "info", name, fmt.Sprintf("Moved from %s to %s", label(oldGroup), label(newGroup)))
+		m.audit(r, "info", &renamed, fmt.Sprintf("Moved from %s to %s", label(oldGroup), label(newGroup)))
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -883,7 +893,7 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 	m.removeCopies(id)
 	m.history.remove(id)
 	u := currentUser(r)
-	m.addEvent(Event{Level: "info", Instance: name, InstID: id, Text: "Instance removed", User: u.Name, IP: clientIP(r)})
+	m.addEvent(Event{Level: "info", Instance: name, InstID: id, Text: "Instance removed", User: u.Name, UserID: u.ID, IP: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -901,7 +911,7 @@ func (m *Manager) apiRefresh(w http.ResponseWriter, r *http.Request) {
 	m.refresh(id)
 	m.refreshSoon(id)
 	in, days, _ := m.findInstance(id)
-	m.audit(r, "info", in.Name, "Checked for updates")
+	m.audit(r, "info", &in, "Checked for updates")
 	writeJSON(w, http.StatusOK, struct {
 		instanceView
 		CheckNote string `json:"check_note,omitempty"`
@@ -988,7 +998,7 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		if moved {
 			what = "A new address did not work: " + trimTo(c.BaseURL, 200)
 		}
-		m.audit(r, "warning", in.Name, what)
+		m.audit(r, "warning", &in, what)
 		m.writeNoConnection(w, r, c.BaseURL, err)
 		return
 	}
@@ -1023,9 +1033,9 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err.Error())
 		return
 	}
-	m.audit(r, "info", in.Name, "Access token replaced")
+	m.audit(r, "info", &in, "Access token replaced")
 	if moved {
-		m.audit(r, "info", in.Name, "Address changed to "+trimTo(c.BaseURL, 200))
+		m.audit(r, "info", &in, "Address changed to "+trimTo(c.BaseURL, 200))
 	}
 	m.refresh(in.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1063,7 +1073,7 @@ func (m *Manager) apiSkip(w http.ResponseWriter, r *http.Request) {
 	if len(req.EntityIDs) > 1 {
 		what = itoa(len(req.EntityIDs)) + " updates"
 	}
-	m.audit(r, "info", in.Name, "Skipped "+what)
+	m.audit(r, "info", &in, "Skipped "+what)
 	m.refresh(in.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1081,7 +1091,7 @@ func (m *Manager) apiInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
-	if err := m.install(r.PathValue("id"), req.EntityIDs, req.Backup, u.Name, clientIP(r)); err != nil {
+	if err := m.install(r.PathValue("id"), req.EntityIDs, req.Backup, u.Name, u.ID, clientIP(r)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

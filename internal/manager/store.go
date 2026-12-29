@@ -131,6 +131,13 @@ func (d *Data) normalize() {
 		d.Users = []*User{newUser(d.AdminUser, d.AdminHash, "admin")}
 		d.AdminUser, d.AdminHash = "", ""
 	}
+	// Names from before control characters were taken out of them.
+	for _, in := range d.Instances {
+		in.Name = cleanName(in.Name)
+	}
+	for _, g := range d.Groups {
+		g.Name = cleanName(g.Name)
+	}
 	// Invite and reset links of before ByID only name who made them. An
 	// account newer than the link only took over the name.
 	for _, iv := range d.Invites {

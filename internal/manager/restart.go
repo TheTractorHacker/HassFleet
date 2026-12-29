@@ -182,7 +182,7 @@ func (m *Manager) apiRestart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", in.Name, restartWhat[req.Kind])
+	m.audit(r, "info", &in, restartWhat[req.Kind])
 	go m.waitRestart(in, req.Kind)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -229,7 +229,7 @@ func (m *Manager) apiRestartMany(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Unlock()
 	for _, in := range list {
-		m.audit(r, "info", in.Name, restartWhat[req.Kind]+" (one by one with other instances)")
+		m.audit(r, "info", &in, restartWhat[req.Kind]+" (one by one with other instances)")
 	}
 	go m.restartOneByOne(list, req.Kind, currentUser(r).ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

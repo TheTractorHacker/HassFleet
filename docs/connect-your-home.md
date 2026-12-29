@@ -232,9 +232,10 @@ this line under `environment:`:
 Then run `docker compose up -d`. The owner also has to switch on **Copy every
 new backup to HassFleet** on your instance's page and confirm, or tick **Also
 keep a copy in HassFleet** when making a backup. Switching it on also copies the
-newest backup you already have. Once you allow copies, everyone with **Update**
-or **Manage** rights on your instance can make one with **Back up now…**.
-Switching on automatic copies and downloading a copy need **Manage**.
+newest backup you already have. Once you allow copies, everyone with **Manage**
+rights on your instance can have one made with **Back up now…**; with
+**Update** rights only where **Copy every new backup** is on. Switching on
+automatic copies and downloading a copy need **Manage**.
 
 With a **direct connection** there is no such setting on your side.
 

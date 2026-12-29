@@ -178,7 +178,7 @@ func (m *Manager) apiSelfBackup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "the backup could not be made: "+plainPathErr(err))
 		return
 	}
-	m.audit(r, "info", "", "HassFleet's own backup downloaded")
+	m.audit(r, "info", nil, "HassFleet's own backup downloaded")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+selfBackupName(now)+`"`)
 	w.Header().Set("Content-Length", strconv.Itoa(len(file)))
@@ -267,6 +267,9 @@ func (m *Manager) restore(b *selfBackup) error {
 	}
 	var events []Event
 	_ = json.Unmarshal(b.Files[fileEvents], &events)
+	for i := range events {
+		cleanEvent(&events[i])
+	}
 
 	// No event is saved in between, over the activity log that is restored.
 	m.eventsMu.Lock()

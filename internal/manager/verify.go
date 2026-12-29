@@ -365,7 +365,7 @@ func copyProblem(sum string, err error) (string, string) {
 	case err == nil:
 		return sum, ""
 	case errors.As(err, &d):
-		return sum, string(d)
+		return sum, oneLine(string(d), maxError) // it quotes the backup
 	}
 	return "", "HassFleet cannot read the file: " + plainPathErr(err)
 }

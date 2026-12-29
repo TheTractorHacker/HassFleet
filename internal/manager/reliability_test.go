@@ -323,7 +323,7 @@ func TestCopyDetailsAreReplacedWhole(t *testing.T) {
 
 	link()
 	in := Instance{ID: "x", Name: "Kantoor", Mode: "direct", URL: fake.URL, EncToken: m.store.seal(hatest.Token)}
-	if err := m.copyBackup(in, ha.BackupEntry{ID: "b", Agent: "hassio.local"}); err != nil {
+	if err := m.copyBackup(in, ha.BackupEntry{ID: "b", Agent: "hassio.local", Size: int64(len(hatest.BackupContent("b")))}); err != nil {
 		t.Fatal(err)
 	}
 	unchanged("a new copy")

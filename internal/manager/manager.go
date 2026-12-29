@@ -179,46 +179,113 @@ type Event struct {
 	InstID   string    `json:"instance_id,omitempty"`
 	Text     string    `json:"text"`
 	User     string    `json:"user,omitempty"` // who did it, for actions people take
-	IP       string    `json:"ip,omitempty"`
+	// UserID is that account. A name can be given to another one later, so
+	// only this says whose event it is. Empty in events of older versions.
+	UserID string `json:"user_id,omitempty"`
+	IP     string `json:"ip,omitempty"`
 	// Kind marks events that can be sent as a notification (see notify.go).
 	Kind string `json:"kind,omitempty"`
 	// Unauth marks what someone who was not signed in caused.
 	Unauth bool `json:"unauth,omitempty"`
 }
 
-// The activity log keeps three sorts of events apart, so that one cannot
-// push out another: what strangers caused, what signed-in people did (the
-// audit trail) and what happened by itself.
+// The activity log keeps sorts of events apart, so that one cannot push out
+// another: what strangers caused, what signed-in people did (the audit trail)
+// and what happened by itself. In the audit trail each person has their own
+// share, so that whoever repeats an action pushes out only their own. Security
+// matters have such shares of their own, which routine actions do not touch.
+// What happens by itself is shared out by instance, so that one which keeps
+// failing does not push out the others' lines.
 const (
-	keepUnauth = 100
-	keepAudit  = 2000
-	keepSystem = 500
+	keepUnauth   = 100
+	keepAudit    = 2000 // per person: of routine actions, and of security matters
+	keepAuditAll = 6000 // of everyone together, likewise each
+	keepSystem   = 500
 )
 
-// keep is how many events of e's sort are kept. It also tells the sorts apart,
-// so the three numbers must differ.
-func (e Event) keep() int {
+const (
+	sortUnauth   = iota
+	sortSecurity // of the audit trail
+	sortAudit    // the rest of it
+	sortSystem
+)
+
+// textOpened is a security matter that is not one to send a notification of.
+const textOpened = "Home Assistant opened through HassFleet"
+
+func (e Event) sort() int {
 	switch {
 	case e.Unauth:
-		return keepUnauth
-	case e.User != "":
-		return keepAudit
+		return sortUnauth
+	case e.User == "":
+		return sortSystem
+	case e.Kind == kindSecurity || e.Text == textOpened:
+		return sortSecurity
 	}
-	return keepSystem
+	return sortAudit
 }
 
-// trimEvents removes the oldest event of the sort that was just added to,
-// when there are too many of it.
+// share is whose part of its sort an event counts toward: the person's in the
+// audit trail, the instance's of what happened by itself.
+func (e Event) share() string {
+	switch {
+	case e.User == "":
+		return e.InstID
+	case e.UserID != "":
+		return e.UserID
+	}
+	return "name:" + e.User
+}
+
+// trimEvents removes an old event of the sort that was just added to, when
+// there are too many of it: of what happened by itself the oldest of the
+// instance that has the most. In the audit trail it is one of the person who
+// added it, or, when everyone together has too many, of whoever has the most.
 func trimEvents(list []Event) []Event {
-	keep, n := list[len(list)-1].keep(), 0
-	for i := len(list) - 1; i >= 0; i-- {
-		if list[i].keep() == keep {
-			if n++; n > keep {
-				return slices.Delete(list, i, i+1)
-			}
+	last := list[len(list)-1]
+	kind := last.sort()
+	total, most := 0, 0
+	per := map[string]int{} // of each share
+	for _, e := range list {
+		if e.sort() != kind {
+			continue
+		}
+		total++
+		per[e.share()]++
+		most = max(most, per[e.share()])
+	}
+	largest := func(e Event) bool { return e.sort() == kind && per[e.share()] == most }
+	var i int
+	switch {
+	case kind == sortUnauth && total > keepUnauth:
+		i = slices.IndexFunc(list, func(e Event) bool { return e.sort() == kind })
+	case kind == sortSystem && total > keepSystem:
+		i = slices.IndexFunc(list, largest)
+	case (kind == sortAudit || kind == sortSecurity) && per[last.share()] > keepAudit:
+		i = oldestRepeat(list, func(e Event) bool { return e.sort() == kind && e.share() == last.share() })
+	case (kind == sortAudit || kind == sortSecurity) && total > keepAuditAll:
+		i = oldestRepeat(list, largest)
+	default:
+		return list
+	}
+	return slices.Delete(list, i, i+1)
+}
+
+// oldestRepeat finds, among the events that among picks, the oldest of those
+// that say what is said most often. So repeating one thing pushes out earlier
+// times of that same thing, not the record of something else.
+func oldestRepeat(list []Event, among func(Event) bool) int {
+	type said struct{ who, inst, text string }
+	what := func(e Event) said { return said{e.share(), e.InstID, e.Text} }
+	times := map[said]int{}
+	most := 0
+	for _, e := range list {
+		if among(e) {
+			times[what(e)]++
+			most = max(most, times[what(e)])
 		}
 	}
-	return list
+	return slices.IndexFunc(list, func(e Event) bool { return among(e) && times[what(e)] == most })
 }
 
 // identity is the certificate of the control port, which connectors pin by
@@ -255,8 +322,9 @@ type Manager struct {
 
 	sessions  *sessions
 	notifier  notifier
-	setupCode string // printed in the log until the first account exists
-	dummyHash []byte // compared against for unknown usernames
+	setupCode string        // printed in the log until the first account exists
+	dummyHash []byte        // compared against for unknown usernames
+	bcrypting chan struct{} // see bcryptTurn
 }
 
 // New opens the data directory and prepares the manager.
@@ -280,7 +348,7 @@ func New(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{cfg: cfg, proxies: proxies, proxyProtocol: proxyProtocol, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(),
+	m := &Manager{cfg: cfg, proxies: proxies, proxyProtocol: proxyProtocol, store: st, live: map[string]*live{}, sessions: newSessions(), started: time.Now(), bcrypting: bcryptSlots(),
 		history: openHistory(filepath.Join(cfg.DataDir, fileHistory))}
 	m.opener = m.newOpener()
 	m.identity.Store(&identity{cert, fp})
@@ -315,23 +383,23 @@ func (m *Manager) Run() error {
 	return <-errc
 }
 
-func (m *Manager) event(level, instance, text string) {
-	m.addEvent(Event{Level: level, Instance: instance, Text: text})
+func (m *Manager) event(level, instID, text string) {
+	m.addEvent(Event{Level: level, InstID: instID, Text: text})
 }
 
-// addEvent records an event. Callers must not hold the store lock: an
-// event about an instance is linked to its ID here.
+// addEvent records an event. An event about an instance or a person must come
+// with its ID: a name is never looked up, since it may be another one's by now.
+// Callers must not hold the store lock: the instance's name of now is read here.
 func (m *Manager) addEvent(e Event) {
 	e.At = time.Now().UTC()
-	if e.Instance != "" && e.InstID == "" {
+	if e.InstID != "" {
 		m.store.View(func(d *Data) {
-			for _, in := range d.Instances {
-				if in.Name == e.Instance {
-					e.InstID = in.ID
-				}
+			if in := d.instance(e.InstID); in != nil {
+				e.Instance = in.Name
 			}
 		})
 	}
+	cleanEvent(&e)
 	level, instance, text := e.Level, e.Instance, e.Text
 	if e.User != "" {
 		text += " (by " + e.User + ")"
@@ -378,6 +446,9 @@ func (m *Manager) loadEvents() {
 			return
 		}
 		m.event("warning", "", "The activity log was damaged and could not be read; it was kept as "+filepath.Base(aside))
+	}
+	for i := range m.events {
+		cleanEvent(&m.events[i]) // older versions kept them of any size
 	}
 }
 
@@ -490,12 +561,12 @@ func (m *Manager) handleConnector(raw net.Conn, settled func()) {
 	l := m.getLive(hello.InstanceID)
 	old := l.sess
 	l.sess, l.since, l.remote = sess, time.Now().UTC(), remote
-	l.connectorVersion, l.hostname, l.backupCopies, l.opening = hello.Version, hello.Hostname, hello.BackupCopies, hello.Opening
+	l.connectorVersion, l.hostname, l.backupCopies, l.opening = oneLine(hello.Version, 50), oneLine(hello.Hostname, 255), hello.BackupCopies, hello.Opening
 	m.mu.Unlock()
 	if old != nil {
 		old.Close()
 	}
-	m.event("info", name, "Connector connected from "+remote)
+	m.addEvent(Event{Level: "info", Instance: name, InstID: hello.InstanceID, Text: "Connector connected from " + remote})
 	go m.refresh(hello.InstanceID)
 
 	<-sess.CloseChan()
@@ -503,7 +574,7 @@ func (m *Manager) handleConnector(raw net.Conn, settled func()) {
 	if l.sess == sess {
 		l.sess = nil
 		m.mu.Unlock()
-		m.event("warning", name, "Connector disconnected")
+		m.addEvent(Event{Level: "warning", Instance: name, InstID: hello.InstanceID, Text: "Connector disconnected"})
 		return
 	}
 	m.mu.Unlock()
@@ -533,7 +604,7 @@ func (m *Manager) authorize(h proto.Hello) (proto.Welcome, string, error) {
 		return proto.Welcome{}, name, err
 	}
 	if w.Token != "" {
-		m.event("info", name, "Connector enrolled")
+		m.addEvent(Event{Level: "info", Instance: name, InstID: h.InstanceID, Text: "Connector enrolled"})
 	}
 	return w, name, nil
 }
@@ -604,6 +675,7 @@ func (m *Manager) call(id string, req proto.Request, timeout time.Duration) (*pr
 	if err := proto.Read(stream, &resp); err != nil {
 		return nil, err
 	}
+	resp.Error = oneLine(resp.Error, maxError)
 	if !resp.OK {
 		return &resp, errors.New(resp.Error)
 	}
@@ -668,6 +740,7 @@ func (m *Manager) refresh(id string) {
 			st = resp.Status
 		}
 	}
+	cleanStatus(st)
 	backupDays := 7
 	m.store.View(func(d *Data) { backupDays = d.BackupDays })
 	now := time.Now().In(m.zone())
@@ -679,7 +752,7 @@ func (m *Manager) refresh(id string) {
 	l := m.getLive(id)
 	if err != nil {
 		if in.Mode == "direct" || l.sess != nil {
-			l.lastError = err.Error()
+			l.lastError = oneLine(err.Error(), maxError)
 		}
 	} else if st != nil && st.NotRunning {
 		// Reached, but much of it is not loaded: nothing is compared with
@@ -764,8 +837,34 @@ func canInstall(in Instance, l *live) string {
 		return in.Name + " is not running yet; try again when Home Assistant has started"
 	case l.backingUp():
 		return in.Name + " is busy with a backup or restore"
+	case l.installing > 0 || !l.updating.IsZero():
+		return in.Name + " is already updating"
 	}
 	return ""
+}
+
+// listedUpdates returns the updates asked for, each once. It refuses one that
+// the instance does not list: nothing would come of it but lines in the
+// activity log. Call with m.mu held.
+func listedUpdates(in Instance, l *live, entityIDs []string) ([]string, error) {
+	listed := map[string]bool{}
+	if l.status != nil {
+		for _, u := range l.status.Updates {
+			listed[u.EntityID] = true
+		}
+	}
+	taken := map[string]bool{}
+	var ids []string
+	for _, id := range entityIDs {
+		if !listed[id] {
+			return nil, errors.New("that update is not listed on " + in.Name + " (any more); check for updates and try again")
+		}
+		if !taken[id] {
+			taken[id] = true
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
 }
 
 // backingUp tells whether a backup waits or runs, or Home Assistant itself
@@ -792,13 +891,15 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	}
 	m.mu.Lock()
 	l := m.getLive(id)
-	why := canInstall(in, l)
-	if why == "" {
-		l.installing++ // so no restart or backup starts while this is asked
+	var err error
+	if why := canInstall(in, l); why != "" {
+		err = errors.New(why)
+	} else if entityIDs, err = listedUpdates(in, l, entityIDs); err == nil {
+		l.installing++ // so no restart, backup or other update starts while this is asked
 	}
 	m.mu.Unlock()
-	if why != "" {
-		return errors.New(why)
+	if err != nil {
+		return err
 	}
 	defer func() {
 		m.mu.Lock()
@@ -812,7 +913,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 		}
 		go func() {
 			if err := c.Install(context.Background(), entityIDs, backup); err != nil {
-				m.addEvent(Event{Level: "error", Instance: in.Name, Text: "Update failed: " + err.Error(), Kind: kindUpdateDone})
+				m.addEvent(Event{Level: "error", Instance: in.Name, InstID: id, Text: "Update failed: " + err.Error(), Kind: kindUpdateDone})
 			}
 		}()
 	} else if _, err := m.call(id, proto.Request{Op: proto.OpInstall, EntityIDs: entityIDs, Backup: backup}, 30*time.Second); err != nil {
@@ -840,9 +941,9 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	if backup {
 		note = ", backup first"
 	}
-	e := Event{Level: "info", Instance: in.Name, Text: "Started " + itoa(len(entityIDs)) + " " + what + note}
-	if len(by) == 2 {
-		e.User, e.IP = by[0], by[1]
+	e := Event{Level: "info", Instance: in.Name, InstID: id, Text: "Started " + itoa(len(entityIDs)) + " " + what + note}
+	if len(by) == 3 {
+		e.User, e.UserID, e.IP = by[0], by[1], by[2]
 	}
 	m.addEvent(e)
 	started := l.updating

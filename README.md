@@ -342,8 +342,10 @@ Signing in:
   count of 10 per account, so failed sign-ins do not block it.
 - Changing the password, recovery codes, authenticator or passkeys, and
   downloading HassFleet's own backup, asks for the password and a code again.
-- Activity shows who did what, and from which address. It keeps the last 2000
-  actions of signed-in people, 500 other events and, apart from those, 100
+- Activity shows who did what, and from which address. Of each signed-in
+  person it keeps 2000 routine actions and, apart from those, 2000 security
+  matters (6000 of everyone together, each); what is repeated most goes first.
+  It keeps 500 other events, shared out by instance, and, apart from those, 100
   from people who were not signed in (failed sign-ins, refused connectors), so
   nobody outside can push out the rest. The page shows the newest 200. If
   `events.json` cannot be read at start, it is kept as
