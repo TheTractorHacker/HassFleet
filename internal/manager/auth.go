@@ -740,12 +740,25 @@ func (m *Manager) pending(states ...string) func(r *http.Request) (*session, str
 // audit records something a person did, with who and from where. in is the
 // instance it was done to, or nil.
 func (m *Manager) audit(r *http.Request, level string, in *Instance, text string) {
-	u := currentUser(r)
-	e := Event{Level: level, Text: text, User: u.Name, UserID: u.ID, IP: clientIP(r), Kind: auditKind(text)}
+	e := auditLine(r, level, text)
 	if in != nil {
 		e.Instance, e.InstID = in.Name, in.ID
 	}
 	m.addEvent(e)
+}
+
+// auditAsOf is audit for the answer of a home that was asked as in: the home
+// may have changed customer while it was slow to answer, and what it said
+// stays with the customer it was asked for.
+func (m *Manager) auditAsOf(r *http.Request, level string, in Instance, text string) {
+	e := auditLine(r, level, text)
+	e.Instance, e.InstID, e.Customer, e.keepCustomer = in.Name, in.ID, in.Group, true
+	m.addEvent(e)
+}
+
+func auditLine(r *http.Request, level, text string) Event {
+	u := currentUser(r)
+	return Event{Level: level, Text: text, User: u.Name, UserID: u.ID, IP: clientIP(r), Kind: auditKind(text)}
 }
 
 // auditKind marks account and access changes as security notifications.

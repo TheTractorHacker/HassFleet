@@ -83,6 +83,7 @@ type live struct {
 	updFailed  map[string]ha.InstallFailure
 	updBegan   time.Time // when it was asked for, and whose the home was
 	updGroup   string
+	updName    string // and its name with them
 	// follow reads this home often; followedOut stops it being started again
 	// for something that never ends. See progress.go.
 	following   bool
@@ -495,7 +496,11 @@ func (m *Manager) addEvent(e Event) {
 	m.store.View(func(d *Data) {
 		if e.InstID != "" {
 			if in := d.instance(e.InstID); in != nil {
-				e.Instance = in.Name
+				// A line of the customer the home has left keeps the name it was
+				// given with: the one of now may be the new customer's.
+				if !e.keepCustomer || e.Instance == "" || e.Customer == in.Group {
+					e.Instance = in.Name
+				}
 				if !e.keepCustomer {
 					e.Customer = in.Group
 				}
@@ -1154,7 +1159,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}
 	l.updQuiet, l.outcome, l.followedOut = time.Time{}, nil, false
 	l.updRun, l.updRunning, l.updFailed = run, "", nil
-	l.updBegan, l.updGroup = began, in.Group
+	l.updBegan, l.updGroup, l.updName = began, in.Group, in.Name
 	for _, eid := range entityIDs {
 		from := ha.Update{EntityID: eid, Title: eid}
 		if l.status != nil {
@@ -1193,8 +1198,12 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 // failureEvents are the lines about the updates that were not installed. They
 // quote the home, so they are of the customer it was with when the run began.
 func failureEvents(in Instance, o outcome, noReason string) (out []Event) {
+	name := o.name
+	if name == "" {
+		name = in.Name
+	}
 	for _, line := range notUpdatedLines(o.Errors, noReason) {
-		out = append(out, Event{Level: "warning", Instance: in.Name, InstID: in.ID, Text: line, Kind: kindUpdateDone,
+		out = append(out, Event{Level: "warning", Instance: name, InstID: in.ID, Text: line, Kind: kindUpdateDone,
 			Customer: o.group, keepCustomer: !o.began.IsZero()})
 	}
 	return out

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -366,7 +367,7 @@ func TestMovedHomeKeepsReasonsToItsCustomer(t *testing.T) {
 	// Marked as running only now, as when the move fell into the asking.
 	c.m.mu.Lock()
 	l := c.m.getLive(c.mine)
-	l.updating, l.updBegan, l.updGroup, l.updRun = time.Now().UTC(), began, c.a, "r"
+	l.updating, l.updBegan, l.updGroup, l.updName, l.updRun = time.Now().UTC(), began, c.a, "name-with-A", "r"
 	l.updFrom = map[string]ha.Update{"update.a": {Title: "A", Installed: "1"}}
 	l.status = &ha.Status{UpdatesOff: []string{}, Updates: []ha.Update{{EntityID: "update.a", Installed: "1"}}}
 	l.applyReport(&proto.InstallReport{Run: "r", Failed: []ha.InstallFailure{{EntityID: "update.a", Reason: "what-A-has"}}})
@@ -394,4 +395,36 @@ func TestMovedHomeKeepsReasonsToItsCustomer(t *testing.T) {
 		c.m.addEvent(e)
 	}
 	unseen("ended")
+	c.m.mu.Lock()
+	last := c.m.events[len(c.m.events)-1]
+	c.m.mu.Unlock()
+	if last.Customer != c.a || last.Instance != "name-with-A" {
+		t.Errorf("recorded as %q of %q", last.Instance, last.Customer)
+	}
+}
+
+// Accepting the warning can be slow to fail; a home that moved meanwhile does
+// not take the error along to its new customer.
+func TestSlowAnswerStaysWithItsCustomer(t *testing.T) {
+	c := newCustomers(t)
+	sam := addUser(t, c.m, "sam", "user", true)
+	_ = c.m.store.Update(func(d *Data) error {
+		d.userByID(sam.ID).Access = []Grant{{Group: c.b, Level: "manage"}}
+		return nil
+	})
+	asked, _, _ := c.m.findInstance(c.mine)
+	if w := c.as(c.boss, "PATCH", "/api/instances/"+c.mine, `{"group":"`+c.b+`"}`); w.Code != 200 {
+		t.Fatalf("move: %d %s", w.Code, w.Body)
+	}
+	r := httptest.NewRequest("POST", "/api/marketplace/accept", nil)
+	r = r.WithContext(context.WithValue(r.Context(), userKey, reqUser{ID: c.boss.ID, Name: c.boss.Username, Role: c.boss.Role}))
+	c.m.auditAsOf(r, "warning", asked, "Marketplace warning not accepted: what-A-has")
+	for _, u := range []*User{sam, c.bert} {
+		if strings.Contains(c.seen(t, u, "/api/events"), "Marketplace warning") {
+			t.Errorf("%s reads it", u.Username)
+		}
+	}
+	if !strings.Contains(c.seen(t, c.boss, "/api/events"), "what-A-has") {
+		t.Error("the admin lost it")
+	}
 }

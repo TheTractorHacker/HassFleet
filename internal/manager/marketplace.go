@@ -178,10 +178,10 @@ func (m *Manager) apiAcceptMarketplace(w http.ResponseWriter, r *http.Request) {
 				if user != "" {
 					text += " for the Home Assistant user " + user
 				}
-				m.audit(r, "info", &cur, text)
+				m.auditAsOf(r, "info", cur, text)
 				m.noteAccepted(in.ID)
 			} else if tried {
-				m.audit(r, "warning", &cur, "Marketplace warning not accepted: "+err.Error())
+				m.auditAsOf(r, "warning", cur, "Marketplace warning not accepted: "+err.Error())
 			}
 			if tried {
 				// Also after an error: an answer that got lost may have been a yes.

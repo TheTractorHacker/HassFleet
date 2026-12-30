@@ -48,6 +48,7 @@ type outcome struct {
 	// Of an installation: when it was asked for, and whose the home was then.
 	began time.Time
 	group string
+	name  string
 }
 
 // since is the start of the time that o tells about.
@@ -105,7 +106,7 @@ func (l *live) finishUpdate(updated, notUpdated []string) {
 		text = append(text, "Updated: "+strings.Join(updated, ", ")+".")
 	}
 	l.ended("update", len(notUpdated) == 0, "")
-	l.outcome.began, l.outcome.group = l.updBegan, l.updGroup
+	l.outcome.began, l.outcome.group, l.outcome.name = l.updBegan, l.updGroup, l.updName
 	l.outcome.Text = oneLine(strings.Join(text, " "), maxEventText)
 	l.outcome.Failed, l.outcome.Errors = failed, missing
 	if missing != nil {
@@ -274,7 +275,7 @@ func (m *Manager) follow(id string) {
 			text := "No word on the update after " + shortDuration(updateWait) + "; check the home."
 			l.ended("update", false, strings.Join(append(notUpdatedLines(known, ""), text), " "))
 			l.outcome.Errors = known
-			l.outcome.began, l.outcome.group = l.updBegan, l.updGroup
+			l.outcome.began, l.outcome.group, l.outcome.name = l.updBegan, l.updGroup, l.updName
 			gaveUp = *l.outcome
 			for _, e := range known {
 				l.outcome.Failed = append(l.outcome.Failed, e.EntityID)

@@ -71,7 +71,7 @@ func (l *live) applyReport(r *proto.InstallReport) (news bool) {
 func (l *live) endRun() {
 	l.updating, l.updFrom, l.updChecks, l.updQuiet = time.Time{}, nil, 0, time.Time{}
 	l.updRun, l.updRunning, l.updFailed = "", "", nil
-	l.updBegan, l.updGroup = time.Time{}, ""
+	l.updBegan, l.updGroup, l.updName = time.Time{}, "", ""
 }
 
 // runBegan is when the running installation was asked for. What it says is of
