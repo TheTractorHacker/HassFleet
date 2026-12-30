@@ -2,7 +2,7 @@
 
 This guide is for you if you were invited to a HassFleet dashboard. HassFleet
 shows one or more Home Assistant systems on one screen. Each one is called an
-**instance**. This guide applies to HassFleet 0.17.0.
+**instance**. This guide applies to HassFleet 0.17.1.
 
 The screenshots show demo data.
 
@@ -157,6 +157,19 @@ The status changes to **Updating** and a bar shows how far it is, with a
 percentage when Home Assistant gives one. When it ends, the instance says for
 five minutes whether it worked, and the result also appears under
 **Activity**.
+
+When an update does not install, the instance, the **Updates** page and
+**Activity** say why, in Home Assistant's words.
+
+Home Assistant 2026.11 and newer install nothing from their **Marketplace**
+until its warning is accepted, for each user separately. HassFleet says so next
+to those updates. With Update or Manage rights you can click **Read the
+warning…**, tick **I understand the risks and agree** and click **Accept**, then
+confirm it's you. Several homes can be done at once from the **Updates** page or
+the **⋮** button on the **Fleet** page: tick each home, then check the list of
+homes before you accept. It is accepted for the
+Home Assistant user HassFleet acts as (with the connector app, the Supervisor's
+user, which other add-ons share).
 
 Updates listed under **Install on the device itself** cannot be installed from
 HassFleet. Update them on the device or service itself. **Skip this** (or

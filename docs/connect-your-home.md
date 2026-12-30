@@ -2,7 +2,7 @@
 
 This guide is for you if someone else, such as a family member or the company
 that looks after your system, is going to connect your Home Assistant to their
-HassFleet. It applies to HassFleet 0.17.0.
+HassFleet. It applies to HassFleet 0.17.1.
 
 In this guide, "the owner" means the person who runs HassFleet.
 
@@ -43,6 +43,9 @@ The owner, and people the owner gives enough rights, can:
 
 - ask Home Assistant to look for new versions
 - install updates, and skip a version
+- accept Home Assistant's Marketplace warning for the user HassFleet acts as,
+  after reading it, so that Marketplace updates can be installed (switched off
+  together with installing updates)
 - restart Home Assistant (also in safe mode). On Home Assistant OS and
   Supervised, also restart the whole machine.
 - make a backup

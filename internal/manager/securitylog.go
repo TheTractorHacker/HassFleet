@@ -168,6 +168,7 @@ var changeRoutes = map[string]bool{
 	"POST /api/password": true, "POST /api/security/recovery": true, "POST /api/security/logout-all": true,
 	"POST /api/passkeys/finish": true, "DELETE /api/passkeys/{id}": true,
 	"POST /api/sso/link": true, "DELETE /api/sso/link": true,
+	"POST /api/marketplace/accept": true,
 }
 
 var (

@@ -40,7 +40,7 @@ func TestDirectDoesNotFollowRedirects(t *testing.T) {
 	if _, err := c.Check(ctx); err == nil || !strings.Contains(err.Error(), "redirects") {
 		t.Fatalf("check: %v", err)
 	}
-	if err := c.Install(ctx, []string{"update.x"}, false); err == nil {
+	if err := c.Install(ctx, []string{"update.x"}, false, nil); err == nil {
 		t.Fatal("install followed a redirect")
 	}
 	if err := c.Restart(ctx, RestartCore); err == nil {

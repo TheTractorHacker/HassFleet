@@ -76,6 +76,11 @@ type live struct {
 	updChecks int
 	// Since when nothing was in progress while updates were still missing.
 	updQuiet time.Time
+	// The running update's name, the entity being asked for and those that
+	// failed, see installs.go.
+	updRun     string
+	updRunning string
+	updFailed  map[string]ha.InstallFailure
 	// follow reads this home often; followedOut stops it being started again
 	// for something that never ends. See progress.go.
 	following   bool
@@ -128,36 +133,47 @@ const updateGrace = 15 * time.Second
 // updateProgress looks at a fresh status while an update runs. It reports
 // done once nothing is in progress any more, with what was and was not
 // updated. Updates that have not started yet get two more checks, and at
-// least updateQuiet: a running update is read every few seconds.
+// least updateQuiet: a running update is read every few seconds. Those that
+// Home Assistant answered with an error need no waiting.
 func (l *live) updateProgress(st *ha.Status, now time.Time) (done bool, updated, notUpdated []string) {
-	if l.updating.IsZero() || now.Sub(l.updating) < updateGrace {
+	early := now.Sub(l.updating) < updateGrace
+	if l.updating.IsZero() || early && len(l.updFailed) == 0 {
 		return false, nil, nil
 	}
 	cur := map[string]ha.Update{}
 	for _, u := range st.Updates {
 		cur[u.EntityID] = u
 	}
-	busy := false
+	busy, unexplained := false, false
 	for id, from := range l.updFrom {
 		u, listed := cur[id]
+		_, failed := l.updFailed[id]
 		switch {
-		case !listed && st.UpdatesOff != nil && !slices.Contains(st.UpdatesOff, id):
+		case !listed && !failed && st.UpdatesOff != nil && !slices.Contains(st.UpdatesOff, id):
 			// Unavailable or not loaded yet, such as a device that
 			// reboots: wait until it is back.
 			busy = true
-		case !listed || u.Installed != from.Installed:
+		case listed && u.Installed != from.Installed || !listed && (!failed || slices.Contains(st.UpdatesOff, id)):
 			updated = append(updated, strings.TrimSpace(from.Title+" "+from.Latest))
-		case u.InProgress:
+		case listed && u.InProgress:
 			busy = true
+		case !failed && l.updRunning == id:
+			busy = true // the call for it has not returned
 		default:
 			notUpdated = append(notUpdated, strings.TrimSpace(from.Title+" (still "+from.Installed+")"))
+			unexplained = unexplained || !failed
 		}
 	}
 	if busy {
 		l.updChecks, l.updQuiet = 0, time.Time{}
 		return false, nil, nil
 	}
-	if len(notUpdated) > 0 {
+	// Every missing one has its error: there is nothing to wait for.
+	explained := len(notUpdated) > 0 && !unexplained
+	if early && !explained {
+		return false, nil, nil
+	}
+	if len(notUpdated) > 0 && !explained {
 		if l.updQuiet.IsZero() {
 			l.updQuiet = now
 		}
@@ -900,6 +916,7 @@ func (m *Manager) refresh(id string) {
 		return
 	}
 	var st *ha.Status
+	var report *proto.InstallReport
 	var err error
 	if in.Mode == "direct" {
 		var c *ha.Client
@@ -911,7 +928,7 @@ func (m *Manager) refresh(id string) {
 	} else {
 		var resp *proto.Response
 		if resp, err = m.call(id, proto.Request{Op: proto.OpStatus}, 100*time.Second); err == nil {
-			st = resp.Status
+			st, report = resp.Status, resp.Install
 		}
 	}
 	cleanStatus(st)
@@ -981,6 +998,9 @@ func (m *Manager) refresh(id string) {
 		events = append(events, healthChanges(old, st, in.Name, id)...)
 		l.status, l.lastOK, l.lastError = st, time.Now().UTC(), ""
 		m.autoCopy(in, l)
+		if in.Mode != "direct" {
+			l.applyReport(report)
+		}
 		if done, ok, failed := l.updateProgress(st, time.Now()); done {
 			l.finishUpdate(ok, failed)
 			if len(ok) > 0 {
@@ -988,7 +1008,7 @@ func (m *Manager) refresh(id string) {
 				events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "Updated: " + strings.Join(ok, ", "), Kind: kindUpdateDone})
 			}
 			if len(failed) > 0 {
-				events = append(events, Event{Level: "warning", Instance: in.Name, InstID: id, Text: "Not updated: " + strings.Join(failed, ", ") + ". Check the home's logs.", Kind: kindUpdateDone})
+				events = append(events, failureEvents(in, l.outcome.Errors, l.noReason())...)
 			}
 		}
 	}
@@ -1117,22 +1137,19 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 		l.installing--
 		m.mu.Unlock()
 	}()
+	run := randomToken(9)
+	var direct *ha.Client
 	if in.Mode == "direct" {
-		c, err := m.directClient(in)
-		if err != nil {
+		if direct, err = m.directClient(in); err != nil {
 			return outside(err)
 		}
-		go func() {
-			if err := c.Install(context.Background(), entityIDs, backup); err != nil {
-				m.addEvent(Event{Level: "error", Instance: in.Name, InstID: id, Text: "Update failed: " + err.Error(), Kind: kindUpdateDone})
-			}
-		}()
-	} else if _, err := m.call(id, proto.Request{Op: proto.OpInstall, EntityIDs: entityIDs, Backup: backup}, 30*time.Second); err != nil {
+	} else if _, err := m.call(id, proto.Request{Op: proto.OpInstall, EntityIDs: entityIDs, Backup: backup, Run: run}, 30*time.Second); err != nil {
 		return outside(err)
 	}
 	m.mu.Lock()
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}
 	l.updQuiet, l.outcome, l.followedOut = time.Time{}, nil, false
+	l.updRun, l.updRunning, l.updFailed = run, "", nil
 	for _, eid := range entityIDs {
 		from := ha.Update{EntityID: eid, Title: eid}
 		if l.status != nil {
@@ -1149,6 +1166,9 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 		go m.follow(id)
 	}
 	m.mu.Unlock()
+	if direct != nil {
+		go m.installDirect(direct, in, run, entityIDs, backup)
+	}
 	what := "update"
 	if len(entityIDs) > 1 {
 		what = "updates"
@@ -1163,6 +1183,14 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	}
 	m.addEvent(e)
 	return nil
+}
+
+// failureEvents are the lines about the updates that were not installed.
+func failureEvents(in Instance, list []updateError, noReason string) (out []Event) {
+	for _, line := range notUpdatedLines(list, noReason) {
+		out = append(out, Event{Level: "warning", Instance: in.Name, InstID: in.ID, Text: line, Kind: kindUpdateDone})
+	}
+	return out
 }
 
 func itoa(n int) string {

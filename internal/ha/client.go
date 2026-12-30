@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/gorilla/websocket"
 
@@ -72,6 +73,10 @@ type Update struct {
 	// (its configuration URL), where the update is installed instead.
 	DeviceName string `json:"device_name,omitempty"`
 	DeviceURL  string `json:"device_url,omitempty"`
+
+	// Marketplace is set for an update of Home Assistant's Marketplace.
+	// Since connector 0.17.1.
+	Marketplace bool `json:"marketplace,omitempty"`
 }
 
 // UpdateState is where one update entity is, read while something installs.
@@ -211,6 +216,10 @@ type Status struct {
 	// system log. Nil from older connectors.
 	Health *Health     `json:"health,omitempty"`
 	Log    *LogSummary `json:"log,omitempty"`
+	// Whether the Marketplace warning is accepted by the user HassFleet acts
+	// as. Nil when there is no Marketplace update, when it cannot be read, and
+	// from connectors before 0.17.1.
+	MarketplaceAccepted *bool `json:"marketplace_accepted,omitempty"`
 }
 
 // FailedEntry is a configured integration that is not running because
@@ -286,11 +295,12 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("home assistant refused the token (%d)", resp.StatusCode)
+		return fmt.Errorf("%w (%d)", errTokenRefused, resp.StatusCode)
 	}
 	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return &StatusError{Method: method, URL: url, Status: resp.StatusCode, Body: c.said(method, url, resp.StatusCode, string(msg))}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		return &StatusError{Method: method, URL: url, Status: resp.StatusCode, Message: message(resp.Header, raw),
+			Body: c.said(method, url, resp.StatusCode, string(raw[:min(len(raw), 512)]))}
 	}
 	if out == nil {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -302,6 +312,23 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 		return fmt.Errorf("%s %s: the answer is too large", method, url)
 	}
 	return c.hide(err)
+}
+
+var errTokenRefused = errors.New("home assistant refused the token")
+
+// message is what Home Assistant says in an answer such as
+// {"message": "..."}, or "".
+func message(h http.Header, raw []byte) string {
+	if !strings.HasPrefix(h.Get("Content-Type"), "application/json") {
+		return ""
+	}
+	var m struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	return m.Message
 }
 
 type stateObj struct {
@@ -683,6 +710,7 @@ func (c *Client) wsDetails(ctx context.Context, st *Status, states []stateObj) e
 	if name, admin, err := currentUser(ws); err == nil {
 		st.User, st.NotAdmin = name, !admin
 	}
+	readMarketplace(ws, st)
 
 	var issues struct {
 		Issues []struct {
@@ -1152,13 +1180,71 @@ func (c *Client) localURL(ctx context.Context) string {
 	return ""
 }
 
+// InstallFailure is an update that Home Assistant answered with an error.
+type InstallFailure struct {
+	EntityID string `json:"entity_id"`
+	// Reason is what Home Assistant said, or "" when it gave none.
+	Reason string `json:"reason,omitempty"`
+	// NeedsAcceptance: it is an update of the Marketplace, whose warning the
+	// user HassFleet acts as has not accepted.
+	NeedsAcceptance bool `json:"needs_acceptance,omitempty"`
+}
+
+const (
+	// Bytes of a reason. More than the manager shows: it looks for secrets
+	// before it cuts, and one cut in half here would not be found.
+	maxReason = 2500
+	shortCall = 20 * time.Second // for what is asked after a failure
+)
+
+// reasonLine is s as one line of bounded length.
+func reasonLine(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.ToValidUTF8(clip(s, maxReason), "")
+}
+
+// installFailed tells whether err of update/install means that Home Assistant
+// did not install it, and what it said. A call that was dropped or timed out on
+// the way says nothing: the installation may go on. That is how Core, the
+// Supervisor and the OS restart, so of those only an error that Home Assistant
+// put in words counts.
+func installFailed(err error, restarts bool) (reason string, failed bool) {
+	if errors.Is(err, errTokenRefused) {
+		return "Only an administrator may install updates, and Home Assistant refused the user HassFleet acts as", true
+	}
+	var se *StatusError
+	if !errors.As(err, &se) || se.Status != http.StatusBadRequest && se.Status != http.StatusInternalServerError {
+		return "", false
+	}
+	reason = reasonLine(se.Message)
+	return reason, reason != "" || !restarts
+}
+
 // Install installs the given updates one by one: apps and other updates
 // first, then Supervisor, Core and finally the OS (which reboots). When
 // backup is true, Home Assistant takes a backup before each update that
-// supports it. Install blocks until all calls have returned.
-func (c *Client) Install(ctx context.Context, entityIDs []string, backup bool) error {
+// supports it. Install blocks until all calls have returned; one that fails
+// does not stop the others. report, when given, hears which update is being
+// asked for ("" when none) and which one failed.
+func (c *Client) Install(ctx context.Context, entityIDs []string, backup bool, report func(running string, failed *InstallFailure)) error {
+	if report == nil {
+		report = func(string, *InstallFailure) {}
+	}
+	for _, id := range entityIDs {
+		if !strings.HasPrefix(id, "update.") {
+			return fmt.Errorf("unknown update %q", id)
+		}
+	}
 	var states []stateObj
 	if err := c.do(ctx, c.http, "GET", c.BaseURL+"/api/states", nil, &states); err != nil {
+		for _, id := range entityIDs {
+			report("", &InstallFailure{EntityID: id, Reason: "Home Assistant could not be read, so nothing was installed"})
+		}
 		return err
 	}
 	byID := map[string]stateObj{}
@@ -1171,10 +1257,13 @@ func (c *Client) Install(ctx context.Context, entityIDs []string, backup bool) e
 		backup bool
 	}
 	var jobs []job
+	var errs []string
 	for _, id := range entityIDs {
 		s, ok := byID[id]
-		if !ok || !strings.HasPrefix(id, "update.") {
-			return fmt.Errorf("unknown update %q", id)
+		if !ok {
+			errs = append(errs, fmt.Sprintf("unknown update %q", id))
+			report("", &InstallFailure{EntityID: id, Reason: "Home Assistant no longer has this update"})
+			continue
 		}
 		feat := 0
 		if f, ok := s.Attributes["supported_features"].(float64); ok {
@@ -1191,17 +1280,29 @@ func (c *Client) Install(ctx context.Context, entityIDs []string, backup bool) e
 		return kindOrder(j.kind) * 10
 	}
 	sort.SliceStable(jobs, func(i, j int) bool { return order(jobs[i]) < order(jobs[j]) })
-	var errs []string
 	for _, j := range jobs {
 		body := map[string]any{"entity_id": j.id}
 		if j.backup {
 			body["backup"] = true
 		}
+		report(j.id, nil)
 		err := c.do(ctx, c.install, "POST", c.BaseURL+"/api/services/update/install", body, nil)
-		// Core and OS updates restart Home Assistant, which drops the call.
-		if err != nil && j.kind != "core" && j.kind != "os" && j.kind != "supervisor" {
-			errs = append(errs, j.id+": "+err.Error())
+		var failed *InstallFailure
+		if err != nil {
+			// Core and OS updates restart Home Assistant, which drops the call.
+			restarts := j.kind == "core" || j.kind == "os" || j.kind == "supervisor"
+			if reason, ok := installFailed(err, restarts); ok {
+				failed = &InstallFailure{EntityID: j.id, Reason: reason, NeedsAcceptance: c.needsAcceptance(ctx, j.id)}
+			}
+			if !restarts || failed != nil {
+				why := err.Error()
+				if failed != nil && failed.Reason != "" && !c.direct {
+					why = failed.Reason
+				}
+				errs = append(errs, j.id+": "+why)
+			}
 		}
+		report("", failed)
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))

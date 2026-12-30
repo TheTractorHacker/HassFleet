@@ -204,6 +204,7 @@ var routeDecisions = map[string]string{
 	"POST /api/instances/{id}/open":    "own",
 	"POST /api/instances/{id}/install": "own",
 	"POST /api/instances/{id}/skip":    "own",
+	"POST /api/marketplace/accept":     "own",
 	"POST /api/instances/{id}/refresh": "own",
 	"POST /api/instances/{id}/backup":  "own",
 	"POST /api/backup":                 "own",
@@ -373,7 +374,7 @@ func TestCustomerCannotCrossOnAnyRoute(t *testing.T) {
 		}
 		for _, u := range []*User{c.anna, c.vera} {
 			switch {
-			case pattern == "POST /api/backup":
+			case pattern == "POST /api/backup" || pattern == "POST /api/marketplace/accept":
 				for _, ids := range []string{c.other, c.free, c.mine + `","` + c.other, "nothing"} {
 					if w := c.as(u, method, path, c.routeBody(ids)); w.Code != 403 {
 						t.Errorf("backup of %s as %s: %d %s", ids, u.Username, w.Code, w.Body)

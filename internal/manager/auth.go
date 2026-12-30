@@ -750,7 +750,7 @@ func (m *Manager) audit(r *http.Request, level string, in *Instance, text string
 
 // auditKind marks account and access changes as security notifications.
 func auditKind(text string) string {
-	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "Single sign-on", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup", "Branding ", "Customer ", "Connector address ", "Invite link ", "Connection key revoked", "Limits changed", "Sessions of ", "Signed out everywhere", "Require HTTPS "} {
+	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "Single sign-on", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup", "Branding ", "Customer ", "Connector address ", "Invite link ", "Connection key revoked", "Limits changed", "Marketplace warning ", "Sessions of ", "Signed out everywhere", "Require HTTPS "} {
 		if strings.HasPrefix(text, p) {
 			return kindSecurity
 		}

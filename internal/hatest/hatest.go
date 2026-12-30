@@ -54,6 +54,92 @@ type Fake struct {
 	haState   string // what /api/config reports; "" leaves it out
 	// Attributes of update entities that were set by a test.
 	updAttrs map[string]map[string]any
+	// Update entities whose install is answered with an error.
+	installErrs map[string]installErr
+	// The Marketplace: its update entities, and the tokens whose user
+	// accepted its warning.
+	marketplace map[string]bool
+	accepted    map[string]bool
+	version     string // what /api/config reports; "" is 2026.11.3
+}
+
+type installErr struct {
+	status  int
+	message string
+}
+
+// NotAccepted is what Home Assistant answers to an install from the
+// Marketplace by a user who did not accept its warning.
+const NotAccepted = "Open the Marketplace and read the warning first, installing and updating work once it is accepted"
+
+// FailInstall answers the install of an update with status and, unless it is
+// "", with message the way Home Assistant words errors. Status 0 drops the
+// call without an answer.
+func (s *Fake) FailInstall(id string, status int, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.installErrs == nil {
+		s.installErrs = map[string]installErr{}
+	}
+	s.installErrs[id] = installErr{status, message}
+}
+
+// SetMarketplace makes an update entity one of the Marketplace's.
+func (s *Fake) SetMarketplace(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.marketplace == nil {
+		s.marketplace = map[string]bool{}
+	}
+	s.marketplace[id] = true
+}
+
+// Accepted tells whether the user of the token accepted the warning.
+func (s *Fake) Accepted(token string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.accepted[token]
+}
+
+// SetVersion sets the Home Assistant version.
+func (s *Fake) SetVersion(v string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.version = v
+}
+
+func (s *Fake) haVersion() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.version != "" {
+		return s.version
+	}
+	return "2026.11.3"
+}
+
+// answerInstall answers update/install with an error when there is one.
+func (s *Fake) answerInstall(w http.ResponseWriter, r *http.Request, id string) bool {
+	s.mu.Lock()
+	e, fails := s.installErrs[id]
+	if !fails && s.marketplace[id] && !s.accepted[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")] {
+		e, fails = installErr{http.StatusInternalServerError, NotAccepted}, true
+	}
+	s.mu.Unlock()
+	switch {
+	case !fails:
+		return false
+	case e.status == 0:
+		if c, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			c.Close()
+		}
+	case e.message == "":
+		http.Error(w, "500 Internal Server Error\n\nServer got itself in trouble", e.status)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(e.status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": e.message})
+	}
+	return true
 }
 
 // SetState makes /api/config report a state, such as "RUNNING" or "STARTING".
@@ -448,7 +534,7 @@ func NewFake() *Fake {
 	})
 	mux.HandleFunc("GET /api/config", auth(func(w http.ResponseWriter, r *http.Request) {
 		cfg := map[string]any{
-			"version": "2026.11.3", "location_name": "Thuis", "time_zone": "Europe/Amsterdam",
+			"version": s.haVersion(), "location_name": "Thuis", "time_zone": "Europe/Amsterdam",
 			"external_url": "https://thuis.example.nl", "internal_url": nil,
 			"components": []string{"template", "sensor.template", "mqtt", "zha", "backup"},
 		}
@@ -571,6 +657,9 @@ func NewFake() *Fake {
 		s.mu.Lock()
 		s.installed = append(s.installed, body)
 		s.mu.Unlock()
+		if id, _ := body["entity_id"].(string); s.answerInstall(w, r, id) {
+			return
+		}
 		_, _ = w.Write([]byte("[]"))
 	}))
 	// Like Home Assistant, which does not look at the page the websocket is from.
@@ -666,6 +755,37 @@ func NewFake() *Fake {
 				res["result"] = map[string]any{"backup_job_id": "job"}
 			case "backup/config/info":
 				res["result"] = map[string]any{"config": map[string]any{"create_backup": map[string]any{"agent_ids": []string{"hassio.local"}, "password": "secret"}}}
+			case "config/entity_registry/get_entries":
+				entries := map[string]any{}
+				ids, _ := msg["entity_ids"].([]any)
+				s.mu.Lock()
+				for _, v := range ids {
+					id, _ := v.(string)
+					platform := "mqtt"
+					if s.marketplace[id] {
+						platform = "marketplace"
+					}
+					entries[id] = map[string]any{"entity_id": id, "platform": platform}
+				}
+				s.mu.Unlock()
+				res["result"] = entries
+			case "marketplace/info", "marketplace/warning/accept":
+				if a.AccessToken == UserToken {
+					res["success"] = false
+					res["error"] = map[string]string{"code": "unauthorized", "message": "Unauthorized"}
+					break
+				}
+				s.mu.Lock()
+				if msg["type"] == "marketplace/info" {
+					res["result"] = map[string]any{"warning_accepted": s.accepted[a.AccessToken], "version": "1"}
+				} else {
+					if s.accepted == nil {
+						s.accepted = map[string]bool{}
+					}
+					s.accepted[a.AccessToken] = true
+					res["result"] = nil
+				}
+				s.mu.Unlock()
 			case "config/entity_registry/list":
 				dev := func(id, dev, platform string) map[string]any {
 					return map[string]any{"entity_id": id, "device_id": dev, "platform": platform, "disabled_by": nil}

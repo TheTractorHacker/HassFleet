@@ -219,6 +219,7 @@ func (m *Manager) routes() []route {
 		{"POST /api/instances/{id}/revoke", m.guard(m.apiRevokeKey)},
 		{"POST /api/instances/{id}/refresh", m.guard(m.apiRefresh)},
 		{"POST /api/instances/{id}/install", m.guard(m.apiInstall)},
+		{"POST /api/marketplace/accept", m.guard(m.apiAcceptMarketplace)},
 
 		{"GET " + wsconn.Path, m.serveConnect},
 	}
@@ -715,6 +716,11 @@ type instanceView struct {
 	// OpenBlocker is why not: no_domain, not_connector, owner_off,
 	// switch_off, offline or not_allowed.
 	OpenBlocker string `json:"open_blocker"`
+	// Marketplace is what can be done about its Marketplace warning:
+	// accept, open, denied, connector or nothing, see marketplace.go.
+	Marketplace string `json:"marketplace,omitempty"`
+
+	runAt time.Time // when the running update began
 }
 
 func (m *Manager) view(in Instance, backupDays, level int) instanceView {
@@ -750,7 +756,8 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 	}
 	v.NotRunning = l.notRunning && v.Online
 	v.Updating = !l.updating.IsZero()
-	v.Run = l.run()
+	v.Run, v.runAt = l.run(), l.updating
+	v.Marketplace = marketplaceState(in, l)
 	// An update entity can stay in progress for ever. That must not hide what
 	// else is wrong with the home, or keep open pages reading every few seconds.
 	v.Stalled = l.followedOut && !v.Updating && anyInProgress(l.status)
@@ -807,6 +814,9 @@ func (m *Manager) viewFor(userID, id string) (instanceView, bool) {
 		// How something ended names what was done, so it stays behind too.
 		if o := v.Outcome; o != nil && hidden(spans, o.At, o.At) {
 			v.Outcome = nil
+		}
+		if !v.runAt.IsZero() && hidden(spans, v.runAt, v.runAt) {
+			forgetReasons(v.Run)
 		}
 	}
 	v.OpenBlocker = m.openBlocker(in, allowed, domain)
@@ -1128,7 +1138,7 @@ func (m *Manager) apiRevokeKey(w http.ResponseWriter, r *http.Request) {
 		// showing as running.
 		if !l.updating.IsZero() {
 			l.ended("update", false, unfollowedText+".")
-			l.updating, l.updFrom, l.updChecks, l.updQuiet = time.Time{}, nil, 0, time.Time{}
+			l.endRun()
 			unfollowed = true
 		}
 	}

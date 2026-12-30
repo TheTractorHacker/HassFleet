@@ -28,6 +28,11 @@ The connector only answers a fixed set of requests:
   `notify` services, which often include the names of phones
 - install updates you selected in HassFleet, with a backup first if you chose that
 - look for new versions, and skip a version
+- accept Home Assistant's Marketplace warning, only when a person in HassFleet
+  read it and agreed. It is accepted for the user the connector acts as; with
+  the app that is the Supervisor's user, which other add-ons that use Home
+  Assistant share. Switched off together with **Allow installing updates**
+- say why an update did not install, in Home Assistant's words
 - restart Home Assistant (also in safe mode) or reboot the machine
 - make a backup now
 - send a message with a `notify` service

@@ -64,6 +64,10 @@ const (
 	// Since 0.17.0:
 	// read only how far the update entities are. It changes nothing.
 	OpProgress = "progress"
+	// Since 0.17.1: accept Home Assistant's Marketplace warning for the user
+	// the connector acts as, for a person who was shown it and agreed.
+	// Nothing else of the Marketplace can be asked for.
+	OpAcceptMarketplace = "marketplace_accept"
 )
 
 // OpenErrorHeader is set on an answer over an OpOpen stream that comes from
@@ -142,6 +146,9 @@ type Request struct {
 	BackupKind string `json:"backup_kind,omitempty"`
 	BackupID   string `json:"backup_id,omitempty"`
 	Agent      string `json:"agent,omitempty"`
+	// OpInstall, since 0.17.1: names this installation, so that the report on
+	// it is not taken for one on another.
+	Run string `json:"run,omitempty"`
 }
 
 // Response answers one Request.
@@ -156,6 +163,16 @@ type Response struct {
 	// OpBackup: the backup that was made.
 	Backup   *ha.BackupEntry  `json:"backup,omitempty"`
 	Progress []ha.UpdateState `json:"progress,omitempty"` // OpProgress
+	// OpStatus and OpProgress, since 0.17.1: how the last installation that
+	// was asked for goes.
+	Install *InstallReport `json:"install,omitempty"`
+}
+
+// InstallReport is what a connector tells about an installation.
+type InstallReport struct {
+	Run     string              `json:"run"`               // Request.Run
+	Running string              `json:"running,omitempty"` // the update being asked for now
+	Failed  []ha.InstallFailure `json:"failed,omitempty"`
 }
 
 // Write sends v as one length-prefixed JSON frame.

@@ -45,6 +45,10 @@ type StatusError struct {
 	Method, URL string
 	Status      int
 	Body        string // the start of the answer
+	// Message is what Home Assistant said in the form it says errors in. It is
+	// not part of Error, and only installing an update passes it on: the
+	// address answered as Home Assistant and listed that update just before.
+	Message string
 }
 
 func (e *StatusError) Error() string {

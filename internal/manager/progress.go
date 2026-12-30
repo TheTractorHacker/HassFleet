@@ -37,6 +37,14 @@ type outcome struct {
 	At     time.Time `json:"at"`
 	Text   string    `json:"text,omitempty"`
 	Failed []string  `json:"failed,omitempty"` // update entities not installed
+	// Of an update that did not finish: each one that is missing and why, and
+	// what did install.
+	Errors  []updateError `json:"errors,omitempty"`
+	Updated []string      `json:"updated,omitempty"`
+	// Why the ones without a reason have none.
+	NoReason string `json:"no_reason,omitempty"`
+	// What is to be said besides Errors, when those are not all that is wrong.
+	Note string `json:"note,omitempty"`
 }
 
 // runItem is one of the updates of a running installation.
@@ -45,6 +53,10 @@ type runItem struct {
 	Title    string `json:"title"`
 	Latest   string `json:"latest,omitempty"`
 	Done     bool   `json:"done,omitempty"`
+	// Home Assistant answered it with an error.
+	Failed          bool   `json:"failed,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	NeedsAcceptance bool   `json:"needs_acceptance,omitempty"`
 }
 
 // ended records how something ended. Call with m.mu held.
@@ -65,24 +77,29 @@ func (l *live) copied(ok bool, text string) {
 // finishUpdate ends a running update with what was and was not installed, as
 // updateProgress tells it. Call with m.mu held.
 func (l *live) finishUpdate(updated, notUpdated []string) {
-	var text []string
+	var text, failed []string
+	var missing []updateError
 	if len(notUpdated) > 0 {
-		text = append(text, "Not updated: "+strings.Join(notUpdated, ", ")+".")
+		missing = l.failures()
+		for _, e := range missing {
+			failed = append(failed, e.EntityID)
+		}
+		if len(missing) > 0 {
+			text = notUpdatedLines(missing, l.noReason())
+		} else {
+			text = []string{"Not updated: " + strings.Join(notUpdated, ", ") + "."}
+		}
 	}
 	if len(updated) > 0 {
 		text = append(text, "Updated: "+strings.Join(updated, ", ")+".")
 	}
-	var failed []string
-	if len(notUpdated) > 0 {
-		for _, r := range l.run() {
-			if !r.Done {
-				failed = append(failed, r.EntityID)
-			}
-		}
+	l.ended("update", len(notUpdated) == 0, "")
+	l.outcome.Text = oneLine(strings.Join(text, " "), maxEventText)
+	l.outcome.Failed, l.outcome.Errors = failed, missing
+	if missing != nil {
+		l.outcome.Updated, l.outcome.NoReason = updated, l.noReason()
 	}
-	l.ended("update", len(notUpdated) == 0, strings.Join(text, " "))
-	l.outcome.Failed = failed
-	l.updating, l.updFrom, l.updChecks, l.updQuiet = time.Time{}, nil, 0, time.Time{}
+	l.endRun()
 }
 
 // run lists the updates of the running installation and which of them are
@@ -94,13 +111,21 @@ func (l *live) run() []runItem {
 	var out []runItem
 	for id, from := range l.updFrom {
 		r := runItem{EntityID: id, Title: from.Title, Latest: from.Latest}
+		// Still at it, whatever a call for it was answered: Home Assistant
+		// refuses a second one while the first installs.
+		installing := false
 		if st := l.status; st != nil && !st.NotRunning {
 			n := slices.IndexFunc(st.Updates, func(u ha.Update) bool { return u.EntityID == id })
 			if n >= 0 {
 				r.Done = st.Updates[n].Installed != from.Installed
+				installing = st.Updates[n].InProgress
 			} else {
-				r.Done = st.UpdatesOff == nil || slices.Contains(st.UpdatesOff, id)
+				_, failed := l.updFailed[id]
+				r.Done = st.UpdatesOff == nil && !failed || slices.Contains(st.UpdatesOff, id)
 			}
+		}
+		if f, ok := l.updFailed[id]; ok && !r.Done && !installing {
+			r.Failed, r.Reason, r.NeedsAcceptance = true, f.Reason, f.NeedsAcceptance
 		}
 		out = append(out, r)
 	}
@@ -150,6 +175,7 @@ func applyProgress(st *ha.Status, list []ha.UpdateState) (next *ha.Status, chang
 // readProgress reads how far the updates of one home are.
 func (m *Manager) readProgress(in Instance) (changed bool, err error) {
 	var list []ha.UpdateState
+	var report *proto.InstallReport
 	if in.Mode == "direct" {
 		var c *ha.Client
 		if c, err = m.directClient(in); err == nil {
@@ -160,6 +186,9 @@ func (m *Manager) readProgress(in Instance) (changed bool, err error) {
 	} else {
 		var resp *proto.Response
 		resp, err = m.call(in.ID, proto.Request{Op: proto.OpProgress}, 30*time.Second)
+		if err == nil {
+			report = resp.Install
+		}
 		if resp != nil && resp.Error == "operation not allowed" {
 			return false, errNoProgress
 		}
@@ -174,14 +203,19 @@ func (m *Manager) readProgress(in Instance) (changed bool, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l := m.live[in.ID]
-	if l == nil || l.status == nil || l.notRunning {
+	if l == nil {
 		return false, nil
+	}
+	// A new failure is something that ended: the whole status is read for it.
+	news := in.Mode != "direct" && l.applyReport(report)
+	if l.status == nil || l.notRunning {
+		return news, nil
 	}
 	next, changed := applyProgress(l.status, list)
 	if next != nil {
 		l.status = next
 	}
-	return changed, nil
+	return changed || news, nil
 }
 
 // follow reads a home often while something installs on it. There is one at a
@@ -217,12 +251,29 @@ func (m *Manager) follow(id string) {
 			return
 		}
 		late := !ran.IsZero() && time.Since(ran) > updateWait
+		var known []updateError // what did say why
 		if late {
-			l.updating, l.updFrom, l.updChecks, l.updQuiet = time.Time{}, nil, 0, time.Time{}
-			l.ended("update", false, "No word on the update after "+shortDuration(updateWait)+"; check the home.")
+			for _, e := range l.failures() {
+				if e.Reason != "" {
+					known = append(known, e)
+				}
+			}
+			text := "No word on the update after " + shortDuration(updateWait) + "; check the home."
+			l.ended("update", false, strings.Join(append(notUpdatedLines(known, ""), text), " "))
+			l.outcome.Errors = known
+			for _, e := range known {
+				l.outcome.Failed = append(l.outcome.Failed, e.EntityID)
+			}
+			if known != nil {
+				l.outcome.Note = text
+			}
+			l.endRun()
 		}
 		m.mu.Unlock()
 		if late {
+			for _, e := range failureEvents(in, known, "") {
+				m.addEvent(e)
+			}
 			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: id, Text: "No word on the update after " + shortDuration(updateWait) + "; check the home", Kind: kindUpdateDone})
 			continue
 		}

@@ -123,7 +123,7 @@ func TestInstallOrderAndBackup(t *testing.T) {
 		"update.home_assistant_operating_system_update",
 		"update.home_assistant_core_update",
 		"update.zigbee2mqtt_update",
-	}, true)
+	}, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestInstallOrderAndBackup(t *testing.T) {
 
 func TestInstallRejectsUnknown(t *testing.T) {
 	srv := hatest.New(t)
-	if err := ha.New(srv.URL, hatest.Token).Install(context.Background(), []string{"light.kitchen_x"}, false); err == nil {
+	if err := ha.New(srv.URL, hatest.Token).Install(context.Background(), []string{"light.kitchen_x"}, false, nil); err == nil {
 		t.Fatal("expected an error for a non-update entity")
 	}
 }

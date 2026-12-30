@@ -48,6 +48,7 @@ var customerRoutes = map[string]bool{
 	"POST /api/instances/{id}/open":    true, // when the customer may open
 	"POST /api/instances/{id}/install": true, // these need update
 	"POST /api/instances/{id}/skip":    true,
+	"POST /api/marketplace/accept":     true, // needs update
 	"POST /api/instances/{id}/refresh": true,
 	"POST /api/instances/{id}/backup":  true,
 	"POST /api/backup":                 true,
@@ -202,7 +203,8 @@ func customerStatus(s *ha.Status) *ha.Status {
 	}
 	out := &ha.Status{
 		Version: s.Version, LocationName: noAddresses(s.LocationName), InstallType: s.InstallType, Machine: s.Machine,
-		TimeZone: s.TimeZone, OSVersion: s.OSVersion, SupervisorVersion: s.SupervisorVersion,
+		MarketplaceAccepted: s.MarketplaceAccepted,
+		TimeZone:            s.TimeZone, OSVersion: s.OSVersion, SupervisorVersion: s.SupervisorVersion,
 		Integrations: s.Integrations, Entities: s.Entities, CheckedAt: s.CheckedAt, NotRunning: s.NotRunning,
 		Updates: slices.Clone(s.Updates), UpdatesOff: s.UpdatesOff, Issues: slices.Clone(s.Issues),
 		FailedEntries: slices.Clone(s.FailedEntries), Backup: s.Backup,
@@ -251,8 +253,12 @@ func redactView(v *instanceView, in Instance) {
 		v.LastError = "HassFleet cannot reach it"
 	}
 	v.Status = customerStatus(v.Status)
+	// A running update that began before the home was theirs keeps its errors.
+	if from, ok := in.ownSince(); !ok || !from.IsZero() && v.runAt.Before(from) {
+		forgetReasons(v.Run)
+	}
 	for i := range v.Run {
-		v.Run[i].Title = noAddresses(v.Run[i].Title)
+		v.Run[i].Title, v.Run[i].Reason = noAddresses(v.Run[i].Title), noAddresses(v.Run[i].Reason)
 	}
 	if o := v.Outcome; o != nil {
 		// Like a copy: not what happened while it was someone else's.
@@ -261,6 +267,14 @@ func redactView(v *instanceView, in Instance) {
 		} else {
 			// Their Activity leaves the reason out, so it is not sent there.
 			o.Text = strings.ReplaceAll(noAddresses(o.Text), "Activity says why.", "Your IT team can see why.")
+			// Copies: these are still the lists of the home itself.
+			o.Errors, o.Updated = slices.Clone(o.Errors), slices.Clone(o.Updated)
+			for i := range o.Errors {
+				o.Errors[i].Title, o.Errors[i].Reason = noAddresses(o.Errors[i].Title), noAddresses(o.Errors[i].Reason)
+			}
+			for i := range o.Updated {
+				o.Updated[i] = noAddresses(o.Updated[i])
+			}
 		}
 	}
 	copies := []Copy{}
@@ -323,6 +337,8 @@ var customerLines = []struct{ start, show string }{
 	{start: textLeftOut},
 	{start: "Checked for updates"},
 	{start: "Skipped "},
+	{start: "Marketplace warning accepted", show: "Marketplace warning accepted"},
+	{start: "Marketplace warning not accepted", show: "Accepting the Marketplace warning did not work"},
 	{start: "Opening through HassFleet switched "},
 	{start: "Home Assistant opened through HassFleet"},
 	{start: "Home Assistant closed for everyone"},

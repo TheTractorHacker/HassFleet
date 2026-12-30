@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,7 @@ type Connector struct {
 
 	mu         sync.Mutex
 	installing bool
+	report     *proto.InstallReport // of the last installation, see OpStatus
 	openOnce   sync.Once
 	opener     *opener
 }
@@ -274,6 +276,34 @@ const (
 	downloadWait = 6 * time.Hour
 )
 
+// maxFailed bounds the report on an installation.
+const maxFailed = 200
+
+// installStep keeps what Install says for the manager to read.
+func (c *Connector) installStep(running string, failed *ha.InstallFailure) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.report == nil {
+		return
+	}
+	c.report.Running = running
+	if failed != nil && len(c.report.Failed) < maxFailed {
+		c.report.Failed = append(c.report.Failed, *failed)
+	}
+}
+
+// installReport is a copy of the report, to send.
+func (c *Connector) installReport() *proto.InstallReport {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.report == nil {
+		return nil
+	}
+	r := *c.report
+	r.Failed = slices.Clone(r.Failed)
+	return &r
+}
+
 // sendBackup answers OpBackupDownload: a Response, then the backup itself.
 func (c *Connector) sendBackup(stream net.Conn, req proto.Request) {
 	if !c.AllowBackupCopies {
@@ -343,7 +373,7 @@ func (c *Connector) refused(req proto.Request) string {
 	switch {
 	case req.Op == proto.OpRestart && c.NoRestart:
 		return "restarting" + off
-	case (req.Op == proto.OpInstall || req.Op == proto.OpSkip) && c.NoInstall:
+	case (req.Op == proto.OpInstall || req.Op == proto.OpSkip || req.Op == proto.OpAcceptMarketplace) && c.NoInstall:
 		return "installing updates" + off
 	case req.Op == proto.OpInstall && req.Backup && c.NoBackup:
 		return "making a backup" + off + "; install the update with Back up first off"
@@ -370,7 +400,7 @@ func (c *Connector) serve(req proto.Request) proto.Response {
 		if err != nil {
 			return proto.Response{Error: err.Error()}
 		}
-		return proto.Response{OK: true, Status: st}
+		return proto.Response{OK: true, Status: st, Install: c.installReport()}
 	case proto.OpProgress:
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -378,7 +408,7 @@ func (c *Connector) serve(req proto.Request) proto.Response {
 		if err != nil {
 			return proto.Response{Error: err.Error()}
 		}
-		return proto.Response{OK: true, Progress: list}
+		return proto.Response{OK: true, Progress: list, Install: c.installReport()}
 	case proto.OpInstall:
 		c.mu.Lock()
 		if c.installing {
@@ -386,12 +416,13 @@ func (c *Connector) serve(req proto.Request) proto.Response {
 			return proto.Response{Error: "an update is already running on this instance"}
 		}
 		c.installing = true
+		c.report = &proto.InstallReport{Run: req.Run}
 		c.mu.Unlock()
 		ids, backup := req.EntityIDs, req.Backup
 		go func() {
 			defer func() { c.mu.Lock(); c.installing = false; c.mu.Unlock() }()
 			log.Printf("installing %v (backup first: %v)", ids, backup)
-			if err := c.Client.Install(context.Background(), ids, backup); err != nil {
+			if err := c.Client.Install(context.Background(), ids, backup, c.installStep); err != nil {
 				log.Printf("install: %v", err)
 				return
 			}
@@ -457,6 +488,15 @@ func (c *Connector) serve(req proto.Request) proto.Response {
 		}
 		log.Printf("backup %s made", b.ID)
 		return proto.Response{OK: true, Backup: b}
+	case proto.OpAcceptMarketplace:
+		log.Printf("accepting the Marketplace warning, asked by a person in HassFleet")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := c.Client.AcceptMarketplace(ctx); err != nil {
+			log.Printf("Marketplace warning: %v", err)
+			return proto.Response{Error: err.Error()}
+		}
+		return proto.Response{OK: true}
 	case proto.OpSkip:
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()

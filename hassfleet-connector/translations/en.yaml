@@ -13,7 +13,7 @@ configuration:
     description: Let people in HassFleet restart Home Assistant, also in safe mode, and reboot this machine.
   allow_updates:
     name: Allow installing updates
-    description: Let people in HassFleet install and skip updates on this Home Assistant.
+    description: Let people in HassFleet install and skip updates on this Home Assistant, and accept its Marketplace warning.
   allow_notify:
     name: Allow notifications
     description: Let HassFleet send its messages through this Home Assistant's notify services.

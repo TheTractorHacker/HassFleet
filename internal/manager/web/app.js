@@ -586,7 +586,8 @@ function lastLook(d, homes, { title, text, okLabel, run }) {
   };
   go.onclick = async () => {
     go.disabled = back.disabled = true; go.classList.add("working"); go.innerHTML = `${SPIN}Asking…`;
-    try { await run(homes.map((i) => i.id)); closeDialog(); refreshAll(); }
+    // "stay": run has seen to the dialogs itself.
+    try { if (await run(homes.map((i) => i.id)) !== "stay") { closeDialog(); refreshAll(); } }
     catch (err) { closeDialog(); toast(err.message); }
   };
 }
@@ -772,6 +773,133 @@ function backupBanner(i) {
   const t = b.queued ? "Waiting to back up…" : i.copying ? "Copying the backup…" : "Making a backup…";
   const sub = b.queued ? "It starts when the home before it is done." : `Started ${esc(whenText(b.since))} · ${esc(BACKUP[b.kind] ? BACKUP[b.kind].title.toLowerCase() : "")}${b.copy && !i.copying ? " · a copy follows" : ""}`;
   return `<div class="state-bar">${busyIcon(i.copying ? "copy" : "store", b.queued)}<div><div class="t1">${t}</div><div class="muted">${sub}</div>${b.queued ? "" : workBar(i)}</div></div>`;
+}
+
+// ---- Home Assistant's Marketplace warning ------------------------------------------
+
+// Home Assistant installs nothing from its Marketplace for a user who has not
+// accepted this warning. It is Home Assistant's own text (2026.11 and 2026.12,
+// see ha.WarningKnown), which its API does not give.
+const WARNING = {
+  title: "Before you install from the Marketplace",
+  intro: "Marketplace items are made by community contributors and are not reviewed by the Home Assistant project. Treat them like plugins for any other software.",
+  risksTitle: "Anything you install can",
+  risks: ["Access and control everything in Home Assistant", "Connect to the internet", "Share your data with others", "Slow down or crash Home Assistant"],
+  mindfulTitle: "So be mindful",
+  mindful: ["Read the documentation and understand what the item changes.", "Keep an eye on your system after installing.", "If something goes wrong, uninstall it right away."],
+  agree: "I understand the risks and agree",
+};
+
+// i.marketplace says what can be done about it, see marketplace.go.
+const canAcceptNow = (i) => can(i, "update") && i.marketplace === "accept" && i.online;
+const waiting4Warning = (list) => list.filter((i) => can(i, "update") && ["accept", "open", "denied", "connector"].includes(i.marketplace));
+const warningButton = (i, cls) => `<button type="button" class="btn ${cls}" data-a="warning" data-id="${esc(i.id)}">Read the warning…</button>`;
+
+// marketNote says on a home's updates that the warning stands in the way.
+function marketNote(i) {
+  const row = (t1, t2, action = "") => `<div class="li market"><span class="avatar-ic amber">${ic("alert")}</span><div class="txt"><div class="t1">${t1}</div><div class="t2">${t2}</div></div>${action}</div>`;
+  const stuck = "Marketplace updates do not install until its warning is accepted";
+  switch (i.marketplace) {
+    case "accept": return row(stuck, can(i, "update") ? `It counts per user: what you accepted in your own Home Assistant may not count for ${brandHtml()}.` : "Someone who may install updates here can accept it.",
+      canAcceptNow(i) ? warningButton(i, "filled") : "");
+    case "denied": return row(stuck, "Installing updates, and accepting the warning with it, is switched off in this home's connector.");
+    case "open": {
+      const base = haURL(i);
+      return row(stuck, `${brandHtml()} does not know the warning of Home Assistant ${esc(i.status.version)}, so it cannot be accepted from here. Install these in Home Assistant's own Marketplace, or update ${brandHtml()}.`,
+        base ? `<a class="btn outlined" ${outLink(i, `${base}/marketplace`)}>${ic("open", "xs")}Open the Marketplace</a>` : canOpenThrough(i) ? `<button class="btn outlined" data-a="open-through" data-id="${esc(i.id)}">${ic("open", "xs")}Open Home Assistant</button>` : "");
+    }
+    case "connector": return isCustomer() ? "" : `<p class="muted small market-old">Home Assistant 2026.11 and newer install nothing from their Marketplace until its warning is accepted. Update the ${brandHtml()} Connector on this home to 0.17.1 to see and accept that here.</p>`;
+  }
+  return "";
+}
+
+// warningBanner leads from the Updates page to accepting it on several homes.
+function warningBanner(homes) {
+  const list = homes.filter(canAcceptNow);
+  if (!list.length) return "";
+  return `<div class="banner">${ic("alert")}<span class="grow"><b>${plural(list.length, "home")} ${list.length === 1 ? "waits" : "wait"} for Home Assistant's Marketplace warning.</b> Marketplace updates there do not install until it is accepted.</span><button class="btn outlined" data-a="${list.length === 1 ? "warning" : "warning-many"}" data-id="${esc(list[0].id)}">Read the warning…</button></div>`;
+}
+
+// warningScope says whom accepting counts for on these homes.
+function warningScope(list) {
+  const out = [];
+  if (list.some((i) => i.mode === "app")) out.push(`With the connector app it is accepted for the Home Assistant user <b>Supervisor</b>. Every add-on that uses Home Assistant through the Supervisor is that same user, so they can all install Marketplace items after this.`);
+  if (list.some((i) => i.mode !== "app")) {
+    const user = list.length === 1 && list[0].status && list[0].status.user;
+    out.push(`${list.some((i) => i.mode === "app") ? "Elsewhere it" : "It"} is accepted for the Home Assistant user ${user ? `<b>${esc(user)}</b>, ` : ""}whose access token ${brandHtml()} uses. That user can then install Marketplace items, also in Home Assistant itself.`);
+  }
+  out.push("Once anyone has accepted it, automations and scripts can install Marketplace updates too.");
+  out.push("We found no way in Home Assistant to take it back. Accepting it in your own Home Assistant is separate.");
+  return out;
+}
+
+// warningDialog shows Home Assistant's warning and accepts it for one home, or,
+// with many, for those that are ticked. Nothing is ticked at the start and it
+// is never done without this dialog.
+function warningDialog(list, many = false) {
+  if (!list.length) return toast("No home waits for the Marketplace warning.");
+  const one = !many && list.length === 1;
+  const why = (i) => !i.online ? "offline" : i.marketplace === "open" ? `${brandName()} does not know the warning of its Home Assistant` : i.marketplace === "denied" ? "installing updates is switched off in its connector" : i.marketplace === "connector" ? "update its connector first" : "";
+  const d = openDialog(esc(WARNING.title), `
+    ${one ? `<p class="muted" style="margin-top:0">Home: <b>${esc(list[0].name)}</b>${custName(list[0]) ? ` · Customer: <b>${esc(custName(list[0]))}</b>` : ""}</p>` : ""}
+    <div class="ha-warning">
+      <p>${esc(WARNING.intro)}</p>
+      <p><b>${esc(WARNING.risksTitle)}</b></p><ul>${WARNING.risks.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+      <p><b>${esc(WARNING.mindfulTitle)}</b></p><ol>${WARNING.mindful.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>
+    </div>
+    <p class="muted small">Above is Home Assistant's own warning. About accepting it from ${brandHtml()}:</p>
+    <ul class="muted small">${warningScope(list).map((x) => `<li>${x}</li>`).join("")}</ul>
+    ${one ? "" : `<div class="sub">Homes</div>${pickHtml(list, canAcceptNow, (i, ok) => ok ? "" : `<span class="t2" style="display:block">${esc(why(i))}</span>`)}`}
+    <label class="check"><input type="checkbox" id="mw-agree">${esc(WARNING.agree)}</label>`,
+    `<button class="btn plain" data-r="0">Go back</button><button class="btn filled" data-r="1" disabled></button>`);
+  const go = d.actions.querySelector('[data-r="1"]');
+  const agree = d.body.querySelector("#mw-agree");
+  let picked = one ? list : [];
+  const state = () => {
+    const n = picked.length;
+    go.disabled = !agree.checked || !n || n > MAX_PICK;
+    go.textContent = one ? "Accept" : n > MAX_PICK ? `At most ${MAX_PICK} at once` : n ? `Accept on ${plural(n, "home")}…` : "Tick homes first";
+  };
+  if (!one) pickWire(d, list, (homes) => { picked = homes; state(); });
+  agree.addEventListener("change", state);
+  state();
+  d.el.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-r],[data-close]");
+    if (!b) return;
+    if (b.dataset.r !== "1") return closeDialog();
+    if (go.disabled || !agree.checked) return;
+    const homes = picked.slice();
+    // Several homes are named once more: it cannot be taken back.
+    if (!one) return lastLook(d, homes, {
+      title: `Accept the warning on ${pickedWho(homes)}?`,
+      text: `<p style="margin-top:0">Each of these Home Assistants can then install Marketplace items. We found no way to take that back.</p>`,
+      okLabel: `Accept on ${plural(homes.length, "home")}`,
+      run: () => acceptWarning(homes),
+    });
+    go.disabled = true; go.classList.add("working"); go.innerHTML = `${SPIN}Accepting…`;
+    await acceptWarning(homes);
+  });
+}
+
+// acceptWarning sends what was agreed to and says how it went. It sees to the
+// dialogs itself, so it tells lastLook to leave them.
+
+async function acceptWarning(homes) {
+  try {
+    const done = await asked("Accept the warning", "Accept",
+      () => api("POST", "/api/marketplace/accept", { ids: homes.map((i) => i.id), agreed: true }),
+      "What may be installed there changes with this. Confirm it's you.");
+    if (!done) return "stay";
+    const { accepted, failed } = done.out;
+    closeDialog();
+    refreshAll();
+    const where = homes.length === 1 ? homes[0].name : plural(accepted.length, "home");
+    if (!failed.length) toast(`Accepted on ${where}. You can install the updates now.`);
+    else openDialog(accepted.length ? `Accepted on ${plural(accepted.length, "home")}, not on ${failed.length}` : "Not accepted",
+      `<ul class="pick-sum">${failed.map((f) => `<li><b>${esc(f.name)}</b>: ${esc(named(f.error))}</li>`).join("")}</ul>`,
+      `<button class="btn filled" data-close>Close</button>`);
+  } catch (err) { closeDialog(); toast(err.message); }
+  return "stay";
 }
 
 // ---- health -----------------------------------------------------------------------
@@ -2107,6 +2235,7 @@ function workBar(i) {
     if (u) [key, percent] = [barKey(i, u), u.percent];
     text = [u ? `${u.title}${typeof percent === "number" ? ` · ${percent}%` : ""}` : "",
       run.length > 1 ? `${run.filter((r) => r.done).length} of ${run.length} installed` : "",
+      run.some((r) => r.failed) ? `${run.filter((r) => r.failed).length} did not install` : "",
       stale ? "not answering right now" : ""].filter(Boolean).join(" · ");
   } else return "";
   return `<span class="work">${bar(key, label, percent, stale)}${text ? `<span class="work-t">${esc(text)}</span>` : ""}</span>`;
@@ -2136,10 +2265,34 @@ function outcomeBanner(i) {
   const o = i.outcome;
   if (!o) return "";
   const more = o.text && o.text !== `${outcomeHead(o)}.`;
-  return `<div class="outcome ${o.ok ? "ok" : "bad"}">${mark(o.ok, outcomeSince(i))}<div><div class="t1">${outcomeHead(o)}</div>${more ? `<div>${esc(o.text)}</div>` : ""}</div></div>`;
+  return `<div class="outcome ${o.ok ? "ok" : "bad"}">${mark(o.ok, outcomeSince(i))}<div><div class="t1">${outcomeHead(o)}</div>${o.errors ? failedList(i, o) : more ? `<div>${esc(o.text)}</div>` : ""}</div></div>`;
 }
-// outcomeLine is the same on one line, under a home in a list.
-const outcomeLine = (i) => i.outcome ? `<span class="said">${mark(i.outcome.ok, outcomeSince(i))}<span>${outcomeHead(i.outcome)}</span></span>` : "";
+// What is said of an update without a reason, and where to look.
+const lookThere = (o) => `${o.no_reason || "No reason was given."} Look under Settings › System › Logs in its Home Assistant.`;
+// failedList names each update that did not install, with what Home Assistant
+// said about it. All of it is text from the home.
+function failedList(i, o) {
+  const silent = o.errors.filter((e) => !e.reason);
+  // Beside reasons, the note has to say which updates it is about.
+  const who = silent.length < o.errors.length ? `For ${silent.map((e) => e.title).join(", ")}: ` : "";
+  return `<ul class="failed">${o.errors.map((e) => `<li><b>${esc(e.title)}</b>${e.installed ? ` (still ${esc(e.installed)})` : ""}${e.reason ? `<span class="why-said">Reason: ${esc(e.reason)}</span>` : ""}</li>`).join("")}</ul>${
+    silent.length ? `<div class="small">${esc(who + lookThere(o))}</div>` : ""}${
+    o.note ? `<div class="small">${esc(o.note)}</div>` : ""}${
+    (o.updated || []).length ? `<div>Updated: ${esc(o.updated.join(", "))}.</div>` : ""}${
+    o.errors.some((e) => e.needs_acceptance) && canAcceptNow(i) ? `<div>${warningButton(i, "outlined")}</div>` : ""}`;
+}
+// outcomeLine is the same on one line, under a home in a list, with the first
+// reason.
+function outcomeLine(i) {
+  const o = i.outcome;
+  if (!o) return "";
+  let why = "";
+  if (o.errors && o.errors.length) {
+    const e = o.errors.find((x) => x.reason), rest = o.errors.length - 1;
+    why = `${(e || o.errors[0]).title}: ${e ? e.reason : lookThere(o)}${rest ? ` (and ${rest} more)` : ""}`;
+  }
+  return `<span class="said">${mark(o.ok, outcomeSince(i))}<span>${outcomeHead(o)}${why ? `<span class="why-said clamp" title="${esc(why)}">${esc(why)}</span>` : ""}</span></span>`;
+}
 
 // followWork takes in what was just read: a bar never moves back, and what
 // starts, gets on and ends is read aloud, a few words at a time.
@@ -2802,6 +2955,7 @@ function myHomesPage(list, name, level, preview) {
       <div class="mid"><h2><a href="#/instance/${encodeURIComponent(i.id)}">${esc(i.name)}</a></h2><p class="what lv-${s.level}">${esc(s.head)}</p><p>${esc(s.level !== "warn" ? s.text : `${/[.!?]$/.test(s.text) ? s.text : `${s.text}.`} Your IT team can see this too.`)}</p>${workBar(i)}${outcomeLine(i)}</div>
       <div class="side">
         ${install || starting ? `<button class="btn filled block${starting ? " working" : ""}" data-a="install" data-id="${esc(i.id)}" ${i.online && !starting ? "" : "disabled"}>${starting ? `${SPIN}Starting…` : `${ic("up", "s")}Install updates`}</button>` : ""}
+        ${canAcceptNow(i) && !preview ? warningButton(i, "outlined block") : ""}
         ${gotoBtn(i, { to: s.action.to, label: install ? "See what changes" : "View details" }, install ? "plain block" : "outlined block")}
         ${open ? `<button class="btn plain block" data-a="open-through" data-id="${esc(i.id)}">${ic("open", "xs")}Open Home Assistant</button>` : why ? `<p class="why">${esc(why.text)} ${why.step}</p>` : ""}
       </div></article>`;
@@ -2864,8 +3018,10 @@ function updatesCard(i, titlePrefix) {
   const wait = !i.online ? "They can be installed when the home is back online." : i.restarting ? "They can be installed after the restart." : backupRunning(i) ? "They can be installed when the backup is done." : "";
   const stale = !i.online || !!i.last_error;
   const items = here.map((u) => {
-    const queued = !u.in_progress && (i.run || []).some((r) => r.entity_id === u.entity_id && !r.done);
-    const failed = ended && (ended.failed || []).includes(u.entity_id);
+    const ran = (i.run || []).find((r) => r.entity_id === u.entity_id);
+    const queued = !u.in_progress && !!ran && !ran.done && !ran.failed;
+    const failed = !u.in_progress && (ran ? ran.failed : ended && (ended.failed || []).includes(u.entity_id));
+    const error = ran ? ran : ((ended && ended.errors) || []).find((e) => e.entity_id === u.entity_id);
     // Not part of the installation that runs: not ticked, as if it were.
     const left = !!i.updating && (i.run || []).length > 0 && !queued && !u.in_progress;
     // One that HassFleet stopped following is shown, but no longer moves.
@@ -2875,12 +3031,14 @@ function updatesCard(i, titlePrefix) {
       : `<span class="avatar-ic ${u.kind === "core" || u.kind === "os" ? "blue" : ""}">${ic(iconFor[u.kind] || "puzzle")}</span>`;
     const state = u.in_progress ? ` · <b>installing…${typeof u.percent === "number" ? ` ${u.percent}%` : ""}</b>${stale ? " · not answering right now" : ""}`
       : queued ? " · waiting its turn" : failed ? ` · <b class="err-text">did not install</b>` : "";
+    const waits = u.marketplace && st.marketplace_accepted === false ? ` · <b class="warn-text">Marketplace warning not accepted</b>` : "";
     return `
     <label class="li">
       <input type="checkbox" data-a="pick" data-id="${esc(i.id)}" data-e="${esc(u.entity_id)}" ${left || unpicked.has(u.entity_id) ? "" : "checked"} ${u.in_progress || queued || left || !i.online ? "disabled" : ""} aria-label="Select ${esc(u.title)}">
       ${icon}
       <div class="txt"><div class="t1">${esc(u.title)} ${esc(u.latest)}</div>
-        <div class="t2">${esc(kindLabel[u.kind] || "")} · installed ${esc(u.installed || "?")}${u.kind === "os" ? " · reboots" : ""}${state}${notes(u)}</div>
+        <div class="t2">${esc(kindLabel[u.kind] || "")} · installed ${esc(u.installed || "?")}${u.kind === "os" ? " · reboots" : ""}${state}${waits}${notes(u)}</div>
+        ${failed && error && error.reason ? `<div class="t2 err-text">Reason: ${esc(error.reason)}</div>` : ""}
         ${u.in_progress ? bar(barKey(i, u), `Installing ${u.title} on ${i.name}`, u.percent, still) : ""}</div>
     </label>`;
   }).join("") + installed;
@@ -2914,14 +3072,17 @@ function updatesCard(i, titlePrefix) {
       <div class="right"><button class="btn filled${starting || i.updating ? " working" : ""}" data-a="install" data-id="${esc(i.id)}" ${n && i.online && !i.not_running && !starting && !i.updating && !i.restarting && !backupRunning(i) ? "" : "disabled"}>${starting ? `${SPIN}Starting…` : i.updating ? `${SPIN}Updating…` : `${ic("up", "s")}Install ${plural(n, "update")}`}</button></div>
     </div>`;
   }
-  if (!onPage) return `<section class="card wide"><h2>${title}</h2>${ended ? outcomeBanner(i) : ""}${head}${block}</section>`;
+  // The sign of a failed update has the button already.
+  const inSign = !!ended && (ended.errors || []).some((e) => e.needs_acceptance) && canAcceptNow(i);
+  const market = inSign ? "" : marketNote(i);
+  if (!onPage) return `<section class="card wide"><h2>${title}</h2>${ended ? outcomeBanner(i) : ""}${market}${head}${block}</section>`;
   const [ready, about] = busy ? [installing(i) ? "Installing updates…" : "Starting…", "Home Assistant may restart while it does. You can leave this page; it goes on by itself."]
-    : ended ? [outcomeHead(ended), esc(ended.text)]
+    : ended ? [outcomeHead(ended), ended.errors ? "" : esc(ended.text)]
     : [here.length ? `${plural(here.length, "update")} ${here.length === 1 ? "is" : "are"} ready` : `${plural(there.length, "update")} to install on the device`,
       `${here.length && there.length ? `${there.length} more to install on the device. ` : ""}${i.online ? "The home is working normally. Pick a quiet moment if it has to restart." : "They can be installed when the home is back online."}`];
   const sign = ended ? mark(ended.ok, outcomeSince(i), "big") : house({ level: busy ? "busy" : "info", icon: "up" }, 60);
-  return `<section class="card wide ring"><div class="ready-head">${sign}<div><h2>${ready}</h2>
-    <p>${about}</p></div></div>${head}${block}</section>`;
+  return `<section class="card wide ring"><div class="ready-head">${sign}<div class="said-why"><h2>${ready}</h2>
+    ${ended && ended.errors ? failedList(i, ended) : `<p>${about}</p>`}</div></div>${market}${head}${block}</section>`;
 }
 
 // problems counts open repairs plus integrations that failed to set up.
@@ -3379,6 +3540,7 @@ function updatesPage() {
     `${plural(withUpdates.length, "home")}${ofCustomers(withUpdates)} ${withUpdates.length === 1 ? "has" : "have"} updates.${rest ? ` ${rest === 1 ? "One is" : `${rest} are`} up to date or not known.` : ""}`;
   return `<div class="page narrow">${pageHead("Updates", lead, checkAllBtn())}
     ${custSwitch((list) => list.filter((i) => updatesOf(i).length).length)}
+    ${warningBanner(homes)}
     ${listed.length > 5 ? filterBox("updates", "Search homes with updates") : ""}
     ${listed.length ? homeCards(listed, "updates", (i, title) => updatesCard(i, title), (i) => updatesOf(i).length ? plural(updatesOf(i).length, "update") : "up to date")
       : !homes.length ? "" : `<div class="card"><div class="li short"><span class="avatar-ic blue">${ic("ok")}</span><div class="txt"><div class="t1">Everything is up to date</div><div class="t2">Across ${plural(homes.length, "home")}</div></div></div></div>`}</div>`;
@@ -4887,6 +5049,7 @@ function rowMenu(inst, anchor) {
   else if (can(inst, "manage")) items.push({ icon: "open", label: "Open Home Assistant…", run: () => addressDialog(inst) });
   if (problems(inst) && !onPage) items.push({ icon: "wrench", label: `Repairs (${problems(inst)})`, run: () => { S.jump = "repairs"; page(); } });
   if (canRestartNow(inst)) items.push({ icon: "restart", label: "Restart…", run: () => restartDialog([inst]) });
+  if (canAcceptNow(inst)) items.push({ icon: "alert", label: "Marketplace warning…", run: () => warningDialog([inst]) });
   if (canBackupNow(inst)) items.push({ icon: "backup", label: "Back up now…", run: () => backupDialog([inst]) });
   if (can(inst, "update")) items.push({ icon: "refresh", label: "Check now", run: async () => { await api("POST", `/api/instances/${id}/refresh`).catch((err) => toast(err.message)); refreshAll(); } });
   if (can(inst, "manage")) items.push({ icon: "pencil", label: "Rename", run: async () => {
@@ -4989,7 +5152,10 @@ document.addEventListener("click", async (e) => {
     case "more-homes": openMenu(el, [
       { icon: "backup", label: "Back up several homes…", run: () => backupDialog(S.instances.filter((i) => can(i, "update") && i.status && i.status.backup.available)) },
       { icon: "restart", label: "Restart several homes…", run: () => restartDialog(S.instances.filter((i) => can(i, "update"))) },
+      ...(S.instances.some(canAcceptNow) ? [{ icon: "alert", label: "Accept the Marketplace warning on several homes…", run: () => warningDialog(waiting4Warning(S.instances), true) }] : []),
     ]); break;
+    case "warning": if (inst) warningDialog([inst]); break;
+    case "warning-many": warningDialog(waiting4Warning(custHomes()), true); break;
     case "customer-menu": openMenu(el, [
       { icon: "pencil", label: "Rename", run: () => userAction("g-rename", el) },
       { icon: "download", label: "Export data…", run: () => exportCustomer(el.dataset.id) },

@@ -2,6 +2,14 @@
 // a test checks that the current version has one.
 const RELEASES = [
   {
+    version: "0.17.1",
+    notes: [
+      "When an update does not install, you now see why, in Home Assistant's words.",
+      "Home Assistant's Marketplace warning can be read and accepted from here, on one home or on several, so that its updates install. It counts for the user HassFleet acts as.",
+      "Update the connectors to 0.17.1 for both.",
+    ],
+  },
+  {
     version: "0.17.0",
     notes: [
       "While updates install, a bar shows how far they are, restarts and backups move too, and each home says how it ended.",

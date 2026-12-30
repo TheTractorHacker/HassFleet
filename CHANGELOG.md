@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.17.1
+
+Why an update did not install, and Home Assistant's Marketplace warning. **Update the connectors to 0.17.1** for both. Older connectors keep working.
+
+- When an update fails, the home's page, **Updates**, the overview and **Activity** show the reason Home Assistant gave, per update, and the run ends at once instead of waiting. One that fails does not stop the others. A direct connection needs no connector for this.
+- Home Assistant 2026.11 and newer install nothing from their Marketplace until its warning is accepted, per user, so accepting it in your own Home Assistant does not help the connector app. HassFleet says which homes wait for it, and people who may install updates there can read the warning and accept it, on one home or on several they tick, after confirming it's them. It is never accepted by itself, and it is recorded in Activity and the security log. With the connector app it is accepted for the **Supervisor** user, which other add-ons share; we found no way in Home Assistant to take it back.
+- New connector operation for that (`marketplace_accept`), refused when the owner switched **Allow installing updates** off. It is offered for Home Assistant 2026.11 and 2026.12, whose warning HassFleet shows; newer versions are accepted in Home Assistant itself until HassFleet knows theirs.
+
 ## 0.17.0
 
 Security fixes, customers kept further apart, progress while work goes on and a tidier look. Older connectors keep working. **Update the connectors to 0.17.0** for percentages and for switching actions off.
