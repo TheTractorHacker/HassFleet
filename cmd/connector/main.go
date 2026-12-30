@@ -10,6 +10,11 @@
 //	HASSFLEET_BACKUP_COPIES  "true" lets HassFleet keep copies of backups
 //	HASSFLEET_ALLOW_OPENING  "true" lets people open this Home Assistant
 //	                         through HassFleet
+//	HASSFLEET_ALLOW_RESTART, HASSFLEET_ALLOW_UPDATES,
+//	HASSFLEET_ALLOW_NOTIFY, HASSFLEET_ALLOW_BACKUP
+//	                         "false" switches off restarting and rebooting,
+//	                         installing updates, sending notifications and
+//	                         making backups from HassFleet (default: allowed)
 package main
 
 import (
@@ -19,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -68,6 +74,8 @@ func main() {
 	}
 
 	c := &connector.Connector{Key: key, Version: version, StatePath: filepath.Join(dataDir, "hassfleet-state.json"), AllowBackupCopies: copies, AllowOpening: opening}
+	options, _ := os.ReadFile(filepath.Join(dataDir, "options.json"))
+	switchOff(c, os.Getenv, options)
 	if copies {
 		log.Printf("HassFleet may keep copies of backups")
 	}
@@ -100,5 +108,33 @@ func main() {
 
 	if err := c.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Fatal(err)
+	}
+}
+
+// switchOff reads what the owner does not allow HassFleet to do, from the
+// environment and, as an app, from its options, which count first. All of it
+// is allowed when nothing is said. A value of a variable that is not "true"
+// switches off: whoever set it meant to limit something.
+func switchOff(c *connector.Connector, env func(string) string, options []byte) {
+	var opts map[string]any
+	_ = json.Unmarshal(options, &opts)
+	for _, s := range []struct {
+		variable, option, what string
+		off                    *bool
+	}{
+		{"HASSFLEET_ALLOW_RESTART", "allow_restart", "restart or reboot", &c.NoRestart},
+		{"HASSFLEET_ALLOW_UPDATES", "allow_updates", "install or skip updates", &c.NoInstall},
+		{"HASSFLEET_ALLOW_NOTIFY", "allow_notify", "send notifications", &c.NoNotify},
+		{"HASSFLEET_ALLOW_BACKUP", "allow_backup", "make backups", &c.NoBackup},
+	} {
+		if v := strings.TrimSpace(env(s.variable)); v != "" {
+			*s.off = !strings.EqualFold(v, "true") && v != "1"
+		}
+		if v, ok := opts[s.option].(bool); ok {
+			*s.off = !v
+		}
+		if *s.off {
+			log.Printf("HassFleet may not %s", s.what)
+		}
 	}
 }

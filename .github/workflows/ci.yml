@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # the Release workflow runs these checks first
 
 permissions:
   contents: read
@@ -12,11 +13,13 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Format
@@ -24,11 +27,11 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -race -timeout 20m ./...
+        run: go test -race -timeout 40m ./...
       - name: Build
         run: go build ./...
-      - name: Check dashboard script
-        run: node --check internal/manager/web/app.js
+      - name: Check dashboard scripts
+        run: for f in internal/manager/web/*.js; do node --check "$f" || exit 1; done
       - name: App versions match
         run: |
           a=$(grep '^version:' hassfleet/config.yaml | tr -d '" ' | cut -d: -f2)

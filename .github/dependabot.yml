@@ -1,0 +1,13 @@
+# Proposes new commits for the pinned actions and new digests for the pinned
+# images of the Dockerfile. The BuildKit and QEMU images named in
+# workflows/release.yml are not covered: update those by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

@@ -119,6 +119,7 @@ func newOpenFleet(t *testing.T, allow bool) openFleet {
 	srv.Start()
 	t.Cleanup(srv.Close)
 	api := apiClient{t, srv.URL, signedIn(t, m)}
+	unlockSession(m, api.cookie) // changing the domain needs confirming
 	id, keyText := addInstance(t, m, "Thuis & Zo")
 	key, _ := enroll.Decode(keyText)
 	runConnector(t, &connector.Connector{Key: key, Client: ha.New(fake.URL, hatest.Token), Mode: "docker", StatePath: filepath.Join(t.TempDir(), "s.json"), Version: "test", AllowOpening: allow})
@@ -759,6 +760,7 @@ func TestOpenFollowsSigningInAgain(t *testing.T) {
 func TestRemovedNamesAreNotReused(t *testing.T) {
 	m := newTestManager(t)
 	api := newAPI(t, m)
+	unlockSession(m, api.cookie)
 	if code, out := api.send("PUT", "/api/settings/open", `{"domain":"ha.example.com"}`); code != 200 {
 		t.Fatalf("domain: %d %v", code, out)
 	}

@@ -27,7 +27,7 @@ services:
       context: ./HassFleet   # a clone of this repository
       target: manager
       args:
-        VERSION: "0.16.0"
+        VERSION: "0.17.0"
     image: hassfleet:local
     container_name: hassfleet
     restart: unless-stopped
@@ -39,7 +39,23 @@ services:
       # - HASSFLEET_TRUSTED_PROXIES=192.168.1.5   # your reverse proxy, see below
     volumes:
       - ./hassfleet-data:/data
+    # Take away what HassFleet does not need.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true      # it writes to /data only
+    mem_limit: 1g
+    pids_limit: 200
 ```
+
+The last five lines limit what the container can do. With `cap_drop`, its root
+can no longer pass file permissions, so the data folder must belong to root, as
+Docker makes it when it does not exist. When HassFleet says *permission denied*
+at start, run `sudo chown -R root:root ./hassfleet-data`.
+
+To update, pull the source and run
+`docker compose build --no-cache && docker compose up -d`. Without
+`--no-cache`, Docker keeps the system packages of the first build, without the
+fixes published since.
 
 Open the dashboard and follow the guided setup: create the admin account, set
 up two-factor sign-in, set the address connectors use, and add your first
@@ -219,18 +235,19 @@ connector's connection. They still log in to Home Assistant itself. It works
 for instances with a connector (0.12.0 or later) and is off until you do the
 first three things below. A customer's own people need the fourth as well.
 
-1. **Give instances a domain.** Every instance gets its own name, such as
-   `julian.ha.example.com`. Make a DNS record for `*.ha.example.com` that
-   leads to your reverse proxy, and in the proxy a host `*.ha.example.com`
+1. **Give instances a domain.** Use a separate domain, used for nothing
+   else, not a name under the dashboard's domain. Every instance gets its own name, such as
+   `julian.example-homes.net`. Make a DNS record for `*.example-homes.net` that
+   leads to your reverse proxy, and in the proxy a host `*.example-homes.net`
    to HassFleet's dashboard (port 8080), with a wildcard certificate (that
    needs a DNS challenge). The proxy must pass on the host name,
    `X-Forwarded-Proto` and WebSockets; Zoraxy does. It must also let large
-   and slow uploads through for `*.ha.example.com`: a backup uploaded in an
+   and slow uploads through for `*.example-homes.net`: a backup uploaded in an
    opened Home Assistant is one request as big as the backup, and nginx refuses
    more than 1 MB unless told otherwise (`client_max_body_size 0;`). See the
    [nginx example](docs/admin-guide.md#nginx-example). HassFleet itself needs a
-   name outside that domain, such as `hassfleet.example.com`. Then fill in
-   `ha.example.com` under **Settings › Connectors** and choose **Test**.
+   name on another domain, such as `hassfleet.example.com`. Then fill in
+   `example-homes.net` under **Settings › Remote access** and choose **Test**.
 2. **Allow it on the instance.** Turn on **Allow opening from HassFleet** in
    the HassFleet Connector app's configuration, or give the Docker connector
    `HASSFLEET_ALLOW_OPENING=true`. HassFleet cannot turn this on itself.
@@ -331,7 +348,10 @@ moves more easily than an IP address.
   message with a `notify` service. Sending a backup to HassFleet only works
   when the instance's owner allowed it in the connector's own configuration.
   It cannot control devices, change configuration or call other services,
-  so even a compromised manager cannot take over an instance.
+  so even a compromised manager cannot take over an instance. The owner of a
+  home can also switch off restart and reboot, updates, notifications and
+  backups in the connector (see the
+  [admin guide](docs/admin-guide.md#what-a-homes-owner-can-switch-off)).
 - Opening Home Assistant through HassFleet is the exception, and works only
   when the instance's owner allowed it in the connector. The connector never
   adds its own login and passes requests on to its own Home Assistant only.
@@ -361,6 +381,11 @@ moves more easily than an IP address.
   addresses); the HassFleet log has every one.
 - A change that cannot be saved is reported as failed and does not take
   effect.
+- Passwords, tokens and keys that show up in Home Assistant's errors, logs and
+  failure reasons are hidden before they are shown. This goes by the shape of
+  the text and cannot find every secret.
+- A direct connection cannot be pointed at the HassFleet computer itself or a
+  link-local address unless `HASSFLEET_ALLOW_LOCAL_DIRECT=true` is set.
 - Put the dashboard behind HTTPS (for example Zoraxy) if you open it from
   outside your home. The dashboard port does not need to be exposed for
   connectors.
@@ -373,19 +398,25 @@ Signing in:
   password and code. Browsers only allow passkeys over HTTPS, so add them when
   you open HassFleet through its HTTPS address, for example via a reverse proxy.
 - Sessions end after 30 minutes without activity and after 12 hours at most.
-  In 15 minutes an address and an account each get 10 failed sign-ins, and one
-  address 5 of them for one account. Confirming a sensitive change has its own
-  count of 10 per account, so failed sign-ins do not block it.
+  In 15 minutes an address gets 10 failed sign-ins, 5 of them for one account.
+  After 10 for one account, a new address still gets 3 (100 from all together),
+  and an address the account signed in from before is not held back. The code
+  step and confirming a sensitive change have their own counts.
+- **Require HTTPS** (**Settings › Security**, or `HASSFLEET_REQUIRE_HTTPS`) is
+  off by default. `HASSFLEET_SECRET_KEY_FILE` keeps the encryption key outside
+  the data folder. See the [admin guide](docs/admin-guide.md#security).
 - Changing the password, recovery codes, authenticator or passkeys, and
   downloading HassFleet's own backup, asks for the password and a code again.
 - Activity shows who did what, and from which address. Of each signed-in
   person it keeps 2000 routine actions and, apart from those, 2000 security
   matters (6000 of everyone together, each); what is repeated most goes first.
-  It keeps 500 other events, shared out by instance, and, apart from those, 100
+  It keeps 500 other events, shared out by customer and instance, and, apart
+  from those, 100
   from people who were not signed in (failed sign-ins, refused connectors), so
   nobody outside can push out the rest. The page shows the newest 200. If
   `events.json` cannot be read at start, it is kept as
-  `events.json.damaged-<time>`.
+  `events.json.damaged-<time>`. Security matters are also appended to
+  `security.log` in the data folder, which admins download under **Activity**.
 
 ## Releasing
 
@@ -396,8 +427,9 @@ holds only the app's settings and texts.
 1. Set the new version in both `config.yaml` files and add it to `CHANGELOG.md`
    and `internal/manager/web/release.js`.
 2. Tag the merged commit and push that one tag, such as
-   `git push origin v0.14.0` (never `--tags`). The Release workflow builds the
-   images.
+   `git push origin v0.14.0` (never `--tags`). The Release workflow runs the
+   tests and builds the images. It publishes nothing when the commit is not on
+   `main` or the tag is released already: use a new version then.
 3. The first time only: create the empty public repository
    (`gh repo create TheTractorHacker/hassfleet-addons --public`) and open the `hassfleet-connector` package on GitHub,
    **Package settings** › **Change visibility** › **Public**. This cannot be

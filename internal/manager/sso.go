@@ -503,7 +503,7 @@ func (d *Data) userBySSO(issuer, subject string) *User {
 
 // canSignIn tells whether there is a way in for u.
 func (d *Data) canSignIn(u *User) bool {
-	return u.PasswordHash != "" || d.SSO != nil && d.SSO.Enabled && u.SSOSubject != "" && u.SSOIssuer == d.SSO.Issuer
+	return !u.disabled() && (u.PasswordHash != "" || d.SSO != nil && d.SSO.Enabled && u.SSOSubject != "" && u.SSOIssuer == d.SSO.Issuer)
 }
 
 // otherAdminCanSignIn tells whether HassFleet keeps an admin without this one.
@@ -515,7 +515,7 @@ func (d *Data) otherAdminCanSignIn(id string) bool {
 // this one. Only that way in is sure to work: HassFleet cannot know whether
 // someone is still there at the provider, or whether its settings are right.
 func (d *Data) otherPasswordAdmin(id string) bool {
-	return slices.ContainsFunc(d.Users, func(u *User) bool { return u.ID != id && u.Role == "admin" && u.PasswordHash != "" })
+	return slices.ContainsFunc(d.Users, func(u *User) bool { return u.ID != id && u.Role == "admin" && u.PasswordHash != "" && !u.disabled() })
 }
 
 // adminNeeded says why u, an admin, must stay one; nil when it need not.
@@ -523,7 +523,7 @@ func (d *Data) adminNeeded(u *User) error {
 	switch {
 	case !d.otherAdminCanSignIn(u.ID):
 		return errors.New("HassFleet needs at least one admin who can sign in")
-	case u.PasswordHash != "" && !d.otherPasswordAdmin(u.ID):
+	case u.PasswordHash != "" && !u.disabled() && !d.otherPasswordAdmin(u.ID):
 		return errors.New("HassFleet needs at least one admin with a password: it is the way in when single sign-on does not work")
 	}
 	return nil
@@ -558,6 +558,7 @@ var (
 	errSSOElsewhere = errors.New("that sign-in is connected to another account")
 	errSSOChanged   = errors.New("single sign-on was switched off or set up anew during the sign-in")
 	errSSOCalledOff = errors.New("the password or the connection changed since connecting was asked for")
+	errSSODisabled  = errors.New("that account is disabled")
 )
 
 // ssoStill tells whether single sign-on is still on, with the provider and
@@ -583,6 +584,9 @@ func (m *Manager) signInSSO(f *ssoFlow, id *ssoIdentity) (ssoAccount, error) {
 			return errSSOChanged
 		}
 		u := d.userBySSO(id.issuer, id.subject)
+		if u.disabled() || u == nil && d.userBySSO(id.issuer, offMark+id.subject) != nil {
+			return errSSODisabled
+		}
 		if u == nil {
 			role, access, ok := d.ssoRole(id.groups)
 			if !ok {
@@ -605,6 +609,9 @@ func (m *Manager) signInSSO(f *ssoFlow, id *ssoIdentity) (ssoAccount, error) {
 				// Without rights, so that nothing it made goes on working.
 				if u.Role == "admin" {
 					u.Role = "user"
+				}
+				if was, _ := u.customerGrant(); was != "" {
+					u.LeftCustomer = was
 				}
 				u.Access, out.denied = nil, true
 			case role != u.Role || !slices.Equal(access, u.Access):
@@ -806,6 +813,8 @@ func (m *Manager) ssoRefused(w http.ResponseWriter, r *http.Request, id *ssoIden
 		return
 	case errors.Is(err, errSSODenied):
 		code, why = "denied", "not in a group that may use HassFleet"
+	case errors.Is(err, errSSODisabled):
+		code, why = "denied", "the account is disabled"
 	case errors.Is(err, errSSONameTaken):
 		code, why = "name_taken", "there is an account with that username already"
 	default:
@@ -837,8 +846,10 @@ func (m *Manager) ssoAccountFor(w http.ResponseWriter, r *http.Request, f *ssoFl
 		return a, false
 	}
 	ip := clientIP(r)
+	// Unauth keeps a line out of the security log: see the refusal below.
+	repeated := a.denied && !m.wrongCodes.list("sso:"+a.id, time.Now())
 	note := func(level, text string) {
-		m.addEvent(Event{Level: level, Text: text, User: a.name, UserID: a.id, IP: ip, Kind: kindSecurity})
+		m.addEvent(Event{Level: level, Text: text, User: a.name, UserID: a.id, IP: ip, Kind: kindSecurity, Unauth: repeated})
 	}
 	switch {
 	case a.denied:
@@ -872,7 +883,7 @@ func (m *Manager) ssoLogin(w http.ResponseWriter, r *http.Request, f *ssoFlow, i
 		m.replaceSession(f.session, token, a.id)
 	}
 	setSessionCookie(w, r, token)
-	m.signedIn(a.id)
+	m.signedIn(a.id, ip)
 	m.addEvent(Event{Level: "info", Text: "Logged in with single sign-on", User: a.name, UserID: a.id, IP: ip})
 	http.Redirect(w, r, "/", http.StatusFound)
 }
@@ -917,7 +928,7 @@ func (m *Manager) ssoLink(w http.ResponseWriter, r *http.Request, f *ssoFlow, id
 		if err := m.stillValid(f.session, u); err != nil {
 			return err
 		}
-		if other := d.userBySSO(id.issuer, id.subject); other != nil && other != u {
+		if other := d.userBySSO(id.issuer, id.subject); other != nil && other != u || d.userBySSO(id.issuer, offMark+id.subject) != nil {
 			return errSSOElsewhere
 		}
 		replaced = u.SSOSubject != "" && (u.SSOIssuer != id.issuer || u.SSOSubject != id.subject)

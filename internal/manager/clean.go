@@ -7,6 +7,7 @@ package manager
 // newline would add a line of its own to a notification.
 
 import (
+	"net/url"
 	"slices"
 	"strings"
 	"unicode"
@@ -93,13 +94,25 @@ func cut(s string, n int) string {
 }
 
 // cleanURL drops an address that is too long or odd: a shortened one would
-// lead elsewhere.
+// lead elsewhere. A user name and password in it go: they are a secret, and
+// can disguise where it leads.
 func cleanURL(s string) string {
 	if len(s) > maxURL || strings.IndexFunc(s, breaksLine) >= 0 {
 		return ""
 	}
+	if strings.Contains(s, "@") {
+		if u, err := url.Parse(s); err == nil && u.User != nil {
+			u.User = nil
+			return u.String()
+		}
+	}
 	return s
 }
+
+// shownLine is oneLine, and shownBlock textBlock, for text that may quote a
+// secret, such as an error message.
+func shownLine(s string, n int) string  { return oneLine(redactHead(s, n), n) }
+func shownBlock(s string, n int) string { return textBlock(redactHead(s, n), n) }
 
 // first is the start of a list, at most n long. A nil list stays nil. A copy,
 // so that what was cut off is not kept in memory.
@@ -127,6 +140,7 @@ func cleanStatus(st *ha.Status) {
 		u.EntityID, u.Title, u.Kind = oneLine(u.EntityID, maxEntityID), oneLine(u.Title, 300), oneLine(u.Kind, 20)
 		u.Installed, u.Latest, u.DeviceName = oneLine(u.Installed, 200), oneLine(u.Latest, 200), oneLine(u.DeviceName, 200)
 		u.ReleaseURL, u.DeviceURL = cleanURL(u.ReleaseURL), cleanURL(u.DeviceURL)
+		u.Percent = cleanPercent(u.InProgress, u.Percent)
 	}
 	st.UpdatesOff = first(st.UpdatesOff, maxUpdatesOff)
 	for i := range st.UpdatesOff {
@@ -136,25 +150,25 @@ func cleanStatus(st *ha.Status) {
 	for i := range st.Issues {
 		is := &st.Issues[i]
 		is.Domain, is.IssueID = oneLine(is.Domain, 100), oneLine(is.IssueID, 300)
-		is.Title, is.Severity = oneLine(is.Title, 500), oneLine(is.Severity, 20)
-		is.Description, is.LearnMoreURL = textBlock(is.Description, maxLogMessage), cleanURL(is.LearnMoreURL)
+		is.Title, is.Severity = shownLine(is.Title, 500), oneLine(is.Severity, 20)
+		is.Description, is.LearnMoreURL = shownBlock(is.Description, maxLogMessage), cleanURL(is.LearnMoreURL)
 		is.Logs = cleanLogs(is.Logs, maxRepairLogs)
 	}
 	st.FailedEntries = first(st.FailedEntries, maxRepairs)
 	for i := range st.FailedEntries {
 		e := &st.FailedEntries[i]
 		e.EntryID, e.Domain, e.State = oneLine(e.EntryID, 100), oneLine(e.Domain, 100), oneLine(e.State, 50)
-		e.Title, e.Reason = oneLine(e.Title, 300), oneLine(e.Reason, 1000)
+		e.Title, e.Reason = shownLine(e.Title, 300), shownLine(e.Reason, 1000)
 		e.Logs = cleanLogs(e.Logs, maxRepairLogs)
 	}
 	st.Backup.Backups = first(st.Backup.Backups, maxBackups)
 	for i := range st.Backup.Backups {
 		cleanBackup(&st.Backup.Backups[i])
 	}
-	st.Backup.LastFailed = oneLine(st.Backup.LastFailed, 500)
+	st.Backup.LastFailed = shownLine(st.Backup.LastFailed, 500)
 	st.Warnings = first(st.Warnings, maxWarnings)
 	for i := range st.Warnings {
-		st.Warnings[i] = oneLine(st.Warnings[i], maxError)
+		st.Warnings[i] = shownLine(st.Warnings[i], maxError)
 	}
 	if h := st.Host; h != nil {
 		h.Hostname, h.OS = oneLine(h.Hostname, 200), oneLine(h.OS, 200)
@@ -175,6 +189,26 @@ func cleanStatus(st *ha.Status) {
 	}
 }
 
+// cleanPercent keeps how far an installation is only while one runs and when
+// it can be true.
+func cleanPercent(running bool, p *int) *int {
+	if !running || p == nil || *p < 0 || *p > 100 {
+		return nil
+	}
+	return p
+}
+
+// cleanProgress bounds what a progress read says.
+func cleanProgress(list []ha.UpdateState) []ha.UpdateState {
+	list = first(list, maxUpdates+maxUpdatesOff)
+	for i := range list {
+		u := &list[i]
+		u.EntityID = oneLine(u.EntityID, maxEntityID)
+		u.Percent = cleanPercent(u.InProgress, u.Percent)
+	}
+	return list
+}
+
 // cleanLogs bounds log entries. A traceback keeps its end, which says what
 // went wrong.
 func cleanLogs(list []ha.LogEntry, n int) []ha.LogEntry {
@@ -182,11 +216,16 @@ func cleanLogs(list []ha.LogEntry, n int) []ha.LogEntry {
 	for i := range list {
 		e := &list[i]
 		e.Level, e.Logger, e.Source = oneLine(e.Level, 20), oneLine(e.Logger, 300), oneLine(e.Source, 500)
-		e.Message = textBlock(e.Message, maxLogMessage)
-		if x := e.Exception; len(x) > maxLogMessage {
-			e.Exception = "…" + x[runeStart(x, len(x)-maxLogMessage+8):]
+		e.Message = shownBlock(e.Message, maxLogMessage)
+		x := e.Exception
+		if len(x) > maxLogMessage+4096 {
+			x = x[runeStart(x, len(x)-maxLogMessage-4096):]
 		}
-		e.Exception = textBlock(e.Exception, maxLogMessage)
+		// Hidden before the cut, which could take the name off a value.
+		if x = redact(x); len(x) > maxLogMessage {
+			x = "…" + x[runeStart(x, len(x)-maxLogMessage+8):]
+		}
+		e.Exception = textBlock(x, maxLogMessage)
 	}
 	return list
 }
@@ -211,7 +250,7 @@ func cleanServices(list []string) []string {
 
 // cleanEvent bounds what an event says, which often quotes an instance.
 func cleanEvent(e *Event) {
-	e.Text, e.Instance, e.User = oneLine(e.Text, maxEventText), oneLine(e.Instance, 200), oneLine(e.User, 100)
+	e.Text, e.Instance, e.User = shownLine(e.Text, maxEventText), oneLine(e.Instance, 200), oneLine(e.User, 100)
 }
 
 // cleanName is a name that someone typed for an instance or a group.

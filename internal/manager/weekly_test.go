@@ -182,7 +182,9 @@ func TestWeeklySchedule(t *testing.T) {
 	if wk["url"] != "https://fleet.example.com" || wk["zone"] != "Europe/Amsterdam" || wk["next"] == nil {
 		t.Fatalf("settings: %v", wk)
 	}
-	// Saving the other settings keeps the summary.
+	// Saving the other settings keeps the summary. Switching security
+	// messages off, as this does, needs confirming.
+	unlockSession(m, api.cookie)
 	if code, out := api.send("PUT", "/api/notify", `{"kinds":{},"offline_minutes":5,"ha_enabled":true,"ha_instance":"`+id+`","ha_service":"mobile_app_phone","mail_security":"starttls","mail_port":587}`); code != 200 {
 		t.Fatalf("other settings: %d %v", code, out)
 	}

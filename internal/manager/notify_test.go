@@ -36,6 +36,7 @@ func TestNotifyThroughConnector(t *testing.T) {
 	srv := httptest.NewServer(m.Handler())
 	defer srv.Close()
 	cookie := signedIn(t, m)
+	unlockSession(m, cookie)
 	put := func(body string) int {
 		req, _ := http.NewRequest("PUT", srv.URL+"/api/notify", strings.NewReader(body))
 		req.Header.Set("X-HassFleet", "1")

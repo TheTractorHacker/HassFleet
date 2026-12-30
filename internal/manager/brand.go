@@ -53,8 +53,9 @@ const (
 	stdWelcome  = "See that everything is running, and ask us when it is not."
 
 	// Colours of the standard look, as in app.css.
-	stdHead        = "#03a9f4" // the header
+	stdHead        = "#14567a" // the header
 	stdHeadDark    = "#101e24"
+	stdAccentDark  = "#03a9f4" // the mark in the dark header
 	stdPrimary     = "#0270ad" // buttons and links
 	stdPrimaryDark = "#4fc3f7"
 
@@ -90,6 +91,7 @@ func (b Brand) support() map[string]string {
 // brandState is the brand in use, with what follows from it.
 type brandState struct {
 	Brand
+	shown       []byte // the logo as it is served: without its empty margins
 	logoHash    string
 	rev         string // changes with every change; "" for the standard look
 	light, dark palette
@@ -109,7 +111,8 @@ func newBrandState(b Brand) *brandState {
 	raw, _ := json.Marshal(open)
 	s.rev = shortHash(raw)
 	if len(b.Logo) > 0 {
-		s.logoHash = shortHash(b.Logo)
+		s.shown = trimLogo(b.Logo)
+		s.logoHash = shortHash(s.shown)
 	}
 	s.light, s.dark = brandPalettes(b.colours())
 	return s
@@ -340,6 +343,41 @@ func cleanLogo(raw []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// trimLogo is the picture without its fully transparent margins, so that a logo
+// with room around it is not shown small. Only what is served is trimmed:
+// brand.json keeps the picture as it was uploaded, so that nothing has to be
+// uploaded or written again, and an older HassFleet, which refuses a logo under
+// minLogoSide, still takes the file.
+func trimLogo(raw []byte) []byte {
+	pic, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return raw
+	}
+	part, ok := pic.(interface {
+		SubImage(image.Rectangle) image.Image
+	})
+	if !ok {
+		return raw
+	}
+	all := pic.Bounds()
+	var used image.Rectangle
+	for y := all.Min.Y; y < all.Max.Y; y++ {
+		for x := all.Min.X; x < all.Max.X; x++ {
+			if _, _, _, a := pic.At(x, y).RGBA(); a != 0 {
+				used = used.Union(image.Rect(x, y, x+1, y+1))
+			}
+		}
+	}
+	if used.Empty() || used == all {
+		return raw
+	}
+	var out bytes.Buffer
+	if err := png.Encode(&out, part.SubImage(used)); err != nil {
+		return raw
+	}
+	return out.Bytes()
+}
+
 // parseBrand reads the content of a brand.json.
 func parseBrand(raw []byte) (Brand, error) {
 	var b Brand
@@ -510,17 +548,59 @@ func seen(c, head colour) colour {
 	return moved(c, textOn(head), func(x colour) bool { return contrast(x, head) >= 1.5 })
 }
 
+// lightInk is what is written on the white marks of the light header.
+func lightInk(c brandColours) colour {
+	if c.main != nil {
+		return lightPrimary(*c.main)
+	}
+	// A shade of the header colour. A white or very light header has only grey
+	// to give, which looks switched off: it takes the standard blue.
+	if c.head != nil && contrast(*c.head, white) >= 1.35 {
+		return moved(*c.head, black, func(x colour) bool { return reads(x, 4.5, white) })
+	}
+	ink, _ := parseColour(stdPrimary)
+	return ink
+}
+
+// lightPrimary is the main colour for buttons and links in light mode, darker
+// if it has to be to read on a card, on the page and on its own tint.
+func lightPrimary(main colour) colour {
+	return moved(main, black, func(x colour) bool {
+		return reads(x, 4.5, lightCard, lightPage, mix(lightPage, main, 0.10))
+	})
+}
+
+// headFill is the shade of the search field and of a hovered page in the
+// header. On a white or black header the usual shade cannot be told apart from
+// it, so it goes the other way.
+func headFill(head, text colour) colour {
+	fill, other := mix(head, white, 0.30), black
+	if text == white {
+		fill, other = mix(head, black, 0.18), white
+	}
+	if contrast(fill, head) < 1.1 {
+		fill = mix(head, other, 0.08)
+	}
+	return fill
+}
+
+// onPage is the highlight colour, or the main one where a highlight would not
+// be seen on the page, such as white in light mode.
+func onPage(c, main colour, surfaces ...colour) colour {
+	if reads(c, 1.2, surfaces...) {
+		return c
+	}
+	return main
+}
+
 func lightPalette(c brandColours) palette {
 	const tint = 0.10
 	p := palette{}
 	primary, _ := parseColour(stdPrimary)
 	if c.main != nil {
-		// Buttons and links: the main colour, darker if it has to be to read on
-		// a card, on the page and on its own tint.
+		// Buttons and links.
 		main := *c.main
-		primary = moved(main, black, func(x colour) bool {
-			return reads(x, 4.5, lightCard, lightPage, mix(lightPage, main, tint))
-		})
+		primary = lightPrimary(main)
 		p["--primary"], p["--primary-hover"], p["--on-primary"] = primary.hex(), mix(primary, black, 0.2).hex(), textOn(primary).hex()
 		p["--link"], p["--tint"] = primary.hex(), rgba(main, tint)
 	}
@@ -528,27 +608,26 @@ func lightPalette(c brandColours) palette {
 	// The header is its colour itself, with black or white on it. ink is what
 	// is written on the white marks in it.
 	head, _ := parseColour(stdHead)
-	ink := primary
+	ink := lightInk(c)
 	switch {
 	case c.head != nil:
 		head = *c.head
-		if c.main == nil {
-			ink = moved(head, black, func(x colour) bool { return reads(x, 4.5, white) })
-		}
 	case c.main != nil:
 		head = *c.main
 	}
 	if c.main != nil || c.head != nil {
 		text := textOn(head)
-		fill := mix(head, white, 0.30)
-		if text == white {
-			fill = mix(head, black, 0.18)
-		}
+		fill := headFill(head, text)
 		hint := mix(text, fill, 0.15)
 		if !reads(hint, 4.5, fill, head) {
 			hint = text
 		}
-		p["--accent"], p["--on-accent"] = white.hex(), ink.hex()
+		// The mark is white, or in ink where white would not be seen.
+		accent, onAccent := white, ink
+		if contrast(head, white) < 1.35 {
+			accent, onAccent = ink, textOn(ink)
+		}
+		p["--accent"], p["--on-accent"] = accent.hex(), onAccent.hex()
 		p["--head"], p["--head-text"], p["--head-strong"], p["--head-fill"], p["--head-hint"] = head.hex(), text.hex(), text.hex(), fill.hex(), hint.hex()
 	}
 
@@ -569,7 +648,7 @@ func lightPalette(c brandColours) palette {
 		selText = textOn(sel)
 		selBadge, selBadgeText = selText, sel
 		badge, badgeText = sel, selText
-		marks(p, *c.highlight, black, tint, lightCard, lightPage)
+		marks(p, onPage(*c.highlight, primary, lightCard, lightPage), black, tint, lightCard, lightPage)
 	}
 	p["--head-sel"], p["--head-sel-text"], p["--head-sel-badge"], p["--head-sel-badge-text"] = sel.hex(), selText.hex(), selBadge.hex(), selBadgeText.hex()
 	p["--badge"], p["--on-badge"] = badge.hex(), badgeText.hex()
@@ -589,7 +668,7 @@ func darkPalette(c brandColours) palette {
 	}
 
 	head, _ := parseColour(stdHeadDark)
-	accent, _ := parseColour(stdHead)
+	accent, _ := parseColour(stdAccentDark)
 	if c.main != nil || c.head != nil {
 		// A dark header with a shade of the header's own colour, or the main one.
 		// A header colour that is dark enough already is used as it is.
@@ -615,12 +694,7 @@ func darkPalette(c brandColours) palette {
 	}
 
 	// The selected page is a white mark, with the light look's ink in it.
-	noHighlight := c
-	noHighlight.highlight = nil
-	selBadge, ok := parseColour(lightPalette(noHighlight)["--on-accent"])
-	if !ok {
-		selBadge, _ = parseColour(stdPrimary)
-	}
+	selBadge := lightInk(c)
 	sel, selText, badge := white, head, accent
 	selBadgeText, badgeText := textOn(selBadge), textOn(badge)
 	if c.highlight != nil {
@@ -628,7 +702,7 @@ func darkPalette(c brandColours) palette {
 		selText = textOn(sel)
 		selBadge, selBadgeText = selText, sel
 		badge, badgeText = sel, selText
-		marks(p, *c.highlight, white, tint, darkCard, darkPage, darkFill)
+		marks(p, onPage(*c.highlight, primary, darkCard, darkPage, darkFill), white, tint, darkCard, darkPage, darkFill)
 	}
 	p["--head-sel"], p["--head-sel-text"], p["--head-sel-badge"], p["--head-sel-badge-text"] = sel.hex(), selText.hex(), selBadge.hex(), selBadgeText.hex()
 	p["--badge"], p["--on-badge"] = badge.hex(), badgeText.hex()
@@ -676,6 +750,16 @@ func colourNotes(c brandColours, light, dark palette) []string {
 	if c.highlight != nil && light["--head-sel"] != c.highlight.hex() {
 		notes = append(notes, "The highlight colour is close to the header colour, so marks in the header use "+light["--head-sel"]+".")
 	}
+	if c.highlight != nil {
+		for _, m := range []struct {
+			mode string
+			p    palette
+		}{{"light", light}, {"dark", dark}} {
+			if m.p["--mark"] != c.highlight.hex() {
+				notes = append(notes, "The highlight colour would not be seen on the page in "+m.mode+" mode, so marks on the page use the main colour there.")
+			}
+		}
+	}
 	return notes
 }
 
@@ -711,8 +795,11 @@ func (m *Manager) serveBrandCSS(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Content-Type", "text/css; charset=utf-8")
 	h.Set("Cache-Control", "no-cache")
-	h.Set("ETag", `"css`+s.rev+`"`)
-	http.ServeContent(w, r, "", time.Time{}, strings.NewReader(s.css()))
+	// By what is in it: a newer HassFleet may work out other colours from the
+	// same brand.
+	css := s.css()
+	h.Set("ETag", `"css`+shortHash([]byte(css))+`"`)
+	http.ServeContent(w, r, "", time.Time{}, strings.NewReader(css))
 }
 
 // serveBrandLogo is open to all: the sign-in page shows it.
@@ -722,7 +809,7 @@ func (m *Manager) serveBrandLogo(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	servePicture(w, r, "image/png", s.logoHash, s.Logo)
+	servePicture(w, r, "image/png", s.logoHash, s.shown)
 }
 
 // serveBrandIcon is HassFleet's mark in the main colour, for the browser's tab

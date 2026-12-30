@@ -12,6 +12,14 @@
 //	HASSFLEET_PROXY_PROTOCOL_FROM  TCP proxies in front of the connector port
 //	                           that send the PROXY protocol, written the same
 //	                           way (default none)
+//	HASSFLEET_REQUIRE_HTTPS  "true" or "false" overrides the dashboard's
+//	                         Require HTTPS setting (default: the setting)
+//	HASSFLEET_SECRET_KEY_FILE  file with the key that encrypts stored secrets,
+//	                           such as a Docker secret (default: secret.key in
+//	                           the data directory)
+//	HASSFLEET_ALLOW_LOCAL_DIRECT  "true" lets direct connections lead to
+//	                         loopback and link-local addresses, for a Home
+//	                         Assistant on this machine (default: refused)
 //
 // As a Home Assistant app, the trusted_proxies and proxy_protocol_from options
 // in <data>/options.json take the place of those two variables.
@@ -49,6 +57,9 @@ func main() {
 		Version:           version,
 		TrustedProxies:    trustedProxies(*data, *proxies),
 		ProxyProtocolFrom: proxyProtocolFrom(*data, *proxyProtocol),
+		RequireHTTPS:      strings.ToLower(os.Getenv("HASSFLEET_REQUIRE_HTTPS")),
+		SecretKeyFile:     os.Getenv("HASSFLEET_SECRET_KEY_FILE"),
+		AllowLocalDirect:  strings.EqualFold(os.Getenv("HASSFLEET_ALLOW_LOCAL_DIRECT"), "true"),
 	})
 	if err != nil {
 		log.Fatal(err)

@@ -51,24 +51,77 @@ type Client struct {
 	http    *http.Client
 	install *http.Client
 	direct  bool // made by NewDirect: errors leave out what was answered
+	guard   bool // see Guard
 }
 
 // Update is one available update.
 type Update struct {
-	EntityID       string `json:"entity_id"`
-	Title          string `json:"title"`
-	Installed      string `json:"installed"`
-	Latest         string `json:"latest"`
-	ReleaseURL     string `json:"release_url,omitempty"`
-	Kind           string `json:"kind"` // core, os, supervisor, app, other
-	InProgress     bool   `json:"in_progress"`
-	SupportsBackup bool   `json:"supports_backup"`
-	CanInstall     bool   `json:"can_install"`
+	EntityID   string `json:"entity_id"`
+	Title      string `json:"title"`
+	Installed  string `json:"installed"`
+	Latest     string `json:"latest"`
+	ReleaseURL string `json:"release_url,omitempty"`
+	Kind       string `json:"kind"` // core, os, supervisor, app, other
+	InProgress bool   `json:"in_progress"`
+	// How far the installation is, 0 to 100, when Home Assistant says so.
+	Percent        *int `json:"percent,omitempty"`
+	SupportsBackup bool `json:"supports_backup"`
+	CanInstall     bool `json:"can_install"`
 
 	// For updates Home Assistant cannot install: the device's own page
 	// (its configuration URL), where the update is installed instead.
 	DeviceName string `json:"device_name,omitempty"`
 	DeviceURL  string `json:"device_url,omitempty"`
+}
+
+// UpdateState is where one update entity is, read while something installs.
+type UpdateState struct {
+	EntityID   string `json:"entity_id"`
+	Pending    bool   `json:"pending"` // there is still a version to install
+	InProgress bool   `json:"in_progress"`
+	Percent    *int   `json:"percent,omitempty"`
+}
+
+// installing reads how far an update is. Home Assistant 2024.11 and newer say
+// it in update_percentage, older ones with a number as in_progress. Without a
+// number there is none: nothing is guessed.
+func installing(attr map[string]any) (bool, *int) {
+	var n any
+	switch v := attr["in_progress"].(type) {
+	case bool:
+		if !v {
+			return false, nil
+		}
+		n = attr["update_percentage"]
+	case float64:
+		n = v
+	default:
+		return false, nil
+	}
+	if f, ok := n.(float64); ok && f >= 0 && f <= 100 {
+		p := int(f) // rounded down, so that it is not full before it is
+		return true, &p
+	}
+	return true, nil
+}
+
+// Progress reads only how far the update entities are: much less work for
+// Home Assistant than a whole Status, so it can be asked often.
+func (c *Client) Progress(ctx context.Context) ([]UpdateState, error) {
+	var states []stateObj
+	if err := c.do(ctx, c.http, "GET", c.BaseURL+"/api/states", nil, &states); err != nil {
+		return nil, err
+	}
+	out := []UpdateState{}
+	for _, s := range states {
+		if !strings.HasPrefix(s.EntityID, "update.") || s.State != "on" && s.State != "off" {
+			continue
+		}
+		u := UpdateState{EntityID: s.EntityID, Pending: s.State == "on"}
+		u.InProgress, u.Percent = installing(s.Attributes)
+		out = append(out, u)
+	}
+	return out, nil
 }
 
 // Issue is one open repair.
@@ -427,13 +480,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 		if title == "" {
 			title = str(s.Attributes, "friendly_name")
 		}
-		inProgress := false
-		switch v := s.Attributes["in_progress"].(type) {
-		case bool:
-			inProgress = v
-		case float64:
-			inProgress = true
-		}
+		inProgress, percent := installing(s.Attributes)
 		st.Updates = append(st.Updates, Update{
 			EntityID:       s.EntityID,
 			Title:          title,
@@ -442,6 +489,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 			ReleaseURL:     str(s.Attributes, "release_url"),
 			Kind:           kind,
 			InProgress:     inProgress,
+			Percent:        percent,
 			SupportsBackup: feat&featureBackup != 0,
 			CanInstall:     feat&featureInstall != 0,
 		})
@@ -597,8 +645,7 @@ func (w *wsConn) call(msg map[string]any, out any) error {
 }
 
 func (c *Client) dialWS(ctx context.Context) (*wsConn, error) {
-	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
-	conn, _, err := d.DialContext(ctx, c.WSURL, nil)
+	conn, _, err := c.webSocketDialer().DialContext(ctx, c.WSURL, nil)
 	if err != nil {
 		return nil, c.hide(err)
 	}

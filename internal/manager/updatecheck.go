@@ -144,6 +144,12 @@ func (m *Manager) skip(in Instance, entityIDs []string) error {
 		defer cancel()
 		return outside(c.Skip(ctx, entityIDs))
 	}
+	m.mu.Lock()
+	denied := m.getLive(in.ID).denies(proto.DeniedInstall)
+	m.mu.Unlock()
+	if denied {
+		return errors.New(ownerDenies(in, "skipping updates"))
+	}
 	resp, err := m.call(in.ID, proto.Request{Op: proto.OpSkip, EntityIDs: entityIDs}, 40*time.Second)
 	if resp != nil && resp.Error == "operation not allowed" {
 		return errors.New("update the HassFleet Connector on this home to 0.7.0 to skip updates from here")

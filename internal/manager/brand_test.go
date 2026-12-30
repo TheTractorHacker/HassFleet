@@ -137,7 +137,11 @@ func TestBrandContrast(t *testing.T) {
 			need("--link", s, 4.5)
 			need("--mark-text", s, 4.5)
 			need("--mark-line", s, 3)
+			// A filled mark, such as a selected pill, is seen as a shape.
+			need("--mark", s, 1.2)
 		}
+		// The search field and a hovered page are seen in the header.
+		need("--head-fill", "--head", 1.07)
 		need("--on-primary", "--primary", 4.5)
 		need("--on-accent", "--accent", 4.5)
 		need("--head-text", "--head", 4.5)
@@ -154,7 +158,7 @@ func TestBrandContrast(t *testing.T) {
 		if head == "" {
 			head = map[string]string{"light": stdHead, "dark": stdHeadDark}[mode]
 		}
-		for _, k := range []string{"--head-sel", "--badge"} {
+		for _, k := range []string{"--head-sel", "--badge", "--accent"} {
 			if p[k] != "" {
 				need(k, head, 1.3)
 			}
@@ -208,6 +212,127 @@ func TestBrandStandardColours(t *testing.T) {
 	for name, want := range map[string]string{"--head": stdHeadDark, "--primary": stdPrimaryDark} {
 		if !strings.Contains(dark, name+": "+want+";") {
 			t.Errorf("dark %s is not %s", name, want)
+		}
+	}
+}
+
+// Choosing the standard header colour looks as choosing none: the variables of
+// app.css, the preview's and the script's are those brand.go works out.
+func TestBrandStandardHeader(t *testing.T) {
+	css, err := webFS.ReadFile("web/app.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	light, _, _ := strings.Cut(string(css), "@media (prefers-color-scheme: dark)")
+	_, preview, ok := strings.Cut(string(css), ".bp.light {")
+	if !ok {
+		t.Fatal("no preview block")
+	}
+	preview, _, _ = strings.Cut(preview, "}")
+	head, _ := parseColour(stdHead)
+	p := lightPalette(brandColours{head: &head})
+	for _, k := range paletteNames {
+		v, ok := p[k]
+		if !ok || k == "--badge" || k == "--on-badge" { // those follow the accent
+			continue
+		}
+		if !strings.Contains(light, k+": "+v+";") {
+			t.Errorf("app.css: %s is not %s", k, v)
+		}
+		if k != "--head-fill" && k != "--head-hint" && !strings.Contains(preview, k+": "+v+";") {
+			t.Errorf("preview: %s is not %s", k, v)
+		}
+	}
+	if r := contrast(white, head); r < 4.5 {
+		t.Errorf("white on the standard header: %.2f", r)
+	}
+	js, err := webFS.ReadFile("web/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `STD_HEAD = "` + stdHead + `", STD_MAIN = "` + stdPrimary + `"`; !strings.Contains(string(js), want) {
+		t.Errorf("app.js lacks %s", want)
+	}
+}
+
+// A white highlight is not seen on a white card: the page then uses the main
+// colour for its marks, and the preview says so.
+func TestBrandUnseenHighlight(t *testing.T) {
+	b := Brand{Highlight: "#ffffff"}
+	light, dark := brandPalettes(b.colours())
+	if light["--mark"] != stdPrimary || dark["--mark"] != "#ffffff" {
+		t.Errorf("marks: %s, %s", light["--mark"], dark["--mark"])
+	}
+	if notes := strings.Join(colourNotes(b.colours(), light, dark), " "); !strings.Contains(notes, "light mode") {
+		t.Errorf("notes: %s", notes)
+	}
+}
+
+// A picture with a mark of w by h in the middle of a transparent 200 by 100.
+func paddedPicture(t *testing.T, w, h int) []byte {
+	t.Helper()
+	pic := image.NewNRGBA(image.Rect(0, 0, 200, 100))
+	for x := range w {
+		for y := range h {
+			pic.SetNRGBA(50+x, 30+y, color.NRGBA{R: 200, A: 255})
+		}
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, pic); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// A logo with room around it is served without it, also one that was stored
+// before, and brand.json is left as it is.
+func TestLogoMargins(t *testing.T) {
+	size := func(raw []byte) image.Point {
+		c, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return image.Pt(c.Width, c.Height)
+	}
+	// Smaller than a logo may be: it must still load, here and in an older
+	// HassFleet, so it is never stored like that.
+	for _, mark := range []image.Point{{80, 40}, {20, 10}} {
+		logo, err := cleanLogo(paddedPicture(t, mark.X, mark.Y))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := newTestManager(t)
+		file := filepath.Join(m.cfg.DataDir, fileBrand)
+		if err := writeBrand(m.cfg.DataDir, Brand{Logo: logo}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newBrandState(loadBrand(m.cfg.DataDir))
+		m.brand.Store(s)
+		if !bytes.Equal(s.Logo, logo) || size(s.shown) != mark {
+			t.Fatalf("%v: stored changed %v, served %v", mark, !bytes.Equal(s.Logo, logo), size(s.shown))
+		}
+		// The address is by what is served, so that no browser keeps the old one.
+		if s.logoURL() != "brand/logo.png?v="+shortHash(s.shown) || s.logoHash == shortHash(logo) {
+			t.Errorf("%v: address %s", mark, s.logoURL())
+		}
+		w := httptest.NewRecorder()
+		m.serveBrandLogo(w, httptest.NewRequest("GET", "/"+s.logoURL(), nil))
+		if !bytes.Equal(w.Body.Bytes(), s.shown) || !strings.Contains(w.Header().Get("Cache-Control"), "immutable") {
+			t.Errorf("%v: served %d bytes, %v", mark, w.Body.Len(), w.Header())
+		}
+		after, err := os.ReadFile(file)
+		if err != nil || !bytes.Equal(after, before) {
+			t.Errorf("%v: brand.json rewritten (%v)", mark, err)
+		}
+	}
+	// Nothing to leave out, or nothing to keep: as stored.
+	for name, raw := range map[string][]byte{"full": testPicture(t, "png", 64, 64), "empty": paddedPicture(t, 0, 0), "damaged": []byte("x")} {
+		if !bytes.Equal(trimLogo(raw), raw) {
+			t.Errorf("%s: changed", name)
 		}
 	}
 }
@@ -301,7 +426,7 @@ func TestBrandSigninPage(t *testing.T) {
 	if strings.Contains(css, "--head:") || !strings.Contains(css, "--mark:#ffd60a;") {
 		t.Errorf("highlight alone: %s", css)
 	}
-	if page := c.as(nil, "GET", "/", "").Body.String(); !strings.Contains(page, `content="#03a9f4"`) {
+	if page := c.as(nil, "GET", "/", "").Body.String(); !strings.Contains(page, `content="`+stdHead+`"`) {
 		t.Errorf("highlight alone: %s", page)
 	}
 
@@ -373,7 +498,7 @@ func TestBrandAPI(t *testing.T) {
 
 	// As it is with nothing set.
 	page := c.as(nil, "GET", "/", "").Body.String()
-	for _, want := range []string{"<title>HassFleet</title>", `href="icon.svg"`, `content="#03a9f4"`} {
+	for _, want := range []string{"<title>HassFleet</title>", `href="icon.svg"`, `content="` + stdHead + `"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("standard page lacks %q", want)
 		}

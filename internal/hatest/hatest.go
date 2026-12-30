@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -51,6 +52,8 @@ type Fake struct {
 	// The state of update entities that was set by a test.
 	updStates map[string]string
 	haState   string // what /api/config reports; "" leaves it out
+	// Attributes of update entities that were set by a test.
+	updAttrs map[string]map[string]any
 }
 
 // SetState makes /api/config report a state, such as "RUNNING" or "STARTING".
@@ -97,6 +100,17 @@ func (s *Fake) SetUpdateState(id, state string) {
 		s.updStates = map[string]string{}
 	}
 	s.updStates[id] = state
+}
+
+// SetUpdateAttrs sets attributes of an update entity, such as in_progress and
+// update_percentage while it installs; nil takes back what was set.
+func (s *Fake) SetUpdateAttrs(id string, attrs map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.updAttrs == nil {
+		s.updAttrs = map[string]map[string]any{}
+	}
+	s.updAttrs[id] = attrs
 }
 
 // SetNewestBackup moves the newest backup to another time.
@@ -342,6 +356,9 @@ func (s *Fake) states() []map[string]any {
 	return slices.DeleteFunc(all, func(e map[string]any) bool {
 		if id := e["entity_id"].(string); starting && (strings.HasPrefix(id, "update.") || strings.HasSuffix(id, "_battery")) {
 			return true
+		}
+		if attrs := s.updAttrs[e["entity_id"].(string)]; attrs != nil {
+			maps.Copy(e["attributes"].(map[string]any), attrs)
 		}
 		state, set := s.updStates[e["entity_id"].(string)]
 		if set {

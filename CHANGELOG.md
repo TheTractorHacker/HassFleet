@@ -1,5 +1,87 @@
 # Changelog
 
+## 0.17.0
+
+Security fixes, customers kept further apart, progress while work goes on and a tidier look. Older connectors keep working. **Update the connectors to 0.17.0** for percentages and for switching actions off.
+
+Read **Going back to 0.16.0** at the end before you update. Download HassFleet's own backup first (**Settings › Backups**): one made by 0.17.0 cannot be restored on 0.16.0.
+
+Progress while work goes on:
+
+- While updates install, the home is read every few seconds and a bar shows how far it is, and how many of several updates are in. Also for updates started in Home Assistant itself. A percentage is shown when Home Assistant gives one; through a connector that needs connector 0.17.0, and with an older one the bar moves without a number.
+- Restarting, backing up and copying move in their own way, and stand still when the device asks for less motion.
+- How an update, restart, backup or copy ended is shown on the home for five minutes. An update that is missing is called failed after 40 seconds with nothing installing.
+- A customer's own page no longer says that updates can be installed in a home where they are being installed.
+- **Install**, **Restart** and **Back up now** say at once that they are asking the home. Screen readers are told when work starts, gets on and ends.
+
+The dashboard:
+
+- The standard header is now a darker blue with white text (light mode). A header or main colour of your own still applies.
+- An uploaded logo now lies directly on the header and the sign-in page, larger and without a white box; it gets a box only where it would not be seen. Fully transparent margins around it are left out when it is shown, also in the weekly summary. The picture you uploaded is kept as it is.
+- **Settings › Branding** is laid out anew: the preview stays beside the settings and switches between light and dark, the logo has **Replace** and **Remove**, and **Save** stays at the bottom of the screen.
+- With a white or very light header, and with a highlight colour that would not be seen on the page, another colour is used there so that marks stay visible; **Branding** says so.
+- Pages with one column are in the middle of the screen. Links light up instead of being underlined when the pointer is on them, and the line under each home on a customer's card is gone.
+- Names, addresses, numbers and most other fields of settings and dialogs are marked so that password managers leave them alone.
+
+Signing in and security:
+
+- Wrong passwords by strangers no longer keep you out. After 10 wrong passwords for an account in 15 minutes, a new address still gets 3 tries, up to 100 from all addresses together, and an address the account signed in from before is not held back by them. The last 8 such addresses are kept with the account, also over a restart. The code step is counted apart.
+- Admins are told when requests arrive through a proxy that is not in `HASSFLEET_TRUSTED_PROXIES`.
+- New option **Require HTTPS** (**Settings › Security**, or `HASSFLEET_REQUIRE_HTTPS`), **off by default**. It can only be switched on over HTTPS. A browser on a connection that is not encrypted now says so.
+- **Confirm it's you** is now also asked for: inviting with manage rights; changing another person's role or rights and removing a person; a customer's sign-in group, level and alert addresses; removing a customer; lowering the number of backup copies to keep, for everyone or for one customer; changing the connector address after setup; the domain for opening homes; and where notifications go (also switching off sign-in problems). Accounts made by single sign-on through Dex cannot confirm (see 0.15.0), so those admins need an admin with a password for these.
+- **Sign out everywhere** for yourself; admins can sign another person out, and **disable** and enable accounts. Making a reset link now logs the person out right away.
+- An invite link closes after 5 tries with a username that is taken.
+- New **security log**: sign-in problems, rights, settings and key changes are also written to `security.log` in the data folder, which HassFleet never edits (up to about 160 MB of older files are kept). Admins download it under **Activity**. It is not part of HassFleet's own backup. One person can make 100 such changes at once, then one every 10 seconds.
+- Activity: when the lines about homes are full, the customer with the most loses the oldest first, so one customer with many homes no longer pushes out another's.
+- **Revoke connection key** for a home. A warning is recorded when a connector's token is used from a second address while the first is still connected.
+- New recovery codes are stored salted and slow to compute (argon2id). Existing codes keep working.
+- The key that encrypts tokens can be kept outside the data folder with `HASSFLEET_SECRET_KEY_FILE`.
+
+Building, releasing and running:
+
+- The images now take in the fixes Alpine has published for its system packages (`apk upgrade`).
+- The release workflow runs the tests first, and publishes nothing for a tag whose commit is not on `main` or that is released already. Every GitHub action and every image used to build is pinned to a commit or digest; Dependabot proposes newer ones.
+- The Compose examples, the one **Add instance** shows included, now limit the container: no capabilities, no new privileges, a read-only file system and limits on memory and processes. Files you have keep working. To use the lines, the data folder must belong to root, as Docker makes it.
+- The connector app's documentation says why it asks for the Supervisor's `homeassistant` role: for processor and memory use.
+- The third-party notices list the libraries in the HassFleet manager too.
+
+Customers kept further apart:
+
+- **The team's notifications and weekly summary are never sent to a customer's home.** It can no longer be chosen under **Settings › Notifications** or moved to a customer while it is the one. **If the home chosen there belongs to a customer today, nothing is sent through Home Assistant after the update**: choose a home without a customer. The other notification settings can still be saved until you do. E-mail is not affected, and Activity and the settings page say so.
+- The weekly summary lists homes per customer.
+- Moving a home to another customer, or out of one, removes the rights given on that home itself, also in open invite links. The activity, history and backup copies from before stay with the old customer: your team sees them only with rights on it, and the move asks whether to keep or delete the history and copies. Moves made before this version are not known.
+- Home names only need to be different within one customer. Where a name is shared, the customer is shown with it. Removing a customer adds its name to a home whose name is taken among the homes without one.
+- A person on your team can get **All customers**, also those added later, without being an admin.
+- Each customer can have its own offline time, backup warning, number of copies, time zone, team notifications and alert e-mail kinds (**Rules for this customer** on its page).
+- **Export data** of one customer as a ZIP file, and on **Remove customer** an option to also remove its homes, copies, history and activity. The security log and backups of HassFleet downloaded before still hold some of it.
+- New addresses for opening a customer's homes end in four random characters, so a number no longer tells that another home has the same name. Addresses that exist stay.
+- New option **Remove cookies set for the whole domain** (**Settings › Remote access**), off by default, against one home's pages setting cookies that reach other homes. It cannot stop a page from setting them; a domain used for nothing else, ideally on the Public Suffix List, can.
+- The security log download has a **customer** column.
+
+Safer across customers and homes:
+
+- **Restarting or backing up several homes starts with nothing ticked.** The list shows each home's customer and can be searched and filtered by customer, and a second step names the customers and homes before anything happens. A ticked home that the search hides is left out. One pass takes at most 200 homes.
+- A customer filter on **Overview**, **Updates**, **Repairs** and **Activity**, and the customer's name in Activity, on the update and repair cards and in the update and restart questions.
+- **Invite person** no longer preselects the first customer.
+- Passwords, tokens and keys in Home Assistant's errors, logs and failure reasons are hidden before they are shown to anyone, also in lines stored before and in the security log download. This goes by the shape of the text and cannot find every secret.
+- The domain for opening homes can no longer be set to a name on the same site as the dashboard, such as `ha.example.com` next to `hassfleet.example.com`: use a separate domain. **A domain like that which is already set keeps working**, with a warning under **Settings › Remote access**.
+- Links that a home reports show where they lead, and HassFleet asks before opening one that is not expected or looks unusual.
+- A new or changed direct connection can no longer point at the HassFleet computer itself or a link-local address. `HASSFLEET_ALLOW_LOCAL_DIRECT=true` allows it. Network addresses work as before, and connections saved before are not checked. People who are not admins can try 10 addresses in a row, then one every 10 seconds.
+- The owner of a home can switch off restart and reboot, installing updates, notifications and making backups in the connector (**Allow restart and reboot** and so on, or `HASSFLEET_ALLOW_RESTART`, `HASSFLEET_ALLOW_UPDATES`, `HASSFLEET_ALLOW_NOTIFY`, `HASSFLEET_ALLOW_BACKUP` set to `false`). All are allowed unless switched off. Needs connector 0.17.0.
+- **Settings › Connectors** is now three pages with one **Save** each: **General** (check interval, backup warning, limits), **Connectors** (the address) and **Remote access** (opening Home Assistant).
+- The weekly summary's **Time zone** and the **Address of HassFleet in e-mails** are fields of their own. Saving notifications no longer takes them from the browser.
+- E-mail without encryption to another machine now has to be ticked on purpose. A server saved like that before keeps sending.
+
+Going back to 0.16.0:
+
+- **What stays:** homes, customers and their people, rights on a customer or a home, branding and logo, backup copies, history and activity. Connectors updated to 0.17.0 keep working, and what their owner switched off stays refused; 0.16.0 only does not grey it out.
+- **Lost as soon as someone signs in there, and not back when you return:** each customer's **Rules for this customer**, **All customers**, the note of which customer a moved home's past belongs to, **Require HTTPS**, the cookie option, the note that a direct address was checked, and the addresses each account signed in from. So backup copies may then be pruned to the number for everyone, people with **All customers** see no homes until you give them rights again, the new customer's staff see the past of homes moved before, and **Require HTTPS** stays off until you switch it on again.
+- **Does not work there:** recovery codes made by 0.17.0 (they work again when you return), and HassFleet's own backup made by 0.17.0. Codes made before the update keep working.
+- **With `HASSFLEET_SECRET_KEY_FILE`:** first copy the key back to `secret.key` in the data folder. Without it 0.16.0 makes a new key: nobody can sign in with a code, and no stored token can be read.
+- **Not guarded there:** direct connections are not checked against local addresses; the team's notifications go to the chosen home even if it belongs to a customer; there is no security log, and none of the other fixes above.
+- Disabled accounts stay locked for passwords and passkeys, but a disabled single sign-on account can be made anew by signing in, so switch it off at the provider too.
+
+
 ## 0.16.0
 
 Security fixes and limits, a tidier dashboard and your own branding. Older connectors keep working.

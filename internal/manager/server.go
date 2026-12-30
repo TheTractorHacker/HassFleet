@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,7 +73,7 @@ func writeActionErr(w http.ResponseWriter, r *http.Request, err error) {
 		log.Printf("action of a customer failed: %q", msg)
 		msg = "Home Assistant did not do this; ask your IT team"
 	}
-	writeErr(w, http.StatusBadRequest, msg)
+	writeErr(w, http.StatusBadRequest, redact(msg))
 }
 
 // ---- HTTP server --------------------------------------------------------
@@ -93,7 +94,7 @@ func (m *Manager) Handler() http.Handler {
 	for _, rt := range m.routes() {
 		mux.HandleFunc(rt.pattern, rt.handler)
 	}
-	return m.clientAddress(m.byHost(securityHeaders(mux)))
+	return m.clientAddress(m.byHost(securityHeaders(m.httpsOnly(mux))))
 }
 
 // route is one pattern of the dashboard's mux.
@@ -150,6 +151,7 @@ func (m *Manager) routes() []route {
 		{"GET /api/security", m.guard(m.apiSecurity)},
 		{"POST /api/security/recovery", m.guard(m.ownPassword(m.apiRecoveryCodes))},
 		{"POST /api/security/logout-others", m.guard(m.apiLogoutOthers)},
+		{"POST /api/security/logout-all", m.guard(m.apiLogoutAll)},
 		{"POST /api/security/confirm", m.guard(m.apiConfirm)},
 		{"POST /api/security/confirm/passkey/begin", m.guard(m.apiConfirmPasskeyBegin)},
 		{"POST /api/security/confirm/passkey/finish", m.guard(m.apiConfirmPasskeyFinish)},
@@ -165,6 +167,7 @@ func (m *Manager) routes() []route {
 		{"GET /api/settings", m.guard(m.apiGetSettings)},
 		{"PUT /api/settings", m.admin(m.apiPutSettings)},
 		{"PUT /api/settings/open", m.admin(m.apiOpenDomain)},
+		{"PUT /api/settings/https", m.admin(m.apiPutHTTPS)},
 		{"POST /api/self-backup", m.admin(m.apiSelfBackup)},
 		{"GET /api/settings/brand", m.admin(m.apiGetBrand)},
 		{"PUT /api/settings/brand", m.admin(m.apiPutBrand)},
@@ -181,14 +184,18 @@ func (m *Manager) routes() []route {
 		{"PATCH /api/users/{id}", m.admin(m.apiUpdateUser)},
 		{"DELETE /api/users/{id}", m.admin(m.apiDeleteUser)},
 		{"POST /api/users/{id}/reset", m.admin(m.apiResetUser)},
+		{"PUT /api/users/{id}/disabled", m.admin(m.apiDisableUser)},
+		{"POST /api/users/{id}/logout", m.admin(m.apiEndSessions)},
 		{"POST /api/invites", m.admin(m.apiCreateInvite)},
 		{"DELETE /api/invites/{id}", m.admin(m.apiDeleteInvite)},
 		{"GET /api/groups", m.guard(m.apiListGroups)},
 		{"POST /api/groups", m.admin(m.apiAddGroup)},
 		{"PATCH /api/groups/{id}", m.admin(m.apiRenameGroup)},
 		{"DELETE /api/groups/{id}", m.admin(m.apiDeleteGroup)},
+		{"GET /api/groups/{id}/export", m.admin(m.apiExportGroup)},
 		{"POST /api/password", m.guard(m.ownPassword(m.apiPassword))},
 		{"GET /api/events", m.guard(m.apiEvents)},
+		{"GET /api/security-log", m.admin(m.apiSecurityLog)},
 
 		{"GET /api/instances", m.guard(m.apiListInstances)},
 		{"POST /api/instances", m.guard(m.apiAddInstance)},
@@ -209,6 +216,7 @@ func (m *Manager) routes() []route {
 		{"DELETE /api/instances/{id}/open", m.guard(m.apiOpenClose)},
 		{"DELETE /api/instances/{id}", m.guard(m.apiDeleteInstance)},
 		{"POST /api/instances/{id}/key", m.guard(m.apiNewKey)},
+		{"POST /api/instances/{id}/revoke", m.guard(m.apiRevokeKey)},
 		{"POST /api/instances/{id}/refresh", m.guard(m.apiRefresh)},
 		{"POST /api/instances/{id}/install", m.guard(m.apiInstall)},
 
@@ -257,6 +265,13 @@ func securityHeaders(next http.Handler) http.Handler {
 
 func (m *Manager) apiState(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"version": m.cfg.Version}
+	// Nothing about anyone over a connection that is not to be used.
+	if m.refusedPlain(r) {
+		out["brand"], out["https_required"] = m.theBrand().publicBrand(), true
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	out["secure"] = secureRequest(r)
 	m.store.View(func(d *Data) {
 		out["setup_done"] = d.SetupDone
 		out["setup_step"] = d.SetupStep
@@ -281,6 +296,9 @@ func (m *Manager) apiState(w http.ResponseWriter, r *http.Request) {
 		}
 		if u := d.userByID(ss.userID); u != nil {
 			user := map[string]any{"username": u.Username, "role": u.Role}
+			if via := m.untrustedForwarder(r); via != "" && in && u.Role == "admin" {
+				out["untrusted_proxy"] = via
+			}
 			customer = u.Role == roleCustomer
 			if id, lv := u.customerGrant(); d.group(id) != nil {
 				user["customer"] = map[string]string{"id": id, "name": d.group(id).Name}
@@ -407,7 +425,8 @@ func (m *Manager) controlPort() string {
 
 func (m *Manager) apiSetupAddress(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		PublicAddress string `json:"public_address"`
+		PublicAddress  string `json:"public_address"`
+		Password, Code string
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -419,13 +438,21 @@ func (m *Manager) apiSetupAddress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	changed := false
-	if err := m.store.Update(func(d *Data) error {
+	ok, err := m.updateConfirmed(w, r, req.Password, req.Code, func(d *Data, may bool) error {
+		// Part of the setup the first time round.
+		if d.SetupDone && d.PublicAddress != addr && !may {
+			return errUnconfirmed
+		}
 		changed, d.PublicAddress = d.PublicAddress != addr, addr
 		if d.SetupStep < 2 {
 			d.SetupStep = 2
 		}
 		return nil
-	}); err != nil {
+	})
+	if !ok {
+		return
+	}
+	if err != nil {
 		writeNotSaved(w, err)
 		return
 	}
@@ -448,6 +475,9 @@ func (m *Manager) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"version": m.cfg.Version, "username": currentUser(r).Name}
 	if m.isAdmin(r) {
 		out["fingerprint"] = m.identity.Load().fingerprint
+		out["require_https"] = m.httpsRequired()
+		out["require_https_env"] = m.cfg.RequireHTTPS != ""
+		out["secure"] = secureRequest(r)
 		m.store.View(func(d *Data) {
 			out["public_address"] = d.PublicAddress
 			out["poll_seconds"] = d.PollSeconds
@@ -457,6 +487,8 @@ func (m *Manager) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 			out["limits"] = d.limits()
 			out["encrypted_copies_only"] = d.EncryptedCopiesOnly
 			out["open_domain"] = d.OpenDomain
+			out["open_tidy_cookies"] = d.OpenTidyCookies
+			out["open_domain_shares"] = dashboardSharing(d, d.OpenDomain, r.Host)
 			if d.OpenDomain != "" {
 				out["open_test"] = openAddress(d.OpenDomain, openTestName) + openPath + "test"
 			}
@@ -492,6 +524,8 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 		HomesPerCustomer    *int  `json:"homes_per_customer"`
 		DirectPerCustomer   *int  `json:"direct_per_customer"`
 		EncryptedCopiesOnly *bool `json:"encrypted_copies_only"`
+		// To confirm a change of the connector address, or fewer copies.
+		Password, Code string
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -527,8 +561,13 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var limited []string // what of the limits changed
-	if err := m.store.Update(func(d *Data) error {
-		limited = nil
+	moved := false       // the connector address changed
+	ok, err := m.updateConfirmed(w, r, req.Password, req.Code, func(d *Data, may bool) error {
+		limited, moved = nil, d.PublicAddress != addr
+		// Fewer copies to keep removes some for good, as for one customer.
+		if (moved && d.SetupDone || req.KeepCopies < d.keepCopiesFor("")) && !may {
+			return errUnconfirmed
+		}
 		d.PublicAddress, d.PollSeconds, d.BackupDays, d.KeepCopies = addr, req.PollSeconds, req.BackupDays, req.KeepCopies
 		was, only := d.limits(), d.EncryptedCopiesOnly
 		if v := req.CopyGBHome; v != nil && *v != was.CopyGBHome {
@@ -558,11 +597,18 @@ func (m *Manager) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 			limited = append(limited, "only encrypted backup copies switched "+state)
 		}
 		return nil
-	}); err != nil {
+	})
+	if !ok {
+		return
+	}
+	if err != nil {
 		writeNotSaved(w, err)
 		return
 	}
 	m.pruneCopies(req.KeepCopies)
+	if moved {
+		m.audit(r, "info", nil, "Connector address set to "+addr)
+	}
 	m.audit(r, "info", nil, fmt.Sprintf("Settings changed: connector address %s, check every %ds, backup warning after %d days, keep %d backup copies", addr, req.PollSeconds, req.BackupDays, req.KeepCopies))
 	if len(limited) > 0 {
 		m.audit(r, "info", nil, "Limits changed: "+strings.Join(limited, "; "))
@@ -576,15 +622,25 @@ func (m *Manager) apiEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, m.customerEvents(u.ID))
 		return
 	}
-	visible := map[string]bool{}
+	// The homes the caller sees, and what of each was another customer's.
+	type seen struct {
+		group  string
+		hidden []span
+	}
+	visible := map[string]seen{}
+	rights, everyCustomer := map[string]bool{}, false
 	if u.Role != "admin" {
 		m.store.View(func(d *Data) {
 			me := d.userByID(u.ID)
 			for _, in := range d.Instances {
 				if d.level(me, in) > lvlNone {
-					visible[in.ID] = true
+					visible[in.ID] = seen{in.Group, d.hiddenTimes(me, in)}
 				}
 			}
+			for _, g := range d.Groups {
+				rights[g.ID] = d.groupLevel(me, g.ID) > lvlNone
+			}
+			everyCustomer = me != nil && slices.ContainsFunc(me.Access, func(g Grant) bool { return g.All })
 		})
 	}
 	m.mu.Lock()
@@ -597,7 +653,14 @@ func (m *Manager) apiEvents(w http.ResponseWriter, r *http.Request) {
 		// someone else signed in from.
 		if u.Role != "admin" {
 			own := e.UserID == u.ID
-			if !(e.InstID != "" && visible[e.InstID]) && !(e.InstID == "" && e.Instance == "" && own) {
+			in, ok := visible[e.InstID]
+			if !(e.InstID != "" && ok) && !(e.InstID == "" && e.Instance == "" && own) {
+				continue
+			}
+			// What happened while the home was with a customer the caller
+			// has no rights on stays with that customer.
+			other := e.Customer != "" && e.Customer != in.group && !everyCustomer && !rights[e.Customer]
+			if ok && !own && (other || hidden(in.hidden, e.At, e.At)) {
 				continue
 			}
 			if !own {
@@ -614,33 +677,41 @@ func (m *Manager) apiEvents(w http.ResponseWriter, r *http.Request) {
 // ---- instances ----------------------------------------------------------
 
 type instanceView struct {
-	ID               string       `json:"id"`
-	Name             string       `json:"name"`
-	Mode             string       `json:"mode"`
-	Enrolled         bool         `json:"enrolled"`
-	URL              string       `json:"url,omitempty"`
-	OpenURL          string       `json:"open_url,omitempty"`
-	Online           bool         `json:"online"`
-	Since            *time.Time   `json:"since,omitempty"`
-	LastOK           *time.Time   `json:"last_ok,omitempty"`
-	LastError        string       `json:"last_error,omitempty"`
-	Updating         bool         `json:"updating"`
-	Restarting       *restartView `json:"restarting,omitempty"`
-	BackingUp        *backupView  `json:"backing_up,omitempty"`
-	Copying          bool         `json:"copying,omitempty"`
-	CopyBackups      bool         `json:"copy_backups"`
-	CopiesAllowed    bool         `json:"copies_allowed"` // the connector's owner allows copies
-	Copies           []Copy       `json:"copies"`
-	ConnectorVersion string       `json:"connector_version,omitempty"`
-	Hostname         string       `json:"hostname,omitempty"`
-	Remote           string       `json:"remote,omitempty"`
-	Status           *ha.Status   `json:"status,omitempty"`
-	NotRunning       bool         `json:"not_running,omitempty"` // answers, but Home Assistant is not running
-	BackupOverdue    bool         `json:"backup_overdue"`
-	Open             *openView    `json:"open,omitempty"` // for people who may manage it
-	Group            string       `json:"group,omitempty"`
-	Access           string       `json:"access"`   // the caller's level: view, update, manage
-	CanOpen          bool         `json:"can_open"` // the caller may open it through HassFleet now
+	ID            string       `json:"id"`
+	Name          string       `json:"name"`
+	Mode          string       `json:"mode"`
+	Enrolled      bool         `json:"enrolled"`
+	URL           string       `json:"url,omitempty"`
+	OpenURL       string       `json:"open_url,omitempty"`
+	Online        bool         `json:"online"`
+	Since         *time.Time   `json:"since,omitempty"`
+	LastOK        *time.Time   `json:"last_ok,omitempty"`
+	LastError     string       `json:"last_error,omitempty"`
+	Updating      bool         `json:"updating"`
+	Run           []runItem    `json:"run,omitempty"`     // the updates being installed
+	Stalled       bool         `json:"stalled,omitempty"` // still "installing" after HassFleet gave up following
+	Outcome       *outcome     `json:"outcome,omitempty"` // how the last action ended
+	Restarting    *restartView `json:"restarting,omitempty"`
+	BackingUp     *backupView  `json:"backing_up,omitempty"`
+	Copying       bool         `json:"copying,omitempty"`
+	CopyBackups   bool         `json:"copy_backups"`
+	CopiesAllowed bool         `json:"copies_allowed"`    // the connector's owner allows copies
+	Revoked       bool         `json:"revoked,omitempty"` // its connection key was revoked
+	Copies        []Copy       `json:"copies"`
+	// Denied is what the connector's owner switched off: restart, install,
+	// notify, backup.
+	Denied           []string   `json:"denied,omitempty"`
+	ConnectorVersion string     `json:"connector_version,omitempty"`
+	Hostname         string     `json:"hostname,omitempty"`
+	Remote           string     `json:"remote,omitempty"`
+	Status           *ha.Status `json:"status,omitempty"`
+	NotRunning       bool       `json:"not_running,omitempty"` // answers, but Home Assistant is not running
+	BackupOverdue    bool       `json:"backup_overdue"`
+	Open             *openView  `json:"open,omitempty"` // for people who may manage it
+	Group            string     `json:"group,omitempty"`
+	KeepCopies       int        `json:"keep_copies,omitempty"` // for people who may manage it
+	Access           string     `json:"access"`                // the caller's level: view, update, manage
+	CanOpen          bool       `json:"can_open"`              // the caller may open it through HassFleet now
 	// OpenBlocker is why not: no_domain, not_connector, owner_off,
 	// switch_off, offline or not_allowed.
 	OpenBlocker string `json:"open_blocker"`
@@ -648,7 +719,8 @@ type instanceView struct {
 
 func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 	v := instanceView{ID: in.ID, Name: in.Name, Mode: in.Mode, Enrolled: in.Enrolled, URL: in.URL, OpenURL: in.OpenURL, Group: in.Group, Access: levelName[level],
-		CopyBackups: in.CopyBackups, CopiesAllowed: in.Mode == "direct"}
+		CopyBackups: in.CopyBackups, CopiesAllowed: in.Mode == "direct",
+		Revoked: in.Mode != "direct" && in.Enrolled && in.TokenHash == ""}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	v.Copies = append([]Copy{}, m.copies[in.ID]...)
@@ -672,9 +744,16 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 		t := l.lastOK
 		v.LastOK = &t
 	}
-	v.LastError, v.Status = l.lastError, l.status
+	v.LastError, v.Status = redact(l.lastError), l.status
+	for i := range v.Copies {
+		v.Copies[i].Problem = redact(v.Copies[i].Problem)
+	}
 	v.NotRunning = l.notRunning && v.Online
 	v.Updating = !l.updating.IsZero()
+	v.Run = l.run()
+	// An update entity can stay in progress for ever. That must not hide what
+	// else is wrong with the home, or keep open pages reading every few seconds.
+	v.Stalled = l.followedOut && !v.Updating && anyInProgress(l.status)
 	if !l.restartAt.IsZero() || l.restartQueued {
 		v.Restarting = &restartView{Kind: l.restartKind, Since: l.restartAt, Queued: l.restartQueued}
 	}
@@ -682,8 +761,13 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 		v.BackingUp = &backupView{Kind: l.backupKind, Since: l.backupAt, Queued: l.backupQueued, Copy: l.backupCopy}
 	}
 	v.Copying = l.copying != ""
+	if o := l.outcome; o != nil && time.Since(o.At) < outcomeFor && !v.Updating && v.Restarting == nil && v.BackingUp == nil {
+		c := *o
+		v.Outcome = &c
+	}
 	if in.Mode != "direct" {
 		v.CopiesAllowed = l.backupCopies
+		v.Denied = slices.Clone(l.denied)
 	}
 	v.ConnectorVersion, v.Hostname, v.Remote = l.connectorVersion, l.hostname, l.remote
 	if s := l.status; s != nil && !s.NotRunning && s.Backup.Available {
@@ -696,20 +780,35 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 // see it. Everything an API answer says about an instance comes through here.
 func (m *Manager) viewFor(userID, id string) (instanceView, bool) {
 	var in Instance
-	var days, lv int
+	var days, lv, keep int
 	var customer, allowed, domain bool
+	var spans []span
 	m.store.View(func(d *Data) {
 		u, p := d.userByID(userID), d.instance(id)
 		if u == nil || p == nil {
 			return
 		}
-		in, lv, days = *p, d.level(u, p), d.BackupDays
+		in, lv, days = *p, d.level(u, p), d.backupDaysFor(p.Group)
 		customer, allowed, domain = u.Role == roleCustomer, d.mayOpenBy(u, p), d.OpenDomain != ""
+		if lv >= lvlManage {
+			keep = d.keepCopiesFor(p.Group)
+		}
+		if !customer {
+			spans = d.hiddenTimes(u, p)
+		}
 	})
 	if lv == lvlNone {
 		return instanceView{}, false
 	}
 	v := m.view(in, days, lv)
+	v.KeepCopies = keep
+	if len(spans) > 0 {
+		v.Copies = slices.DeleteFunc(v.Copies, func(c Copy) bool { return copyHidden(spans, c) })
+		// How something ended names what was done, so it stays behind too.
+		if o := v.Outcome; o != nil && hidden(spans, o.At, o.At) {
+			v.Outcome = nil
+		}
+	}
 	v.OpenBlocker = m.openBlocker(in, allowed, domain)
 	v.CanOpen = v.OpenBlocker == ""
 	if customer {
@@ -744,7 +843,7 @@ func (m *Manager) findInstance(id string) (Instance, int, bool) {
 	m.store.View(func(d *Data) {
 		days = d.BackupDays
 		if p := d.instance(id); p != nil {
-			in, ok = *p, true
+			in, days, ok = *p, d.backupDaysFor(p.Group), true
 		}
 	})
 	return in, days, ok
@@ -878,6 +977,14 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if !m.mayTry(w, r) {
+			return
+		}
+		if err := m.guardAddress(r.Context(), c); err != nil {
+			m.audit(r, "warning", nil, fmt.Sprintf("Could not add %q as a direct connection to %s", req.Name, trimTo(c.BaseURL, 200)))
+			m.writeLocalAddress(w, r, err)
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		_, err = c.Check(ctx)
 		cancel()
@@ -890,7 +997,7 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		in.URL, in.EncToken, in.Enrolled = c.BaseURL, m.store.seal(strings.TrimSpace(req.Token)), true
+		in.URL, in.EncToken, in.Enrolled, in.Guard = c.BaseURL, m.store.seal(strings.TrimSpace(req.Token)), true, true
 	default:
 		writeErr(w, http.StatusBadRequest, "choose how this home connects")
 		return
@@ -906,10 +1013,8 @@ func (m *Manager) apiAddInstance(w http.ResponseWriter, r *http.Request) {
 		if err := d.roomForHome(d.userByID(currentUser(r).ID), in.Group, in.Mode); err != nil {
 			return err
 		}
-		for _, other := range d.Instances {
-			if strings.EqualFold(other.Name, in.Name) {
-				return errors.New("a home with this name already exists")
-			}
+		if d.nameTaken(in.Name, in.Group, nil) {
+			return errors.New("a home with this name already exists for this customer")
 		}
 		if in.Mode != "direct" {
 			var err error
@@ -966,6 +1071,74 @@ func (m *Manager) apiNewKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"connection_key": key})
 }
 
+// unfollowedText begins like the other line for an update without an end,
+// which is one a customer reads.
+const unfollowedText = "No word on the update: the home is no longer connected. Check it"
+
+// apiRevokeKey ends what the connector of an instance signs in with: its token
+// and a key that was not used yet. It stays offline until it gets a new key.
+func (m *Manager) apiRevokeKey(w http.ResponseWriter, r *http.Request) {
+	password, code, good := confirmFields(w, r)
+	if !good {
+		return
+	}
+	if _, _, ok := m.need(w, r, lvlManage); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	var name string
+	ok, err := m.updateConfirmed(w, r, password, code, func(d *Data, may bool) error {
+		in := d.instance(id)
+		if in == nil {
+			return errors.New("unknown home")
+		}
+		name = in.Name
+		if in.Mode == "direct" {
+			return errors.New("direct homes do not use a connection key; delete the token in Home Assistant")
+		}
+		if err := mayRepoint(d, d.userByID(currentUser(r).ID), in); err != nil {
+			return err
+		}
+		if !may {
+			return errUnconfirmed
+		}
+		in.TokenHash, in.CodeHash, in.CodeBy, in.CodeExpires = "", "", "", time.Time{}
+		return nil
+	})
+	switch {
+	case !ok:
+		return
+	case errors.Is(err, errNotAllowed):
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	case err != nil:
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	m.audit(r, "info", &Instance{ID: id, Name: name}, "Connection key revoked")
+	m.endOpen([]string{id})
+	unfollowed := false
+	m.mu.Lock()
+	if l := m.live[id]; l != nil {
+		l.lastSource = ""
+		if l.sess != nil {
+			l.sess.Close()
+		}
+		// Nothing more is heard from there, so a running update is not left
+		// showing as running.
+		if !l.updating.IsZero() {
+			l.ended("update", false, unfollowedText+".")
+			l.updating, l.updFrom, l.updChecks, l.updQuiet = time.Time{}, nil, 0, time.Time{}
+			unfollowed = true
+		}
+	}
+	m.mu.Unlock()
+	if unfollowed {
+		m.addEvent(Event{Level: "warning", Instance: name, InstID: id, Text: unfollowedText, Kind: kindUpdateDone})
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 // apiRenameInstance renames an instance (manage) and/or moves it to
 // another customer (admin only, since that changes who can see it).
 func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
@@ -973,6 +1146,12 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		Name    *string `json:"name"`
 		Group   *string `json:"group"`
 		OpenURL *string `json:"open_url"`
+		// With a move: "delete" removes the trends and backup copies, so
+		// that nothing of them goes along. They stay otherwise, for those
+		// with rights on the customer it leaves.
+		History string `json:"history"`
+		// To confirm that.
+		Password, Code string
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1001,7 +1180,19 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 		}
 		req.OpenURL = &u
 	}
-	var old, oldGroup, newGroup string
+	if req.History != "" && req.History != "keep" && req.History != "delete" {
+		writeErr(w, http.StatusBadRequest, "choose to keep or delete the history")
+		return
+	}
+	wipe := false
+	if cur, _, found := m.findInstance(r.PathValue("id")); found && req.History == "delete" && req.Group != nil && *req.Group != cur.Group {
+		wipe = true
+		// Copies and history are gone for good, so it is asked who it is.
+		if m.hasRecords(cur.ID) && !m.confirmFor(w, r, req.Password, req.Code) {
+			return
+		}
+	}
+	var old, oldGroup, newGroup, leftID string
 	var renamed Instance
 	moved, opened := false, false
 	err := m.store.Update(func(d *Data) error {
@@ -1013,15 +1204,26 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 			return errors.New("unknown customer")
 		}
 		old = in.Name
+		// Names are unique within a customer, so both the name and where the
+		// home goes are looked at together.
+		dest, next := in.Group, in.Name
+		if req.Group != nil {
+			dest = *req.Group
+		}
 		if req.Name != nil {
-			for _, o := range d.Instances {
-				if o != in && strings.EqualFold(o.Name, name) {
-					return errors.New("another home already has that name")
-				}
+			next = name
+		}
+		if (dest != in.Group || !strings.EqualFold(next, in.Name)) && d.nameTaken(next, dest, in) {
+			if dest != in.Group {
+				return errors.New("that customer already has a home with this name; rename this one first")
 			}
-			in.Name = name
+			return errors.New("another home of this customer already has that name")
+		}
+		if dest != in.Group && dest != "" && d.Notify != nil && d.Notify.HAEnabled && d.Notify.HAInstance == in.ID {
+			return errors.New("this home sends your team's notifications, so it cannot belong to a customer. Choose another home under Settings › Notifications first")
 		}
 		if req.Group != nil && *req.Group != in.Group {
+			leftID = in.Group
 			if g := d.group(in.Group); g != nil {
 				oldGroup = g.Name
 			}
@@ -1030,7 +1232,13 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 			}
 			in.moveTo(*req.Group, time.Now().UTC())
 			moved = true
+			// Rights on the home itself were given for where it was.
+			if leftID != "" {
+				d.dropHomeGrants([]string{in.ID})
+			}
 		}
+		// After the move, which notes the name it had until now.
+		in.Name = next
 		if req.OpenURL != nil && *req.OpenURL != in.OpenURL {
 			in.OpenURL, opened = *req.OpenURL, true
 		}
@@ -1044,11 +1252,21 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 	if moved {
 		m.endOpen([]string{renamed.ID})
 	}
+	if wipe && moved {
+		m.removeCopies(renamed.ID)
+		m.history.remove(renamed.ID)
+	}
 	if opened {
 		m.audit(r, "info", &renamed, "Home Assistant address set to "+orNone(*req.OpenURL))
 	}
+	// The old name and the move are for those of the customer it was with.
+	note := func(text string) {
+		u := currentUser(r)
+		m.addEvent(Event{Level: "info", Instance: renamed.Name, InstID: renamed.ID, Text: text, User: u.Name, UserID: u.ID, IP: clientIP(r),
+			Customer: leftID, keepCustomer: leftID != ""})
+	}
 	if old != name {
-		m.audit(r, "info", &renamed, fmt.Sprintf("Renamed from %q", old))
+		note(fmt.Sprintf("Renamed from %q", old))
 	}
 	if moved {
 		label := func(s string) string {
@@ -1057,7 +1275,10 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 			}
 			return fmt.Sprintf("%q", s)
 		}
-		m.audit(r, "info", &renamed, fmt.Sprintf("Moved from %s to %s", label(oldGroup), label(newGroup)))
+		note(fmt.Sprintf("Moved from %s to %s", label(oldGroup), label(newGroup)))
+		if wipe {
+			m.audit(r, "info", &renamed, "History and backup copies deleted when it was moved")
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1105,6 +1326,15 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
+	m.forget(id)
+	u := currentUser(r)
+	m.addEvent(Event{Level: "info", Instance: name, InstID: id, Customer: customer, Text: "Home removed", User: u.Name, UserID: u.ID, IP: clientIP(r)})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// forget drops what HassFleet holds of a removed instance: its connection,
+// copies and history.
+func (m *Manager) forget(id string) {
 	m.mu.Lock()
 	if l := m.live[id]; l != nil && l.sess != nil {
 		l.sess.Close()
@@ -1116,9 +1346,6 @@ func (m *Manager) apiDeleteInstance(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 	m.removeCopies(id)
 	m.history.remove(id)
-	u := currentUser(r)
-	m.addEvent(Event{Level: "info", Instance: name, InstID: id, Customer: customer, Text: "Home removed", User: u.Name, UserID: u.ID, IP: clientIP(r)})
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (m *Manager) apiRefresh(w http.ResponseWriter, r *http.Request) {
@@ -1229,6 +1456,19 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if !m.mayTry(w, r) {
+		return
+	}
+	switch {
+	case moved:
+		if err := m.guardAddress(r.Context(), c); err != nil {
+			m.audit(r, "warning", &in, "A new address did not work: "+trimTo(c.BaseURL, 200))
+			m.writeLocalAddress(w, r, err)
+			return
+		}
+	case in.Guard && !m.cfg.AllowLocalDirect:
+		c.Guard()
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	_, err = c.Check(ctx)
 	cancel()
@@ -1259,7 +1499,7 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		}
 		x.EncToken = m.store.seal(tok)
 		if moved {
-			x.URL = c.BaseURL
+			x.URL, x.Guard = c.BaseURL, true
 		}
 		return nil
 	}); err != nil {

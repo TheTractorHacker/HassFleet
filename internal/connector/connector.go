@@ -54,6 +54,9 @@ type Connector struct {
 	// AllowOpening lets people open this Home Assistant through the manager,
 	// switched on in the same place. See open.go.
 	AllowOpening bool
+	// The owner can also switch these off there, so a manager cannot do
+	// them. Allowed unless set.
+	NoRestart, NoInstall, NoNotify, NoBackup bool
 
 	mu         sync.Mutex
 	installing bool
@@ -175,6 +178,7 @@ func (c *Connector) RunOnce(ctx context.Context) error {
 	hello := proto.Hello{
 		Protocol: proto.ProtocolVersion, Version: c.Version,
 		InstanceID: c.Key.InstanceID, Mode: c.Mode, BackupCopies: c.AllowBackupCopies, Opening: c.AllowOpening,
+		Denied: c.denied(),
 	}
 	hello.Hostname, _ = os.Hostname()
 	// A new key (different code or instance) means enrolling again.
@@ -319,7 +323,43 @@ func (w *startWriter) Write(p []byte) (int, error) {
 	return w.stream.Write(p)
 }
 
+// denied lists what the owner switched off.
+func (c *Connector) denied() []string {
+	var out []string
+	for _, d := range []struct {
+		off  bool
+		name string
+	}{{c.NoRestart, proto.DeniedRestart}, {c.NoInstall, proto.DeniedInstall}, {c.NoNotify, proto.DeniedNotify}, {c.NoBackup, proto.DeniedBackup}} {
+		if d.off {
+			out = append(out, d.name)
+		}
+	}
+	return out
+}
+
+// refused says why the owner's settings do not allow req, or "".
+func (c *Connector) refused(req proto.Request) string {
+	const off = " is switched off in the HassFleet Connector on this instance"
+	switch {
+	case req.Op == proto.OpRestart && c.NoRestart:
+		return "restarting" + off
+	case (req.Op == proto.OpInstall || req.Op == proto.OpSkip) && c.NoInstall:
+		return "installing updates" + off
+	case req.Op == proto.OpInstall && req.Backup && c.NoBackup:
+		return "making a backup" + off + "; install the update with Back up first off"
+	case req.Op == proto.OpNotify && c.NoNotify:
+		return "sending notifications" + off
+	case req.Op == proto.OpBackup && c.NoBackup:
+		return "making a backup" + off
+	}
+	return ""
+}
+
 func (c *Connector) serve(req proto.Request) proto.Response {
+	if why := c.refused(req); why != "" {
+		log.Printf("refused: %s", why)
+		return proto.Response{Error: why}
+	}
 	switch req.Op {
 	case proto.OpPing:
 		return proto.Response{OK: true}
@@ -331,6 +371,14 @@ func (c *Connector) serve(req proto.Request) proto.Response {
 			return proto.Response{Error: err.Error()}
 		}
 		return proto.Response{OK: true, Status: st}
+	case proto.OpProgress:
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		list, err := c.Client.Progress(ctx)
+		if err != nil {
+			return proto.Response{Error: err.Error()}
+		}
+		return proto.Response{OK: true, Progress: list}
 	case proto.OpInstall:
 		c.mu.Lock()
 		if c.installing {

@@ -126,7 +126,7 @@ func TestUnsavedChangesAreNotReportedAsDone(t *testing.T) {
 	if user().TOTPSecret != before.TOTPSecret {
 		t.Fatal("the unsaved authenticator is in effect")
 	}
-	if code, _ := api.send("PUT", "/api/settings", `{"public_address":"h.example.com:7443","poll_seconds":600,"backup_days":3,"keep_copies":2}`); code != 500 {
+	if code, _ := api.send("PUT", "/api/settings", `{"public_address":"h.example.com:7443","poll_seconds":600,"backup_days":3,"keep_copies":4}`); code != 500 {
 		t.Fatalf("settings: %d", code)
 	}
 	m.store.View(func(d *Data) {

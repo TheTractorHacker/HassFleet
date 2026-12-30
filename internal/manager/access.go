@@ -58,12 +58,25 @@ type Group struct {
 	AllowOpen bool `json:"allow_open,omitempty"`
 	// AlertEmails get the offline and backup alerts of this customer's homes.
 	AlertEmails []string `json:"alert_emails,omitempty"`
+	// What this customer has of its own, see tenancy.go. 0 or left out means
+	// as for everyone.
+	OfflineMinutes int    `json:"offline_minutes,omitempty"`
+	BackupDays     int    `json:"backup_days,omitempty"`
+	KeepCopies     int    `json:"keep_copies,omitempty"`
+	TimeZone       string `json:"time_zone,omitempty"`
+	// NotifyKinds are what the IT team is told of this customer's homes; nil
+	// means as for everyone.
+	NotifyKinds *[]string `json:"notify_kinds,omitempty"`
+	// AlertOff are the alerts AlertEmails do not get.
+	AlertOff []string `json:"alert_off,omitempty"`
 }
 
-// Grant gives a level on one group or one instance.
+// Grant gives a level on one group, one instance, or (All) on every group
+// there is and will be.
 type Grant struct {
 	Group    string `json:"group,omitempty"`
 	Instance string `json:"instance,omitempty"`
+	All      bool   `json:"all,omitempty"`
 	Level    string `json:"level"`
 }
 
@@ -80,9 +93,15 @@ type Invite struct {
 	By        string    `json:"by"`
 	// ByID is who made the link; it works while that user is an admin.
 	ByID string `json:"by_id,omitempty"`
+	// Taken counts the usernames tried with it that are someone's already.
+	Taken int `json:"taken,omitempty"`
 }
 
 const inviteTTL = 48 * time.Hour
+
+// maxTakenNames is how often a link may be tried with a username that is taken
+// before it is closed: the answer tells that the name exists.
+const maxTakenNames = 5
 
 func (d *Data) group(id string) *Group {
 	for _, g := range d.Groups {
@@ -95,7 +114,7 @@ func (d *Data) group(id string) *Group {
 
 // level is what u may do with in.
 func (d *Data) level(u *User, in *Instance) int {
-	if u == nil || in == nil {
+	if u == nil || u.disabled() || in == nil {
 		return lvlNone
 	}
 	if u.Role == "admin" {
@@ -109,7 +128,7 @@ func (d *Data) level(u *User, in *Instance) int {
 	}
 	best := lvlNone
 	for _, g := range u.Access {
-		if (g.Instance != "" && g.Instance == in.ID) || (g.Group != "" && g.Group == in.Group) {
+		if (g.Instance != "" && g.Instance == in.ID) || (g.Group != "" && g.Group == in.Group) || (g.All && in.Group != "") {
 			best = max(best, parseLevel(g.Level))
 		}
 	}
@@ -118,7 +137,7 @@ func (d *Data) level(u *User, in *Instance) int {
 
 // groupLevel is the level u has on a whole group.
 func (d *Data) groupLevel(u *User, groupID string) int {
-	if u == nil {
+	if u == nil || u.disabled() {
 		return lvlNone
 	}
 	if u.Role == "admin" {
@@ -132,7 +151,7 @@ func (d *Data) groupLevel(u *User, groupID string) int {
 	}
 	best := lvlNone
 	for _, g := range u.Access {
-		if g.Group != "" && g.Group == groupID {
+		if (g.Group != "" && g.Group == groupID) || (g.All && groupID != "") {
 			best = max(best, parseLevel(g.Level))
 		}
 	}
@@ -140,14 +159,15 @@ func (d *Data) groupLevel(u *User, groupID string) int {
 }
 
 // inviteLive tells whether a link still works: it has not expired, and whoever
-// made it is still an admin. Removing or demoting someone ends their links. A
-// link to a new customer account also needs that customer.
+// made it is still an admin. Removing, demoting or disabling someone ends their
+// links. A link to a new customer account also needs that customer, and one to
+// a disabled account does nothing.
 func (d *Data) inviteLive(iv *Invite, now time.Time) bool {
 	by := d.userByID(iv.ByID)
 	if iv.UserID == "" && iv.Role == roleCustomer && (len(iv.Access) != 1 || d.group(iv.Access[0].Group) == nil) {
 		return false
 	}
-	return now.Before(iv.Expires) && by != nil && by.Role == "admin"
+	return now.Before(iv.Expires) && by != nil && by.Role == "admin" && !by.disabled() && !d.userByID(iv.UserID).disabled()
 }
 
 func (d *Data) pruneInvites(now time.Time) {
@@ -172,8 +192,11 @@ func (d *Data) cleanAccess(in []Grant) ([]Grant, error) {
 		if lv == lvlNone {
 			return nil, fmt.Errorf("unknown level %q", g.Level)
 		}
-		key := Grant{Group: g.Group, Instance: g.Instance}
+		key := Grant{Group: g.Group, Instance: g.Instance, All: g.All}
 		switch {
+		case g.All && g.Group == "" && g.Instance == "":
+		case g.All:
+			return nil, errors.New("each right is for one customer or one home")
 		case g.Group != "" && g.Instance == "":
 			if d.group(g.Group) == nil {
 				return nil, errors.New("unknown customer")
@@ -193,6 +216,9 @@ func (d *Data) cleanAccess(in []Grant) ([]Grant, error) {
 		out = append(out, k)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].All != out[j].All {
+			return out[i].All
+		}
 		if out[i].Group != out[j].Group {
 			return out[i].Group > out[j].Group // groups first
 		}
@@ -225,7 +251,7 @@ func (m *Manager) need(w http.ResponseWriter, r *http.Request, want int) (Instan
 	m.store.View(func(d *Data) {
 		days = d.BackupDays
 		if p := d.instance(id); p != nil {
-			in, lv = *p, d.level(d.userByID(currentUser(r).ID), p)
+			in, lv, days = *p, d.level(d.userByID(currentUser(r).ID), p), d.backupDaysFor(p.Group)
 		}
 	})
 	if lv == lvlNone {
@@ -273,6 +299,13 @@ type groupSettings struct {
 	SSOLevel    string   `json:"sso_level"`
 	AllowOpen   bool     `json:"allow_open"`
 	AlertEmails []string `json:"alert_emails"`
+	// What this customer has of its own; 0, "" and null are as for everyone.
+	OfflineMinutes int       `json:"offline_minutes"`
+	BackupDays     int       `json:"backup_days"`
+	KeepCopies     int       `json:"keep_copies"`
+	TimeZone       string    `json:"time_zone"`
+	NotifyKinds    *[]string `json:"notify_kinds"`
+	AlertKinds     []string  `json:"alert_kinds"` // what the alert addresses get
 }
 
 func settingsOf(g *Group) *groupSettings {
@@ -280,8 +313,16 @@ func settingsOf(g *Group) *groupSettings {
 	if level == "" {
 		level = levelName[lvlView]
 	}
-	return &groupSettings{ExternalID: g.ExternalID, SSOGroup: g.SSOGroup, SSOLevel: level,
-		AllowOpen: g.AllowOpen, AlertEmails: append([]string{}, g.AlertEmails...)}
+	s := &groupSettings{ExternalID: g.ExternalID, SSOGroup: g.SSOGroup, SSOLevel: level,
+		AllowOpen: g.AllowOpen, AlertEmails: append([]string{}, g.AlertEmails...),
+		OfflineMinutes: g.OfflineMinutes, BackupDays: g.BackupDays, KeepCopies: g.KeepCopies, TimeZone: g.TimeZone,
+		NotifyKinds: g.NotifyKinds, AlertKinds: []string{}}
+	for _, k := range alertKinds {
+		if g.alerts(k) {
+			s.AlertKinds = append(s.AlertKinds, k)
+		}
+	}
+	return s
 }
 
 func (m *Manager) apiListGroups(w http.ResponseWriter, r *http.Request) {
@@ -332,6 +373,16 @@ type groupReq struct {
 	SSOLevel    *string   `json:"sso_level"`
 	AllowOpen   *bool     `json:"allow_open"`
 	AlertEmails *[]string `json:"alert_emails"`
+	// Of its own, see tenancy.go.
+	OfflineMinutes *int       `json:"offline_minutes"`
+	BackupDays     *int       `json:"backup_days"`
+	KeepCopies     *int       `json:"keep_copies"`
+	TimeZone       *string    `json:"time_zone"`
+	NotifyKinds    *ownNotify `json:"notify_kinds"`
+	AlertKinds     *[]string  `json:"alert_kinds"`
+	// To confirm a change of who is this customer's and who hears of it.
+	Password string `json:"password"`
+	Code     string `json:"code"`
 }
 
 // apply puts the fields that are there into g, a customer of d or one about to
@@ -392,6 +443,9 @@ func (req *groupReq) apply(d *Data, g *Group) error {
 		}
 		next.AlertEmails = list
 	}
+	if err := req.applyOwn(&next); err != nil {
+		return err
+	}
 	for _, o := range d.Groups {
 		switch {
 		case o.ID == next.ID:
@@ -418,14 +472,20 @@ func (m *Manager) apiAddGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	g := &Group{ID: randomToken(9), Created: time.Now().UTC()}
 	var out groupView
-	err := m.store.Update(func(d *Data) error {
+	ok, err := m.updateConfirmed(w, r, req.Password, req.Code, func(d *Data, may bool) error {
 		if err := req.apply(d, g); err != nil {
 			return err
+		}
+		if (g.SSOGroup != "" || len(g.AlertEmails) > 0) && !may {
+			return errUnconfirmed
 		}
 		d.Groups = append(d.Groups, g)
 		out = groupView{ID: g.ID, Name: g.Name, groupSettings: settingsOf(g)}
 		return nil
 	})
+	if !ok {
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -442,18 +502,30 @@ func (m *Manager) apiRenameGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var old, now Group
-	err := m.store.Update(func(d *Data) error {
+	ok, err := m.updateConfirmed(w, r, req.Password, req.Code, func(d *Data, may bool) error {
 		g := d.group(r.PathValue("id"))
 		if g == nil {
 			return errors.New("unknown customer")
 		}
-		old = *g
-		if err := req.apply(d, g); err != nil {
+		old, now = *g, *g
+		if err := req.apply(d, &now); err != nil {
 			return err
 		}
-		now = *g
+		// Fewer copies to keep removes some for good.
+		had := d.keepCopiesFor(g.ID)
+		keep := now.KeepCopies
+		if keep == 0 {
+			keep = d.keepCopiesFor("")
+		}
+		if (old.SSOGroup != now.SSOGroup || old.SSOLevel != now.SSOLevel || !slices.Equal(old.AlertEmails, now.AlertEmails) || keep < had) && !may {
+			return errUnconfirmed
+		}
+		*g = now
 		return nil
 	})
+	if !ok {
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -462,36 +534,74 @@ func (m *Manager) apiRenameGroup(w http.ResponseWriter, r *http.Request) {
 		m.audit(r, "info", nil, fmt.Sprintf("Customer %q renamed to %q", old.Name, now.Name))
 	}
 	if old.ExternalID != now.ExternalID || old.SSOGroup != now.SSOGroup || old.SSOLevel != now.SSOLevel ||
-		old.AllowOpen != now.AllowOpen || !slices.Equal(old.AlertEmails, now.AlertEmails) {
+		old.AllowOpen != now.AllowOpen || !slices.Equal(old.AlertEmails, now.AlertEmails) || !sameOwn(old, now) {
 		m.audit(r, "info", nil, fmt.Sprintf("Settings of customer %q changed", now.Name))
+	}
+	if old.KeepCopies != now.KeepCopies {
+		m.pruneCopies(m.keepCopies())
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // apiDeleteGroup removes a customer with its accounts and invites. Its homes
-// stay, with no customer.
+// stay, with no customer, unless erase asks to remove them and what was kept
+// of this customer, see customerdata.go.
 func (m *Manager) apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Password, Code string
+		Erase          bool `json:"erase"`
+	}
+	if r.ContentLength != 0 {
+		if err := readJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	id := r.PathValue("id")
 	var name string
-	var people, homes []string
-	err := m.store.Update(func(d *Data) error {
+	var people, homes, former []string
+	var gone []Instance
+	ok, err := m.updateConfirmed(w, r, req.Password, req.Code, func(d *Data, may bool) error {
 		g := d.group(id)
 		if g == nil {
 			return errors.New("unknown customer")
 		}
-		name = g.Name
+		if !may {
+			return errUnconfirmed
+		}
+		name, people, homes, former, gone = g.Name, nil, nil, nil, nil
 		d.Groups = slices.DeleteFunc(d.Groups, func(o *Group) bool { return o == g })
-		for _, in := range d.Instances {
-			if in.Group == id {
-				in.moveTo("", time.Now().UTC())
-				homes = append(homes, in.ID)
+		if req.Erase {
+			d.Instances = slices.DeleteFunc(d.Instances, func(in *Instance) bool {
+				if in.Group != id {
+					if slices.ContainsFunc(in.Former, func(f Former) bool { return f.Group == id }) {
+						former = append(former, in.ID)
+					}
+					return false
+				}
+				if in.OpenName != "" {
+					d.RetiredNames = append(d.RetiredNames, in.OpenName)
+				}
+				homes, gone = append(homes, in.ID), append(gone, *in)
+				return true
+			})
+		} else {
+			for _, in := range d.Instances {
+				if in.Group == id {
+					in.moveTo("", time.Now().UTC())
+					// Among the homes without a customer the name must be its own.
+					in.Name = d.freeName(in, g.Name)
+					homes = append(homes, in.ID)
+				}
 			}
 		}
+		d.dropHomeGrants(homes)
 		theirs := func(role string, gs []Grant) bool {
 			return role == roleCustomer && slices.ContainsFunc(gs, func(gr Grant) bool { return gr.Group == id })
 		}
 		d.Users = slices.DeleteFunc(d.Users, func(u *User) bool {
-			if !theirs(u.Role, u.Access) {
+			left := u.Role == roleCustomer && len(u.Access) == 0 && u.LeftCustomer == id
+			if !theirs(u.Role, u.Access) && !left {
 				return false
 			}
 			people = append(people, u.ID)
@@ -517,6 +627,9 @@ func (m *Manager) apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if !ok {
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
@@ -529,7 +642,13 @@ func (m *Manager) apiDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	if len(people) > 0 {
 		note = " with " + plural(len(people), "account", "accounts")
 	}
-	m.audit(r, "info", nil, fmt.Sprintf("Customer %q removed%s; its homes have no customer now", name, note))
+	if !req.Erase {
+		m.audit(r, "info", nil, fmt.Sprintf("Customer %q removed%s; its homes have no customer now", name, note))
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	m.eraseCustomer(id, gone, former, people)
+	m.audit(r, "info", nil, fmt.Sprintf("Customer %q removed%s, and erased: %s, their backup copies, history and activity", name, note, plural(len(gone), "home", "homes")))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -545,6 +664,8 @@ type userView struct {
 	Created   time.Time  `json:"created"`
 	LastLogin *time.Time `json:"last_login,omitempty"`
 	You       bool       `json:"you"`
+	Disabled  bool       `json:"disabled"`
+	Sessions  int        `json:"sessions"` // signed in now
 	// Of a customer account: its customer and level there.
 	Customer     string `json:"customer,omitempty"`
 	Level        string `json:"level,omitempty"`
@@ -575,7 +696,7 @@ func (m *Manager) apiListUsers(w http.ResponseWriter, r *http.Request) {
 			users = append(users, userView{ID: u.ID, Username: u.Username, Role: u.Role, Access: orEmpty(u.Access),
 				TwoFactor: u.TOTPSecret != "", Passkeys: len(u.Passkeys), Created: u.Created, LastLogin: u.LastLogin,
 				You: u.ID == currentUser(r).ID, Customer: id, Level: levelName[lv],
-				SSO: u.SSOSubject != "", ManagedBySSO: u.ManagedBySSO})
+				SSO: u.SSOSubject != "", ManagedBySSO: u.ManagedBySSO, Disabled: u.disabled(), Sessions: m.sessions.count(u.ID)})
 		}
 		invites := make([]inviteView, 0, len(d.Invites))
 		for _, iv := range d.Invites {
@@ -630,6 +751,12 @@ func (m *Manager) apiCreateInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Role == "admin" && !m.stepUpOK(w, r, req.Password, req.Code) {
+		return
+	}
+	// A link that lets someone manage, or see every customer there will be,
+	// needs the person to confirm.
+	manages := req.Role == "user" && slices.ContainsFunc(req.Access, func(g Grant) bool { return parseLevel(g.Level) == lvlManage || g.All && parseLevel(g.Level) > lvlNone })
+	if manages && !m.confirmFor(w, r, req.Password, req.Code) {
 		return
 	}
 	token := randomToken(24)
@@ -718,10 +845,13 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "what this account may do comes from its groups at the sign-in provider; change them there")
 		return
 	}
-	if req.Role == "admin" && !wasAdmin && !m.stepUpOK(w, r, req.Password, req.Code) {
+	// Making an admin asks for password and code each time.
+	promoted := req.Role == "admin" && !wasAdmin
+	if promoted && !m.stepUpOK(w, r, req.Password, req.Code) {
 		return
 	}
-	err := m.store.Update(func(d *Data) error {
+	changed := false
+	ok, err := m.updateConfirmed(w, r, req.Password, req.Code, func(d *Data, may bool) error {
 		u := d.userByID(id)
 		if u == nil {
 			return errors.New("unknown user")
@@ -747,22 +877,38 @@ func (m *Manager) apiUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if req.Role == "admin" {
 			acc = nil
 		}
+		if u.Role == req.Role && slices.Equal(u.Access, acc) {
+			return nil
+		}
+		if !may && !promoted {
+			return errUnconfirmed
+		}
+		changed = true
 		u.Role, u.Access = req.Role, acc
 		d.pruneInvites(time.Now()) // links of someone who is no longer an admin
 		return nil
 	})
+	if !ok {
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", nil, fmt.Sprintf("Rights of %q changed (%s)", name, req.Role))
+	if changed {
+		m.audit(r, "info", nil, fmt.Sprintf("Rights of %q changed (%s)", name, req.Role))
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (m *Manager) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
+	password, code, good := confirmFields(w, r)
+	if !good {
+		return
+	}
 	id := r.PathValue("id")
 	var name string
-	err := m.store.Update(func(d *Data) error {
+	ok, err := m.updateConfirmed(w, r, password, code, func(d *Data, may bool) error {
 		u := d.userByID(id)
 		if u == nil {
 			return errors.New("unknown user")
@@ -774,6 +920,9 @@ func (m *Manager) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
 			if err := d.adminNeeded(u); err != nil {
 				return err
 			}
+		}
+		if !may {
+			return errUnconfirmed
 		}
 		name = u.Username
 		for i, o := range d.Users {
@@ -792,6 +941,9 @@ func (m *Manager) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
 		d.pruneInvites(time.Now()) // and the links this user made
 		return nil
 	})
+	if !ok {
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -819,6 +971,12 @@ func (m *Manager) apiResetUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "this account signs in with single sign-on; there is nothing to reset here")
 		return
 	}
+	disabled := false
+	m.store.View(func(d *Data) { disabled = d.userByID(id).disabled() })
+	if disabled {
+		writeErr(w, http.StatusBadRequest, "this account is disabled; enable it first")
+		return
+	}
 	if !m.stepUpOK(w, r, req.Password, req.Code) {
 		return
 	}
@@ -830,6 +988,7 @@ func (m *Manager) apiResetUser(w http.ResponseWriter, r *http.Request) {
 			return errors.New("unknown user")
 		}
 		name = u.Username
+		u.KnownSources = nil
 		keep := d.Invites[:0]
 		for _, iv := range d.Invites {
 			if iv.UserID != id {
@@ -844,6 +1003,8 @@ func (m *Manager) apiResetUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
+	// Whoever is signed in to it now may be why it is reset.
+	m.dropUser(id, "")
 	m.audit(r, "info", nil, fmt.Sprintf("Sign-in reset link made for %q (valid 48 hours)", name))
 	writeJSON(w, http.StatusOK, map[string]any{"token": token})
 }
@@ -932,7 +1093,13 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errInvalidInvite.Error())
 		return // the try stays counted
 	}
-	defer release()
+	// Given back at the end, unless the try found out that a username exists.
+	taken, closed := false, false
+	defer func() {
+		if !taken {
+			release()
+		}
+	}()
 	done, ok := m.bcryptTurn(r.Context())
 	if !ok {
 		writeErr(w, http.StatusServiceUnavailable, errBusy)
@@ -967,7 +1134,13 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			if d.userByName(name) != nil {
-				return errors.New("that username is taken; choose another")
+				// Saved, so that the count holds: no error.
+				taken, u = true, nil
+				if iv.Taken++; iv.Taken >= maxTakenNames {
+					closed = true
+					d.Invites = slices.DeleteFunc(d.Invites, func(o *Invite) bool { return o == iv })
+				}
+				return nil
 			}
 			u = newUser(name, string(hash), iv.Role)
 			u.Access = iv.Access
@@ -988,6 +1161,15 @@ func (m *Manager) apiInviteAccept(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if closed {
+		m.addEvent(Event{Level: "warning", Text: fmt.Sprintf("Invite link from %s closed: tried with %d usernames that are taken", by, maxTakenNames), IP: ip, Kind: kindSecurity, Unauth: true})
+		writeErr(w, http.StatusBadRequest, "that username is taken too, so this link is closed now; ask an admin for a new one")
+		return
+	}
+	if taken {
+		writeErr(w, http.StatusBadRequest, "that username is taken; choose another")
 		return
 	}
 	text := fmt.Sprintf("Account created with an invite from %s", by)

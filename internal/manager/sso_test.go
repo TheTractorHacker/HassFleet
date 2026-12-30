@@ -217,6 +217,11 @@ func TestSSOFollowsTheGroupsAtEverySignIn(t *testing.T) {
 	if u, _ := f.account("kim"); u.Role != roleCustomer || len(u.Access) != 0 {
 		t.Fatalf("keeps rights: %+v", u)
 	}
+	// Refused again and again, it is in the security log once.
+	f.signIn(t, person("s", "kim"))
+	if n := securityLines(f.m, "no longer in a group"); n != 1 {
+		t.Errorf("%d refusals in the security log", n)
+	}
 }
 
 func TestSSONeverDemotesTheLastAdmin(t *testing.T) {
@@ -641,7 +646,8 @@ func TestSSOAccountsHaveNoWayInOfTheirOwn(t *testing.T) {
 			t.Errorf("%+v", v)
 		}
 	}
-	// Removing it is possible.
+	// Removing it is possible, once the admin has confirmed it is them.
+	unlockSession(f.m, cookiePlain+"="+boss.cookies[cookiePlain])
 	if w := boss.do("DELETE", "/api/users/"+u.ID, ""); w.Code != 200 || stateOf(kim).LoggedIn {
 		t.Errorf("remove: %d %s", w.Code, w.Body)
 	}

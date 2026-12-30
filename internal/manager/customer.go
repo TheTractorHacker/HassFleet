@@ -32,6 +32,7 @@ var customerRoutes = map[string]bool{
 	"GET /api/security":                true,
 	"POST /api/security/recovery":      true,
 	"POST /api/security/logout-others": true,
+	"POST /api/security/logout-all":    true,
 	"POST /api/passkeys/begin":         true,
 	"POST /api/passkeys/finish":        true,
 	"DELETE /api/passkeys/{id}":        true,
@@ -61,7 +62,7 @@ func (u *User) customerGrant() (id string, level int) {
 	}
 	g := u.Access[0]
 	lv := parseLevel(g.Level)
-	if g.Group == "" || g.Instance != "" || lv == lvlNone {
+	if g.Group == "" || g.Instance != "" || g.All || lv == lvlNone {
 		return "", lvlNone
 	}
 	return g.Group, min(lv, lvlUpdate)
@@ -100,10 +101,18 @@ func (d *Data) mayOpenBy(u *User, in *Instance) bool {
 }
 
 // moveTo puts in with another customer, or with none (""). A connection key
-// that was not used yet does not follow it out of a customer.
+// that was not used yet does not follow it out of a customer, and the time
+// with that customer is noted in Former.
 func (in *Instance) moveTo(group string, now time.Time) {
 	if in.Group != "" {
 		in.CodeHash, in.CodeBy, in.CodeExpires = "", "", time.Time{}
+		if in.Group != group {
+			f := Former{Group: in.Group, Name: in.Name, Until: now}
+			if from, ok := in.ownSince(); ok && !from.IsZero() {
+				f.From = &from
+			}
+			in.Former = append(slices.Clone(in.Former), f)
+		}
 	}
 	in.Group, in.GroupSince = group, nil
 	if group != "" {
@@ -135,10 +144,14 @@ var addresses = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>()\]]+` +
 	`|[0-9A-Fa-f]*(?::[0-9A-Fa-f]*){2,}(?:\.[0-9]{1,3}){0,3}(?:%[0-9A-Za-z]+)?` +
 	`|(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]+)?`)
 
-// noAddresses takes network addresses out of text that others wrote, such as
-// the title of an integration or an error from Home Assistant.
+// noAddresses takes network addresses, and secrets, out of text that others
+// wrote, such as the title of an integration or an error from Home Assistant.
 func noAddresses(s string) string {
-	return addresses.ReplaceAllStringFunc(s, func(a string) string {
+	// What redact hid counts as part of the address around it, so that all
+	// of that address goes.
+	const mark = "\ue000"
+	s = strings.ReplaceAll(redact(s), redacted, mark)
+	s = addresses.ReplaceAllStringFunc(s, func(a string) string {
 		if strings.Contains(a, "://") || strings.Count(a, ":") < 2 {
 			return "…"
 		}
@@ -159,6 +172,7 @@ func noAddresses(s string) string {
 		}
 		return a
 	})
+	return strings.ReplaceAll(s, mark, redacted)
 }
 
 // publicLink keeps a link to a public web site, such as release notes. One to
@@ -232,10 +246,23 @@ func customerStatus(s *ha.Status) *ha.Status {
 // says since when it is theirs.
 func redactView(v *instanceView, in Instance) {
 	v.URL, v.OpenURL, v.Remote, v.Hostname, v.ConnectorVersion, v.Open = "", "", "", "", "", nil
+	v.Revoked = false // the state of its key is for staff
 	if v.LastError != "" {
 		v.LastError = "HassFleet cannot reach it"
 	}
 	v.Status = customerStatus(v.Status)
+	for i := range v.Run {
+		v.Run[i].Title = noAddresses(v.Run[i].Title)
+	}
+	if o := v.Outcome; o != nil {
+		// Like a copy: not what happened while it was someone else's.
+		if from, ok := in.ownSince(); !ok || !from.IsZero() && o.At.Before(from) {
+			v.Outcome = nil
+		} else {
+			// Their Activity leaves the reason out, so it is not sent there.
+			o.Text = strings.ReplaceAll(noAddresses(o.Text), "Activity says why.", "Your IT team can see why.")
+		}
+	}
 	copies := []Copy{}
 	for _, c := range v.Copies {
 		// A copy from before holds what was there then, of someone else.
@@ -334,6 +361,7 @@ var customerLines = []struct{ start, show string }{
 	// Of their own account.
 	{start: "Logged in"},
 	{start: "Logged out"},
+	{start: "Signed out everywhere"},
 	{start: "Password accepted"},
 	{start: "Wrong two-factor code"},
 	{start: "Wrong password or code"},

@@ -138,8 +138,9 @@ func TestBackupDialogAsksNoCopyThatIsRefused(t *testing.T) {
 	for _, want := range []string{
 		`sel.filter((i) => !can(i, "manage") && !i.copy_backups)`, // as mayKeepCopy
 		`sel.filter((i) => !i.copies_allowed)`,
-		"const why = noCopyWhy(sel);\n    box.disabled = !!why;\n    if (why) box.checked = false;",
-		`d.body.addEventListener("change", sync);`,
+		"const why = noCopyWhy(picked);\n    box.disabled = !!why;\n    if (why) box.checked = false;",
+		"picked = homes;",
+		`root.addEventListener("change", sync);`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js lacks %q", want)

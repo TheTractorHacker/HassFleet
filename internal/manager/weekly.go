@@ -5,11 +5,13 @@ package manager
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"html/template"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -52,6 +54,8 @@ type weekSummary struct {
 	Period string
 	Items  []weekItem
 	Rows   []weekRow
+	// Groups holds Items and Rows per customer, when homes have customers.
+	Groups []weekGroup
 	Done   int // updates installed
 	Up     int
 	Down   int
@@ -62,6 +66,16 @@ type weekSummary struct {
 	Brand, Button, ButtonText string
 	Custom, HasLogo, ShowName bool
 }
+
+// weekGroup is what of the summary concerns one customer.
+type weekGroup struct {
+	Name  string
+	Items []weekItem
+	Rows  []weekRow
+}
+
+// noCustomer heads the homes that have none, among those that have one.
+const noCustomer = "Without a customer"
 
 // onlineText is the share of the time an instance was online. It is only
 // 100% when it was never offline.
@@ -112,7 +126,6 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 	now = now.In(m.zone())
 	from := dayStart(now).AddDate(0, 0, -6)
 	var list []Instance
-	days := 7
 	brand := m.theBrand()
 	s := weekSummary{Brand: brand.name(), Button: stdMailBlue, ButtonText: "#ffffff"}
 	if primary, ok := brand.light["--primary"]; ok { // only with a main colour of its own
@@ -120,18 +133,42 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 	}
 	s.Custom = brand.Name != "" || brand.logoHash != ""
 	s.HasLogo, s.ShowName = brand.logoHash != "", brand.logoHash == "" || !brand.HideName
+	// Per home: the customer's name and its backup warning.
+	var customers []string
+	var warn []int
+	grouped := false
 	m.store.View(func(d *Data) {
-		days = d.BackupDays
 		for _, in := range d.Instances {
 			if in.Enrolled || in.Mode == "direct" {
 				list = append(list, *in)
+				grouped = grouped || d.customerName(in.Group) != ""
 			}
+		}
+		if grouped {
+			// Customers by name, the homes without one last.
+			slices.SortStableFunc(list, func(a, b Instance) int {
+				x, y := d.customerName(a.Group), d.customerName(b.Group)
+				if x == "" || y == "" {
+					return cmp.Compare(len(y), len(x))
+				}
+				return cmp.Or(cmp.Compare(strings.ToLower(x), strings.ToLower(y)), cmp.Compare(x, y))
+			})
+		}
+		for _, in := range list {
+			customers = append(customers, d.customerName(in.Group))
+			warn = append(warn, d.backupDaysFor(in.Group))
 		}
 		if n := d.Notify; n != nil && n.Weekly != nil {
 			s.URL = n.Weekly.URL
 		}
 	})
-	for _, in := range list {
+	fleet := now
+	var itemsAt []int // where each home's items start; each home has one row
+	for i, in := range list {
+		// Days and dates as the customer counts them.
+		days, now := warn[i], fleet.In(m.zoneOf(in.Group))
+		from := dayStart(now).AddDate(0, 0, -6)
+		itemsAt = append(itemsAt, len(s.Items))
 		v := m.view(in, days, lvlManage)
 		m.mu.Lock()
 		offline := m.getLive(in.ID).offlineSince
@@ -252,6 +289,18 @@ func (m *Manager) weekly(now time.Time) weekSummary {
 		}
 		s.Rows = append(s.Rows, row)
 	}
+	if grouped {
+		itemsAt = append(itemsAt, len(s.Items))
+		for i := range list {
+			name := cmp.Or(customers[i], noCustomer)
+			if n := len(s.Groups); n == 0 || s.Groups[n-1].Name != name || list[i].Group != list[i-1].Group {
+				s.Groups = append(s.Groups, weekGroup{Name: name})
+			}
+			g := &s.Groups[len(s.Groups)-1]
+			g.Items = append(g.Items, s.Items[itemsAt[i]:itemsAt[i+1]]...)
+			g.Rows = append(g.Rows, s.Rows[i])
+		}
+	}
 	switch n := len(s.Items); n {
 	case 0:
 		s.Title = "Your week: all good"
@@ -281,8 +330,19 @@ func (s weekSummary) short() string {
 		return t
 	}
 	var lines []string
-	for _, i := range s.Items {
-		lines = append(lines, "• "+i.Instance+": "+i.Title+". "+i.Detail)
+	add := func(list []weekItem) {
+		for _, i := range list {
+			lines = append(lines, "• "+i.Instance+": "+i.Title+". "+i.Detail)
+		}
+	}
+	if len(s.Groups) == 0 {
+		add(s.Items)
+	}
+	for _, g := range s.Groups {
+		if len(g.Items) > 0 {
+			lines = append(lines, g.Name)
+			add(g.Items)
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -291,18 +351,30 @@ func (s weekSummary) short() string {
 func (s weekSummary) text() string {
 	var b strings.Builder
 	b.WriteString(s.Title + "\n" + s.Period + "\n\n")
-	for _, i := range s.Items {
-		b.WriteString("! " + i.Instance + ": " + i.Title + "\n  " + i.Detail + "\n")
-	}
-	if len(s.Items) > 0 {
-		b.WriteString("\n")
-	}
-	for _, r := range s.Rows {
-		notes := "nothing"
-		if len(r.Notes) > 0 {
-			notes = strings.Join(r.Notes, "; ")
+	part := func(items []weekItem, rows []weekRow) {
+		for _, i := range items {
+			b.WriteString("! " + i.Instance + ": " + i.Title + "\n  " + i.Detail + "\n")
 		}
-		fmt.Fprintf(&b, "%s\n  Online: %s\n  Updates: %s\n  Backup: %s\n  Worth knowing: %s\n", r.Name, r.Online, r.Updates, r.Backup, notes)
+		if len(items) > 0 {
+			b.WriteString("\n")
+		}
+		for _, r := range rows {
+			notes := "nothing"
+			if len(r.Notes) > 0 {
+				notes = strings.Join(r.Notes, "; ")
+			}
+			fmt.Fprintf(&b, "%s\n  Online: %s\n  Updates: %s\n  Backup: %s\n  Worth knowing: %s\n", r.Name, r.Online, r.Updates, r.Backup, notes)
+		}
+	}
+	if len(s.Groups) == 0 {
+		part(s.Items, s.Rows)
+	}
+	for n, g := range s.Groups {
+		if n > 0 {
+			b.WriteString("\n")
+		}
+		fmt.Fprintf(&b, "== %s ==\n", g.Name)
+		part(g.Items, g.Rows)
 	}
 	if s.URL != "" {
 		b.WriteString("\nOpen " + s.Brand + ": " + s.URL + "\n")
@@ -320,8 +392,9 @@ var weeklyHTML = template.Must(template.New("weekly").Parse(`<!DOCTYPE html>
 {{if .Custom}}<div style="padding-bottom:14px;font-size:16px;font-weight:bold">{{if .HasLogo}}<img src="cid:brandlogo" alt="{{.Brand}}" height="34" style="height:34px;max-width:180px;vertical-align:middle;margin-right:10px">{{end}}{{if .ShowName}}<span style="vertical-align:middle">{{.Brand}}</span>{{end}}</div>
 {{end}}<div style="font-size:22px;line-height:28px">{{.Title}}</div>
 <div style="color:#5e5e5e;padding:4px 0 16px">{{.Period}}</div>
-{{range .Items}}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:8px"><tr><td width="24" valign="middle" style="background:#fff0dc;border-radius:10px 0 0 10px;padding:12px 0 12px 14px"><div style="width:22px;height:22px;border-radius:11px;background:#b26a00;color:#ffffff;font-weight:bold;line-height:22px;text-align:center">!</div></td><td style="background:#fff0dc;border-radius:0 10px 10px 0;padding:12px 14px"><b style="font-weight:500">{{.Instance}}: {{.Title}}</b><br><span style="color:#5e5e5e">{{.Detail}}</span></td></tr></table>
-{{end}}<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:8px"><tr>{{range $i, $h := .Head}}<th align="left" style="font-weight:400;font-size:12px;color:#5e5e5e;padding:8px 8px 8px {{if $i}}0{{else}}4px{{end}};border-bottom:1px solid #e0e0e0">{{$h}}</th>{{end}}</tr>
+{{range .Sections}}{{if .Name}}<div style="font-size:16px;line-height:24px;font-weight:bold;padding:12px 0 8px">{{.Name}}</div>
+{{end}}{{range .Items}}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:8px"><tr><td width="24" valign="middle" style="background:#fff0dc;border-radius:10px 0 0 10px;padding:12px 0 12px 14px"><div style="width:22px;height:22px;border-radius:11px;background:#b26a00;color:#ffffff;font-weight:bold;line-height:22px;text-align:center">!</div></td><td style="background:#fff0dc;border-radius:0 10px 10px 0;padding:12px 14px"><b style="font-weight:500">{{.Instance}}: {{.Title}}</b><br><span style="color:#5e5e5e">{{.Detail}}</span></td></tr></table>
+{{end}}<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:8px"><tr>{{range $i, $h := $.Head}}<th align="left" style="font-weight:400;font-size:12px;color:#5e5e5e;padding:8px 8px 8px {{if $i}}0{{else}}4px{{end}};border-bottom:1px solid #e0e0e0">{{$h}}</th>{{end}}</tr>
 {{range .Rows}}<tr>
 <td valign="top" style="padding:10px 8px 10px 4px;border-bottom:1px solid #e0e0e0">{{.Name}}</td>
 <td valign="top" style="padding:10px 8px 10px 0;border-bottom:1px solid #e0e0e0;white-space:nowrap{{if .OnlineBad}};color:#c2361f{{end}}">{{.Online}}</td>
@@ -330,7 +403,7 @@ var weeklyHTML = template.Must(template.New("weekly").Parse(`<!DOCTYPE html>
 <td valign="top" style="padding:10px 4px 10px 0;border-bottom:1px solid #e0e0e0">{{range $i, $n := .Notes}}{{if $i}}<br>{{end}}{{$n}}{{else}}<span style="color:#5e5e5e">Nothing</span>{{end}}</td>
 </tr>
 {{end}}</table>
-{{if .URL}}<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:20px"><tr><td style="background:{{.ButtonColour}};border-radius:20px"><a href="{{.URL}}" style="display:inline-block;padding:10px 20px;color:{{.ButtonTextColour}};text-decoration:none;font-weight:500">Open {{.Brand}}</a></td></tr></table>
+{{end}}{{if .URL}}<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:20px"><tr><td style="background:{{.ButtonColour}};border-radius:20px"><a href="{{.URL}}" style="display:inline-block;padding:10px 20px;color:{{.ButtonTextColour}};text-decoration:none;font-weight:500">Open {{.Brand}}</a></td></tr></table>
 {{end}}</td></tr></table>
 <div style="font-family:Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#5e5e5e;padding:12px 8px">Sent by {{.Brand}}. Change this under Settings › Notifications.</div>
 </td></tr></table></body></html>
@@ -338,11 +411,16 @@ var weeklyHTML = template.Must(template.New("weekly").Parse(`<!DOCTYPE html>
 
 func (s weekSummary) html() string {
 	var b bytes.Buffer
+	sections := s.Groups
+	if len(sections) == 0 {
+		sections = []weekGroup{{Items: s.Items, Rows: s.Rows}}
+	}
 	err := weeklyHTML.Execute(&b, struct {
 		weekSummary
+		Sections                       []weekGroup
 		Head                           []string
 		ButtonColour, ButtonTextColour template.CSS // worked out by HassFleet
-	}{s, []string{"Home", "Online", "Updates", "Backup", "Worth knowing"}, template.CSS(s.Button), template.CSS(s.ButtonText)}) //nolint:gosec
+	}{s, sections, []string{"Home", "Online", "Updates", "Backup", "Worth knowing"}, template.CSS(s.Button), template.CSS(s.ButtonText)}) //nolint:gosec
 	if err != nil {
 		return ""
 	}
@@ -353,7 +431,7 @@ func (m *Manager) sendWeekly(now time.Time) map[string]error {
 	s := m.weekly(now)
 	msg := message{title: s.Title, body: s.short(), mailText: s.text(), mailHTML: s.html()}
 	if s.HasLogo {
-		msg.logo = m.theBrand().Logo
+		msg.logo = m.theBrand().shown
 	}
 	return m.sendMessage(msg, "")
 }

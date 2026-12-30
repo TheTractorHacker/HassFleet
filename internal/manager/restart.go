@@ -65,6 +65,8 @@ func canRestart(in Instance, l *live, kind string) string {
 	switch {
 	case !online || l.status == nil:
 		return in.Name + " is offline"
+	case l.denies(proto.DeniedRestart):
+		return ownerDenies(in, "restarting")
 	case !l.restartAt.IsZero() || l.restartQueued:
 		return in.Name + " is already restarting"
 	case !l.updating.IsZero() || l.installing > 0:
@@ -133,6 +135,11 @@ func (m *Manager) waitRestart(in Instance, kind string) bool {
 		late := time.Now().After(deadline)
 		if back || late {
 			l.restartKind, l.restartAt = "", time.Time{}
+			text := restartDone[kind] + "."
+			if !back {
+				text = "Still not back after " + shortDuration(time.Since(start)) + "."
+			}
+			l.ended("restart", back, text)
 		}
 		m.mu.Unlock()
 		switch {
@@ -266,15 +273,22 @@ func (m *Manager) restartOneByOne(list []Instance, kind, userID string) {
 			m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Text: "Could not " + lower(restartWhat[kind]) + ": " + err.Error()})
 		}
 		m.mu.Lock()
+		if err != nil {
+			m.getLive(in.ID).ended("restart", false, "Could not "+lower(restartWhat[kind])+". Activity says why.")
+		}
 		var rest []string
+		var left []Instance
 		for _, o := range list[n+1:] {
 			l := m.getLive(o.ID)
 			l.restartQueued, l.restartKind = false, ""
-			rest = append(rest, o.Name)
+			left = append(left, o)
 		}
 		m.mu.Unlock()
+		for _, o := range left {
+			rest = append(rest, m.labelOf(o))
+		}
 		if len(rest) > 0 {
-			m.addEvent(Event{Level: "warning", Text: "Stopped restarting one by one after " + in.Name + ". Not restarted: " + joinNames(rest)})
+			m.addEvent(Event{Level: "warning", Text: "Stopped restarting one by one after " + m.labelOf(in) + ". Not restarted: " + joinNames(rest)})
 		}
 		return
 	}

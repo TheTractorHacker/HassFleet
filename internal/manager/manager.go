@@ -41,6 +41,15 @@ type Config struct {
 	// ProxyProtocolFrom lists TCP proxies in front of the connector port that
 	// send the PROXY protocol, written like TrustedProxies. See proxyproto.go.
 	ProxyProtocolFrom string
+	// RequireHTTPS overrides the setting of that name: "true", "false" or
+	// empty. See https.go.
+	RequireHTTPS string
+	// SecretKeyFile holds the key that seals secrets, when it is not the one
+	// in the data folder. See secretkey.go.
+	SecretKeyFile string
+	// AllowLocalDirect lets direct connections lead to loopback and
+	// link-local addresses, for a Home Assistant on the same machine.
+	AllowLocalDirect bool
 }
 
 // live is what the manager knows right now about one instance.
@@ -50,6 +59,7 @@ type live struct {
 	remote           string
 	connectorVersion string
 	hostname         string
+	denied           []string // what the owner switched off there, see proto.Hello
 
 	status    *ha.Status
 	lastOK    time.Time
@@ -64,6 +74,14 @@ type live struct {
 	updating  time.Time
 	updFrom   map[string]ha.Update
 	updChecks int
+	// Since when nothing was in progress while updates were still missing.
+	updQuiet time.Time
+	// follow reads this home often; followedOut stops it being started again
+	// for something that never ends. See progress.go.
+	following   bool
+	followedOut bool
+	// How the last thing HassFleet did here ended.
+	outcome *outcome
 	// Updates being asked for, not yet marked as running.
 	installing int
 
@@ -96,6 +114,10 @@ type live struct {
 	backupCopies bool
 	// Whether the connector's owner allows opening through HassFleet.
 	opening bool
+	// Where the connector last connected from, and when a second address
+	// that used its token was last said.
+	lastSource string
+	secondTold time.Time
 	// The backup being copied into HassFleet, and when copies failed.
 	copying    string
 	copyFailed map[string]time.Time
@@ -105,7 +127,8 @@ const updateGrace = 15 * time.Second
 
 // updateProgress looks at a fresh status while an update runs. It reports
 // done once nothing is in progress any more, with what was and was not
-// updated. Updates that have not started yet get two more checks.
+// updated. Updates that have not started yet get two more checks, and at
+// least updateQuiet: a running update is read every few seconds.
 func (l *live) updateProgress(st *ha.Status, now time.Time) (done bool, updated, notUpdated []string) {
 	if l.updating.IsZero() || now.Sub(l.updating) < updateGrace {
 		return false, nil, nil
@@ -131,12 +154,17 @@ func (l *live) updateProgress(st *ha.Status, now time.Time) (done bool, updated,
 		}
 	}
 	if busy {
-		l.updChecks = 0
+		l.updChecks, l.updQuiet = 0, time.Time{}
 		return false, nil, nil
 	}
-	if len(notUpdated) > 0 && l.updChecks < 2 {
-		l.updChecks++
-		return false, nil, nil
+	if len(notUpdated) > 0 {
+		if l.updQuiet.IsZero() {
+			l.updQuiet = now
+		}
+		if l.updChecks < 2 || now.Sub(l.updQuiet) < updateQuiet {
+			l.updChecks++
+			return false, nil, nil
+		}
 	}
 	sort.Strings(updated)
 	sort.Strings(notUpdated)
@@ -190,6 +218,8 @@ type Event struct {
 	// Customer is the group the instance, or the customer account, was in
 	// when this happened. A customer sees only lines that say it is theirs.
 	Customer string `json:"customer,omitempty"`
+	// keepCustomer: Customer is given, not read from where the home is now.
+	keepCustomer bool
 }
 
 // The activity log keeps sorts of events apart, so that one cannot push out
@@ -198,7 +228,9 @@ type Event struct {
 // share, so that whoever repeats an action pushes out only their own. Security
 // matters have such shares of their own, which routine actions do not touch.
 // What happens by itself is shared out by instance, so that one which keeps
-// failing does not push out the others' lines.
+// failing does not push out the others' lines. Before that, the lines that are
+// shared by everyone are shared out by customer: one with many homes or people
+// does not push out what there is of another. See also securitylog.go.
 const (
 	keepUnauth   = 100
 	keepAudit    = 2000 // per person: of routine actions, and of security matters
@@ -242,22 +274,38 @@ func (e Event) share() string {
 
 // trimEvents removes an old event of the sort that was just added to, when
 // there are too many of it: of what happened by itself the oldest of the
-// instance that has the most. In the audit trail it is one of the person who
-// added it, or, when everyone together has too many, of whoever has the most.
+// customer, and there of the instance, that has the most. In the audit trail it
+// is one of the person who added it, or, when everyone together has too many,
+// of whoever has the most among the customer with the most lines.
 func trimEvents(list []Event) []Event {
 	last := list[len(list)-1]
 	kind := last.sort()
-	total, most := 0, 0
-	per := map[string]int{} // of each share
+	type part struct{ customer, share string }
+	total := 0
+	per := map[string]int{}       // of each share
+	customers := map[string]int{} // of each customer
+	parts := map[part]int{}       // of each share for each customer
 	for _, e := range list {
 		if e.sort() != kind {
 			continue
 		}
 		total++
 		per[e.share()]++
-		most = max(most, per[e.share()])
+		customers[e.Customer]++
+		parts[part{e.Customer, e.share()}]++
 	}
-	largest := func(e Event) bool { return e.sort() == kind && per[e.share()] == most }
+	most, mostThere := 0, 0
+	for _, n := range customers {
+		most = max(most, n)
+	}
+	for p, n := range parts {
+		if customers[p.customer] == most {
+			mostThere = max(mostThere, n)
+		}
+	}
+	largest := func(e Event) bool {
+		return e.sort() == kind && customers[e.Customer] == most && parts[part{e.Customer, e.share()}] == mostThere
+	}
 	var i int
 	switch {
 	case kind == sortUnauth && total > keepUnauth:
@@ -321,12 +369,18 @@ type Manager struct {
 	copies map[string][]Copy // backup copies per instance, newest first
 	// reserved is the size of the copies that are being made of an instance.
 	reserved map[string]int64
-	budgets  map[string]*eventBudget // see takeEvent
+	// wiped counts how often the copies of an instance were deleted, so that a
+	// copy that was being made then is not kept after all. Guarded by mu.
+	wiped   map[string]int
+	budgets map[string]*eventBudget // see takeEvent
+	changes map[string]*eventBudget // per person, see takeChange
+	tries   map[string]*eventBudget // per person, see takeTry
 
 	eventsMu  sync.Mutex   // held while events.json is written; taken before mu
 	strangers pendingConns // connections to the control port not signed in yet
 	refusals  refusalLog   // which refused connectors were listed lately
-	// wrongCodes: whose wrong two-factor codes are in the audit trail already.
+	// wrongCodes: whose wrong two-factor codes, and other refusals that an
+	// account can repeat at will, are in the audit trail already.
 	wrongCodes refusalLog
 
 	sessions  *sessions
@@ -335,6 +389,10 @@ type Manager struct {
 	setupCode string        // printed in the log until the first account exists
 	dummyHash []byte        // compared against for unknown usernames
 	bcrypting chan struct{} // see bcryptTurn
+
+	// How often a home is read while it installs, and for how long one that
+	// HassFleet did not start is followed; see progress.go.
+	progressPoll, progressFull, followMax time.Duration
 }
 
 // New opens the data directory and prepares the manager.
@@ -350,7 +408,12 @@ func New(cfg Config) (*Manager, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
-	st, err := openStore(cfg.DataDir)
+	switch cfg.RequireHTTPS {
+	case "", "true", "false":
+	default:
+		return nil, fmt.Errorf("HASSFLEET_REQUIRE_HTTPS is true or false, not %q", cfg.RequireHTTPS)
+	}
+	st, err := openStoreKey(cfg.DataDir, cfg.SecretKeyFile)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +421,7 @@ func New(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{cfg: cfg, proxies: proxies, proxyProtocol: proxyProtocol, store: st, live: map[string]*live{}, reserved: map[string]int64{}, budgets: map[string]*eventBudget{}, sessions: newSessions(), started: time.Now(), bcrypting: bcryptSlots(),
+	m := &Manager{progressPoll: progressPoll, progressFull: progressFull, followMax: followMax, cfg: cfg, proxies: proxies, proxyProtocol: proxyProtocol, store: st, live: map[string]*live{}, reserved: map[string]int64{}, wiped: map[string]int{}, budgets: map[string]*eventBudget{}, changes: map[string]*eventBudget{}, tries: map[string]*eventBudget{}, sessions: newSessions(), started: time.Now(), bcrypting: bcryptSlots(),
 		history: openHistory(filepath.Join(cfg.DataDir, fileHistory))}
 	m.opener = m.newOpener()
 	m.identity.Store(&identity{cert, fp})
@@ -370,6 +433,7 @@ func New(cfg Config) (*Manager, error) {
 		log.Printf("expecting the PROXY protocol on the connector port from %v", proxyProtocol)
 	}
 	m.loadEvents()
+	m.startSecurityLog()
 	m.loadCopies()
 	m.dummyHash, _ = bcrypt.GenerateFromPassword([]byte(randomToken(16)), bcryptCost)
 	noUsers := false
@@ -377,6 +441,12 @@ func New(cfg Config) (*Manager, error) {
 	if noUsers {
 		m.setupCode = randomCode(3)
 		log.Printf("First-run setup code: %s (enter it on the welcome screen; a new code is made at every start until setup is done)", m.setupCode)
+	}
+	// Set up before this was refused: say so instead of going quiet.
+	blocked := false
+	st.View(func(d *Data) { blocked = d.haBlocked() })
+	if blocked {
+		m.addEvent(Event{Level: "warning", Kind: kindSecurity, Text: "Notifications through Home Assistant are not sent: " + errCustomerTarget.Error()})
 	}
 	return m, nil
 }
@@ -407,7 +477,10 @@ func (m *Manager) addEvent(e Event) {
 	m.store.View(func(d *Data) {
 		if e.InstID != "" {
 			if in := d.instance(e.InstID); in != nil {
-				e.Instance, e.Customer = in.Name, in.Group
+				e.Instance = in.Name
+				if !e.keepCustomer {
+					e.Customer = in.Group
+				}
 			}
 		} else if e.Instance == "" {
 			e.Customer, _ = d.userByID(e.UserID).customerGrant()
@@ -435,7 +508,7 @@ func (m *Manager) addEvent(e Event) {
 	}
 	m.events = trimEvents(append(m.events, e))
 	m.mu.Unlock()
-	m.saveEvents()
+	m.saveEvents(e)
 	log.Printf("[%s] %s %s", level, instance, text)
 	m.queueNotify(e)
 }
@@ -497,11 +570,13 @@ func (m *Manager) takeEvent(e Event) (ok, tell bool) {
 // writeEvents writes events.json; a variable so tests can slow it down.
 var writeEvents = writeFile
 
-// saveEvents writes the activity log. One at a time, each with what is
-// there by then, so an older list never replaces a newer one.
-func (m *Manager) saveEvents() {
+// saveEvents writes the activity log, and added into the security log. One at
+// a time, each with what is there by then, so an older list never replaces a
+// newer one.
+func (m *Manager) saveEvents(added ...Event) {
 	m.eventsMu.Lock()
 	defer m.eventsMu.Unlock()
+	m.writeSecurityLog(added...)
 	m.mu.Lock()
 	raw, _ := json.Marshal(m.events)
 	m.mu.Unlock()
@@ -639,16 +714,29 @@ func (m *Manager) handleConnector(raw net.Conn, settled func()) {
 	}
 	_ = raw.SetDeadline(time.Time{})
 
+	source := sourceOf(hostOfAddr(remote))
 	m.mu.Lock()
 	l := m.getLive(hello.InstanceID)
 	old := l.sess
+	// A token in use from one address while the connector at another is still
+	// connected may have been copied.
+	second := ""
+	if old != nil && hello.Code == "" && l.lastSource != "" && l.lastSource != source && time.Since(l.secondTold) >= time.Hour {
+		second, l.secondTold = l.lastSource, time.Now()
+	}
+	l.lastSource = source
 	l.sess, l.since, l.remote = sess, time.Now().UTC(), remote
 	l.connectorVersion, l.hostname, l.backupCopies, l.opening = oneLine(hello.Version, 50), oneLine(hello.Hostname, 255), hello.BackupCopies, hello.Opening
+	l.denied = knownDenied(hello.Denied)
 	m.mu.Unlock()
 	if old != nil {
 		old.Close()
 	}
 	m.addEvent(Event{Level: "info", Instance: name, InstID: hello.InstanceID, Text: "Connector connected from " + remote})
+	if second != "" {
+		m.addEvent(Event{Level: "warning", Instance: name, InstID: hello.InstanceID, Kind: kindSecurity,
+			Text: "Its connection token was used from a second address, " + source + ", while connected from " + second + ". If that was not you, revoke its connection key"})
+	}
 	go m.refresh(hello.InstanceID)
 
 	<-sess.CloseChan()
@@ -770,7 +858,11 @@ func (m *Manager) directClient(in Instance) (*ha.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ha.NewDirect(in.URL, tok)
+	c, err := ha.NewDirect(in.URL, tok)
+	if err == nil && in.Guard && !m.cfg.AllowLocalDirect {
+		c.Guard()
+	}
+	return c, err
 }
 
 // ---- polling ------------------------------------------------------------
@@ -823,9 +915,14 @@ func (m *Manager) refresh(id string) {
 		}
 	}
 	cleanStatus(st)
-	backupDays := 7
-	m.store.View(func(d *Data) { backupDays = d.BackupDays })
-	now := time.Now().In(m.zone())
+	backupDays, group := 7, in.Group
+	m.store.View(func(d *Data) {
+		if p := d.instance(id); p != nil {
+			group = p.Group // it may have been moved meanwhile
+		}
+		backupDays = d.backupDaysFor(group)
+	})
+	now := time.Now().In(m.zoneOf(group))
 	if err == nil && st != nil && !st.NotRunning {
 		m.history.addStatus(id, now, st)
 	}
@@ -885,7 +982,7 @@ func (m *Manager) refresh(id string) {
 		l.status, l.lastOK, l.lastError = st, time.Now().UTC(), ""
 		m.autoCopy(in, l)
 		if done, ok, failed := l.updateProgress(st, time.Now()); done {
-			l.updating, l.updFrom, l.updChecks = time.Time{}, nil, 0
+			l.finishUpdate(ok, failed)
 			if len(ok) > 0 {
 				m.history.addUpdates(id, now, len(ok))
 				events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "Updated: " + strings.Join(ok, ", "), Kind: kindUpdateDone})
@@ -893,6 +990,16 @@ func (m *Manager) refresh(id string) {
 			if len(failed) > 0 {
 				events = append(events, Event{Level: "warning", Instance: in.Name, InstID: id, Text: "Not updated: " + strings.Join(failed, ", ") + ". Check the home's logs.", Kind: kindUpdateDone})
 			}
+		}
+	}
+	if err == nil && st != nil && !st.NotRunning {
+		busy := anyInProgress(l.status)
+		if !busy {
+			l.followedOut = false
+		} else if !l.following && !l.followedOut {
+			// Also for updates that were started in Home Assistant itself.
+			l.following = true
+			go m.follow(id)
 		}
 	}
 	autoCheck := false
@@ -912,6 +1019,8 @@ func (m *Manager) refresh(id string) {
 // Call with m.mu held.
 func canInstall(in Instance, l *live) string {
 	switch {
+	case l.denies(proto.DeniedInstall):
+		return ownerDenies(in, "installing updates")
 	case !l.restartAt.IsZero() || l.restartQueued:
 		return in.Name + " is restarting"
 	case l.notRunning:
@@ -923,6 +1032,24 @@ func canInstall(in Instance, l *live) string {
 		return in.Name + " is already updating"
 	}
 	return ""
+}
+
+// knownDenied keeps what a connector may say its owner switched off.
+func knownDenied(list []string) []string {
+	var out []string
+	for _, d := range []string{proto.DeniedRestart, proto.DeniedInstall, proto.DeniedNotify, proto.DeniedBackup} {
+		if slices.Contains(list, d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (l *live) denies(what string) bool { return slices.Contains(l.denied, what) }
+
+// ownerDenies is the refusal of what the owner of in switched off.
+func ownerDenies(in Instance, what string) string {
+	return in.Name + " does not allow " + what + " from HassFleet: its owner switched that off in the connector"
 }
 
 // listedUpdates returns the updates asked for, each once. It refuses one that
@@ -956,7 +1083,7 @@ func (l *live) backingUp() bool {
 	return !l.backupAt.IsZero() || l.backupQueued || !l.notRunning && l.status != nil && l.status.Backup.Busy
 }
 
-// install starts updates on an instance and refreshes a few times after.
+// install starts updates on an instance and follows them, see progress.go.
 func (m *Manager) install(id string, entityIDs []string, backup bool, by ...string) error {
 	var in Instance
 	var found bool
@@ -976,6 +1103,8 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	var err error
 	if why := canInstall(in, l); why != "" {
 		err = errors.New(why)
+	} else if backup && l.denies(proto.DeniedBackup) {
+		err = errors.New(ownerDenies(in, "making a backup") + ". Switch Back up first off to install without one")
 	} else if entityIDs, err = listedUpdates(in, l, entityIDs); err == nil {
 		l.installing++ // so no restart, backup or other update starts while this is asked
 	}
@@ -1003,6 +1132,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	}
 	m.mu.Lock()
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}
+	l.updQuiet, l.outcome, l.followedOut = time.Time{}, nil, false
 	for _, eid := range entityIDs {
 		from := ha.Update{EntityID: eid, Title: eid}
 		if l.status != nil {
@@ -1013,6 +1143,10 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 			}
 		}
 		l.updFrom[eid] = from
+	}
+	if !l.following {
+		l.following = true
+		go m.follow(id)
 	}
 	m.mu.Unlock()
 	what := "update"
@@ -1028,28 +1162,6 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 		e.User, e.UserID, e.IP = by[0], by[1], by[2]
 	}
 	m.addEvent(e)
-	started := l.updating
-	go func() {
-		running := func() bool {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			return m.getLive(id).updating.Equal(started)
-		}
-		for _, d := range []time.Duration{20, 20, 20, 30, 30, 60, 60, 120, 180, 300, 600} {
-			time.Sleep(d * time.Second)
-			if !running() {
-				return
-			}
-			m.refresh(id)
-		}
-		if running() {
-			m.mu.Lock()
-			l := m.getLive(id)
-			l.updating, l.updFrom, l.updChecks = time.Time{}, nil, 0
-			m.mu.Unlock()
-			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: id, Text: "No word on the update after 24 minutes; check the home", Kind: kindUpdateDone})
-		}
-	}()
 	return nil
 }
 

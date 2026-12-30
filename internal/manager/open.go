@@ -14,6 +14,7 @@ package manager
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"golang.org/x/net/publicsuffix"
 
 	"github.com/TheTractorHacker/HassFleet/internal/proto"
 )
@@ -107,6 +109,12 @@ func (m *Manager) newOpener() *opener {
 			// Its "cookies" would clear the whole domain: HassFleet's cookies
 			// and those of every other instance too.
 			resp.Header.Del("Clear-Site-Data")
+			// Its pages get memory of their own, apart from those of the other
+			// instances below the same domain.
+			resp.Header.Set("Origin-Agent-Cluster", "?1")
+			if req := resp.Request.Context().Value(openKey).(*openRequest); req.tidy != "" {
+				expireParentCookies(resp.Header, resp.Request, req.tidy, req.secure)
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -135,6 +143,10 @@ const openKey ctxKey = 2
 type openRequest struct {
 	s    *openSession
 	sent atomic.Bool // it went out to the connector
+	// tidy is the domain to forget cookies of, "" when that is off; secure
+	// tells whether the browser came over HTTPS.
+	tidy   string
+	secure bool
 }
 
 // openCustomerKey marks a request of a customer's own person.
@@ -257,6 +269,48 @@ func cleanSetCookie(h http.Header) {
 	}
 }
 
+// maxExpired bounds what expireParentCookies adds to one answer: a proxy in
+// front of HassFleet takes only so many headers.
+const maxExpired = 24
+
+// expireParentCookies tells the browser to forget cookies that are for the
+// whole domain the instances are below, of the names it just sent. An
+// instance's answers cannot set such a cookie (see cleanSetCookie), but its
+// pages can, and the browser then sends it to every other instance. Only
+// cookies for exactly that domain are named, so an instance's own stay.
+func expireParentCookies(h http.Header, r *http.Request, parent string, secure bool) {
+	// A cookie is only forgotten when named with the path it was set for.
+	paths := []string{"/"}
+	p := r.URL.EscapedPath()
+	for i := 1; i < len(p) && len(paths) < 6; i++ {
+		if p[i] == '/' && !strings.ContainsAny(p[:i], ";,") {
+			paths = append(paths, p[:i], p[:i+1])
+		}
+	}
+	if len(p) > 1 && !strings.HasSuffix(p, "/") && !strings.ContainsAny(p, ";,") {
+		paths = append(paths, p)
+	}
+	seen, added := map[string]bool{}, 0
+	for _, c := range r.Cookies() {
+		// A __Host- cookie cannot be for a domain.
+		if seen[c.Name] || ownCookie(c.Name) || strings.HasPrefix(c.Name, "__Host-") || len(c.Name) > 100 {
+			continue
+		}
+		seen[c.Name] = true
+		for _, path := range paths {
+			if added == maxExpired {
+				return
+			}
+			line := c.Name + "=; Domain=" + parent + "; Path=" + path + "; Max-Age=0"
+			if secure {
+				line += "; Secure"
+			}
+			h.Add("Set-Cookie", line)
+			added++
+		}
+	}
+}
+
 func hashKey(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
@@ -282,6 +336,50 @@ func isLocalName(host string) bool {
 	return host == "localhost" || strings.HasSuffix(host, ".localhost")
 }
 
+// sameSite tells whether pages below domain would be of the same site as a
+// page at host, to a browser: they share the last part that someone could
+// register, by the Public Suffix List. Such pages can set cookies for host and
+// get the cookies that are only kept from other sites. An IP address shares
+// its site with no name.
+func sameSite(domain, host string) bool {
+	domain, host = hostOnly(domain), hostOnly(host)
+	if domain == "" || host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	// A home's own address, one label below the domain.
+	a, err := publicsuffix.EffectiveTLDPlusOne("x." + domain)
+	b, err2 := publicsuffix.EffectiveTLDPlusOne(host)
+	return err == nil && err2 == nil && a == b
+}
+
+// dashboardSharing is a name of the dashboard that shares its site with pages
+// below domain, or "". The names are the one this request came to, the web
+// address connectors dial, and the ones set for single sign-on and e-mails.
+func dashboardSharing(d *Data, domain, host string) string {
+	names := []string{host}
+	urls := []string{}
+	if _, web := strings.CutPrefix(d.PublicAddress, "https://"); web {
+		urls = append(urls, d.PublicAddress)
+	}
+	if d.SSO != nil {
+		urls = append(urls, d.SSO.BaseURL)
+	}
+	if n := d.Notify; n != nil && n.Weekly != nil {
+		urls = append(urls, n.Weekly.URL)
+	}
+	for _, s := range urls {
+		if u, err := url.Parse(s); err == nil {
+			names = append(names, u.Host)
+		}
+	}
+	for _, name := range names {
+		if sameSite(domain, name) {
+			return hostOnly(name)
+		}
+	}
+	return ""
+}
+
 // cleanDomain checks the domain below which instances get their name. The
 // dashboard itself, at dashboard, may not be in it.
 func cleanDomain(s, dashboard string) (string, error) {
@@ -300,14 +398,14 @@ func cleanDomain(s, dashboard string) (string, error) {
 	labels := strings.Split(host, ".")
 	for _, l := range labels {
 		if !labelPattern.MatchString(l) {
-			return "", errors.New("that is not a domain name; use something like ha.example.com")
+			return "", errors.New("that is not a domain name; use something like example-homes.net")
 		}
 	}
 	if len(labels) < 2 || len(host) > 180 || net.ParseIP(host) != nil {
-		return "", errors.New("use a domain name of your own, like ha.example.com")
+		return "", errors.New("use a domain name of your own, like example-homes.net")
 	}
 	if d := hostOnly(dashboard); d == host || strings.HasSuffix(d, "."+host) {
-		return "", fmt.Errorf("HassFleet itself is at %s, so it cannot give out names below %s. Use a name of its own, for example ha.%s", d, host, host)
+		return "", fmt.Errorf("HassFleet itself is at %s, so it cannot give out names below %s. Use a separate domain, used for nothing else", d, host)
 	}
 	if port == "" {
 		return host, nil
@@ -316,6 +414,19 @@ func cleanDomain(s, dashboard string) (string, error) {
 		return "", errors.New("the port is not valid")
 	}
 	return net.JoinHostPort(host, port), nil
+}
+
+// randomLabel is four characters for a host name that cannot be taken for a
+// number after it.
+func randomLabel() string {
+	const letters, all = "abcdefghjkmnpqrstuvwxyz", "abcdefghjkmnpqrstuvwxyz23456789"
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	out := []byte{letters[int(b[0])%len(letters)]}
+	for _, x := range b[1:] {
+		out = append(out, all[int(x)%len(all)])
+	}
+	return string(out)
 }
 
 // openName picks the first part of an instance's address from its name. The
@@ -339,6 +450,16 @@ func openName(d *Data, in *Instance) string {
 			}
 		}
 		return false
+	}
+	// A number after the name of a customer's home would tell that someone
+	// else has, or had, a home of that name. Theirs always get letters of
+	// their own.
+	if in.Group != "" {
+		for {
+			if name := base + "-" + randomLabel(); !taken(name) {
+				return name
+			}
+		}
 	}
 	name := base
 	for i := 2; taken(name); i++ {
@@ -539,7 +660,12 @@ func (m *Manager) serveOpen(w http.ResponseWriter, r *http.Request, name string)
 		s.seen = time.Now()
 		o.mu.Unlock()
 	}()
-	req := &openRequest{s: s}
+	req := &openRequest{s: s, secure: secureRequest(r)}
+	m.store.View(func(d *Data) {
+		if d.OpenTidyCookies {
+			req.tidy = hostOnly(d.OpenDomain)
+		}
+	})
 	base := context.WithValue(r.Context(), openKey, req)
 	base = httptrace.WithClientTrace(base, &httptrace.ClientTrace{WroteHeaders: func() { req.sent.Store(true) }})
 	m.store.View(func(d *Data) {
@@ -833,7 +959,7 @@ func (m *Manager) apiOpenSwitch(w http.ResponseWriter, r *http.Request) {
 				return errors.New("this only works for homes with a connector")
 			}
 			if d.OpenDomain == "" {
-				return errors.New("an admin must first set the domain under Settings › Connectors")
+				return errors.New("an admin must first set the domain under Settings › Remote access")
 			}
 			if p.OpenName == "" {
 				p.OpenName = openName(d, p)
@@ -877,6 +1003,9 @@ func (m *Manager) apiOpenClose(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) apiOpenDomain(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Domain string `json:"domain"`
+		// Left out: stays as it is.
+		TidyCookies    *bool `json:"tidy_cookies"`
+		Password, Code string
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -887,11 +1016,39 @@ func (m *Manager) apiOpenDomain(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	changed := false
-	if err := m.store.Update(func(d *Data) error {
+	// A domain that is set anew may not share its site with the dashboard.
+	// One that is there already keeps working, with a warning (see
+	// apiGetSettings).
+	shared := ""
+	m.store.View(func(d *Data) {
+		if hostOnly(domain) != hostOnly(d.OpenDomain) {
+			shared = dashboardSharing(d, domain, r.Host)
+		}
+	})
+	if shared != "" {
+		writeErr(w, http.StatusBadRequest, "the dashboard is at "+shared+", which is the same site as names below "+hostOnly(domain)+
+			": a home's pages could then set cookies for it and for your other pages there. Use a separate domain, used for nothing else")
+		return
+	}
+	changed, tidied := false, ""
+	ok, err := m.updateConfirmed(w, r, req.Password, req.Code, func(d *Data, may bool) error {
+		if d.OpenDomain != domain && !may {
+			return errUnconfirmed
+		}
 		changed, d.OpenDomain = d.OpenDomain != domain, domain
+		tidied = ""
+		if v := req.TidyCookies; v != nil && *v != d.OpenTidyCookies {
+			d.OpenTidyCookies, tidied = *v, "off"
+			if *v {
+				tidied = "on"
+			}
+		}
 		return nil
-	}); err != nil {
+	})
+	if !ok {
+		return
+	}
+	if err != nil {
 		writeNotSaved(w, err)
 		return
 	}
@@ -902,6 +1059,9 @@ func (m *Manager) apiOpenDomain(w http.ResponseWriter, r *http.Request) {
 		} else {
 			m.audit(r, "info", nil, "Domain for opening Home Assistant set to "+domain)
 		}
+	}
+	if tidied != "" {
+		m.audit(r, "info", nil, "Domain for opening Home Assistant: removing cookies for the whole domain switched "+tidied)
 	}
 	out := map[string]string{"domain": domain}
 	if domain != "" {

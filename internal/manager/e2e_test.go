@@ -28,6 +28,7 @@ func newTestManager(t *testing.T) *Manager {
 func newTestManagerWith(t *testing.T, cfg Config) *Manager {
 	t.Helper()
 	cfg.DataDir, cfg.Version = t.TempDir(), "test"
+	cfg.AllowLocalDirect = true // the fake Home Assistants listen on loopback
 	m, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)

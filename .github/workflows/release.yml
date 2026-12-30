@@ -1,21 +1,49 @@
+# Push a tag like v0.1.0. The tag must be on a commit of main and match the
+# version in both app config.yaml files, because Home Assistant pulls the
+# image tag that matches the app version.
+#
+# Actions and images are pinned to a commit or digest. Dependabot proposes new
+# ones for the "uses:" lines and the Dockerfile. It does not look at the
+# BuildKit and QEMU images named below: update those by hand.
 name: Release
 
-# Push a tag like v0.1.0. The tag must match the version in both app
-# config.yaml files, because Home Assistant pulls the image tag that matches
-# the app version.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
+  # The same checks as for main, before anything is published.
+  test:
+    uses: ./.github/workflows/ci.yml
+
   images:
+    needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # the history of main, for the check below
+          persist-credentials: false
+      - name: The tag is on main
+        run: |
+          git merge-base --is-ancestor HEAD origin/main || {
+            echo "$GITHUB_REF_NAME is not on main. Merge first, then tag the commit on main." >&2
+            exit 1
+          }
+      - name: Not released before
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "$GITHUB_REF_NAME is released already. Its images are not replaced: use a new version." >&2
+            exit 1
+          fi
       - name: Check versions
         id: v
         run: |
@@ -25,15 +53,23 @@ jobs:
             test "$got" = "$v" || (echo "$f has version $got, tag is $v" && exit 1)
           done
           echo "version=$v" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          # Runs privileged on this machine.
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          cache-image: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # BuildKit builds the images, and runs privileged too.
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          cache-binary: false
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Manager image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           target: manager
@@ -45,7 +81,7 @@ jobs:
             ghcr.io/thetractorhacker/hassfleet:latest
           labels: org.opencontainers.image.source=https://github.com/TheTractorHacker/HassFleet
       - name: Connector image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           target: connector

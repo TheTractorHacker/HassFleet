@@ -1,7 +1,10 @@
 # Builds both images from one Dockerfile:
 #   docker build --target manager   -t hassfleet .
 #   docker build --target connector -t hassfleet-connector .
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
+# The base images are pinned by digest; Dependabot proposes new ones. "apk
+# upgrade" adds the fixes Alpine has published since the image was made: build
+# with --no-cache to get the latest, or the cached layer is used again.
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
@@ -12,8 +15,8 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -buildvcs=false -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/hassfleet ./cmd/manager \
  && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -buildvcs=false -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/hassfleet-connector ./cmd/connector
 
-FROM alpine:3.22 AS base
-RUN apk add --no-cache ca-certificates tzdata
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS base
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata
 
 # Home Assistant reads the io.hass labels of an app image. It names the
 # architectures its own way, hence one small stage for each. Other

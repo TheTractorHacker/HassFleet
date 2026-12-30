@@ -157,6 +157,7 @@ func TestUsersGroupsAndRights(t *testing.T) {
 	}
 
 	// Manage on Customers: may add there, rename there, but not move groups.
+	unlockSession(m, adm)
 	code, _, _ = call("PATCH", "/api/users/"+julia.ID, adm, map[string]any{"role": "user", "access": []Grant{
 		{Group: famID, Level: "update"}, {Group: custID, Level: "manage"},
 	}})

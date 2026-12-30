@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -255,6 +256,20 @@ func TestPasskeys(t *testing.T) {
 		t.Fatalf("download after confirming: %d", r.StatusCode)
 	}
 
+	// A counter that goes backwards can be tried over and over: the security
+	// log gets one line of it.
+	count := key.count
+	for range 3 {
+		key.count = 0
+		if r, _ := login(rp, origin, 0x05); r.StatusCode != 401 {
+			t.Fatalf("a counter that went backwards: %d", r.StatusCode)
+		}
+	}
+	key.count = count
+	if n := securityLines(m, "counter went backwards"); n != 1 {
+		t.Errorf("%d lines in the security log", n)
+	}
+
 	// Removing it needs the password and a fresh code.
 	var id string
 	m.store.View(func(d *Data) { id = d.userByID(u.ID).Passkeys[0].ID })
@@ -266,4 +281,39 @@ func TestPasskeys(t *testing.T) {
 			t.Fatal("passkey not removed")
 		}
 	})
+}
+
+// securityLines counts the lines of the security log that hold text.
+func securityLines(m *Manager, text string) int {
+	raw, _ := os.ReadFile(filepath.Join(m.cfg.DataDir, fileSecurityLog))
+	return strings.Count(string(raw), text)
+}
+
+func TestRefusedPasskeyConfirmationsAreLimited(t *testing.T) {
+	m := newTestManager(t)
+	h := m.Handler()
+	boss := addUser(t, m, "boss", "admin", true)
+	_ = m.store.Update(func(d *Data) error {
+		d.userByID(boss.ID).Passkeys = []Passkey{{ID: "cGs", RPID: "example.com", Credential: webauthn.Credential{ID: []byte("pk")}}}
+		return nil
+	})
+	cookie := cookieSecure + "=" + testSession(m, boss.ID, stateFull, "192.0.2.1")
+	call := func(path string) int {
+		return from(h, "192.0.2.1", "POST", "/api/security/confirm/passkey/"+path, "{}", "Cookie", cookie, "X-Forwarded-Proto", "https").Code
+	}
+	for i := range 3 * maxAttempts {
+		if code := call("begin"); code != 200 {
+			t.Fatalf("begin: %d", code)
+		}
+		want := 403
+		if i >= maxAttempts {
+			want = 429
+		}
+		if code := call("finish"); code != want {
+			t.Fatalf("try %d: %d, not %d", i+1, code, want)
+		}
+	}
+	if n := securityLines(m, "Passkey not accepted"); n != maxAttempts {
+		t.Errorf("%d lines in the security log", n)
+	}
 }

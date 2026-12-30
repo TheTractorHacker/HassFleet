@@ -136,7 +136,9 @@ func (m *Manager) makeSelfBackup() (*selfBackup, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range []string{fileKey, fileCert, fileCertK} {
+	// The key in use, which may not be in the data folder.
+	b.Files[fileKey] = bytes.Clone(*m.store.key.Load())
+	for _, name := range []string{fileCert, fileCertK} {
 		if b.Files[name], err = os.ReadFile(filepath.Join(m.cfg.DataDir, name)); err != nil {
 			return nil, err
 		}
@@ -267,6 +269,11 @@ func (m *Manager) restore(b *selfBackup) error {
 	if len(d.Users) == 0 {
 		return errors.New("this backup holds no account to log in with")
 	}
+	// The new machine may not have HTTPS yet.
+	d.RequireHTTPS = false
+	if m.cfg.SecretKeyFile != "" && !bytes.Equal(b.Files[fileKey], *m.store.key.Load()) {
+		return errors.New("this HassFleet takes its key from HASSFLEET_SECRET_KEY_FILE, and the backup has another one. Restore without that setting, then move secret.key from the data folder to that file")
+	}
 	cert, err := tls.X509KeyPair(b.Files[fileCert], b.Files[fileCertK])
 	if err != nil || len(cert.Certificate) == 0 {
 		return damaged
@@ -293,6 +300,9 @@ func (m *Manager) restore(b *selfBackup) error {
 	// that is not set up, and the restore can be done again.
 	err = m.store.replace(d, b.Files[fileKey], func() error {
 		for _, name := range []string{fileKey, fileCert, fileCertK, fileEvents, fileHistory} {
+			if name == fileKey && m.cfg.SecretKeyFile != "" {
+				continue // it stays where it is
+			}
 			if raw, ok := b.Files[name]; ok {
 				if err := writeFile(filepath.Join(m.cfg.DataDir, name), raw); err != nil {
 					return fmt.Errorf("HassFleet cannot write to its data folder: %s", plainPathErr(err))
@@ -312,6 +322,7 @@ func (m *Manager) restore(b *selfBackup) error {
 	m.mu.Lock()
 	m.events = events
 	m.mu.Unlock()
+	m.writeSecurityLog(events...) // m.eventsMu is held
 	m.history.load(b.Files[fileHistory])
 	return nil
 }

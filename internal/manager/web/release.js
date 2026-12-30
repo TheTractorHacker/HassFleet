@@ -2,6 +2,18 @@
 // a test checks that the current version has one.
 const RELEASES = [
   {
+    version: "0.17.0",
+    notes: [
+      "While updates install, a bar shows how far they are, restarts and backups move too, and each home says how it ended.",
+      "Update the connectors to 0.17.0 for percentages. Older connectors keep working.",
+      "A tidier look: a darker standard header, your logo without a white box, and a Branding page with the preview beside the settings.",
+      "Security fixes: strangers' wrong passwords no longer lock you out, more changes ask you to confirm it's you, and you can sign people out or disable their account.",
+      "Customers are kept further apart. Your team's notifications are no longer sent through a customer's home: check Settings, Notifications.",
+      "Restarting or backing up several homes now starts with nothing ticked, and a home's owner can switch actions off in the connector.",
+      "The changelog lists everything, and what to know before going back to 0.16.0.",
+    ],
+  },
+  {
     version: "0.16.0",
     notes: [
       "Your own brand: set a name, logo, colours and support contact under Settings, Branding. It applies to the dashboard, the sign-in page, e-mails and the browser tab.",

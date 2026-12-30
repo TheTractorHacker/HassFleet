@@ -14,7 +14,7 @@ package manager
 //     the password and a current code again; without a password, a new sign-in
 //     at the provider stands in for them. So does connecting or disconnecting
 //     single sign-on, and a new password disconnects it
-//   - TOTP codes can be used once; recovery codes are stored hashed
+//   - TOTP codes can be used once; recovery codes are stored hashed (recovery.go)
 //   - passkeys require user verification (PIN or biometrics) and are bound to
 //     the HTTPS origin (or localhost) they were made on
 
@@ -24,15 +24,14 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -61,9 +60,17 @@ const (
 	attemptWindow   = 15 * time.Minute
 	maxAttempts     = 10 // failed tries per address and per account
 	maxAttemptsBoth = 5  // of those for one account, from one address
-	maxUsername     = 40
-	maxHalfSignedIn = 10 // sessions per account that still miss a second factor
-	passkeyTimeout  = 5 * time.Minute
+	// What others guess must not keep someone out who has the password. Once
+	// an account had maxAttempts wrong passwords, an address still gets
+	// maxAttemptsNew of its own, up to maxAttemptsAll from all together.
+	maxAttemptsNew = 3
+	maxAttemptsAll = 100
+	// Addresses an account signed in from lately, which the last of these
+	// does not hold back.
+	maxKnownAddresses = 8
+	maxUsername       = 40
+	maxHalfSignedIn   = 10 // sessions per account that still miss a second factor
+	passkeyTimeout    = 5 * time.Minute
 
 	stateFull   = "full"   // signed in
 	stateMFA    = "mfa"    // password checked, second factor missing
@@ -83,20 +90,28 @@ type User struct {
 	Passkeys       []Passkey `json:"passkeys,omitempty"`
 	Created        time.Time `json:"created"`
 	Access         []Grant   `json:"access,omitempty"` // for roles "user" and "customer"
+	// LeftCustomer is the customer of a customer account whose groups at the
+	// sign-in provider no longer give one, so that removing that customer
+	// still removes the account.
+	LeftCustomer string `json:"left_customer,omitempty"`
 	// An account that is connected to an identity provider: who it is there.
 	// One that the provider manages has no password of its own.
 	SSOIssuer    string     `json:"sso_issuer,omitempty"`
 	SSOSubject   string     `json:"sso_subject,omitempty"`
 	ManagedBySSO bool       `json:"managed_by_sso,omitempty"`
 	LastLogin    *time.Time `json:"last_login,omitempty"`
+	// KnownSources are the addresses it signed in from lately, newest first,
+	// see signInAttempt.
+	KnownSources []string `json:"known_sources,omitempty"`
 }
 
-// signedIn records a completed sign-in.
-func (m *Manager) signedIn(userID string) {
+// signedIn records a completed sign-in from ip.
+func (m *Manager) signedIn(userID, ip string) {
 	now := time.Now().UTC()
 	_ = m.store.Update(func(d *Data) error {
 		if u := d.userByID(userID); u != nil {
 			u.LastLogin = &now
+			u.rememberSource(sourceOf(ip))
 		}
 		return nil
 	})
@@ -262,7 +277,7 @@ func (m *Manager) newSession(userID, state, ip string, still func(u *User) bool)
 func (m *Manager) newSessionIf(userID, state, ip string, still func(d *Data, u *User) bool) (token string, ok bool) {
 	m.store.View(func(d *Data) {
 		u := d.userByID(userID)
-		if u == nil || !still(d, u) {
+		if u == nil || u.disabled() || !still(d, u) {
 			return
 		}
 		token, ok = m.sessions.create(userID, state, ip), true
@@ -415,10 +430,17 @@ type limit struct {
 // used up. The try counts as failed from now on, so that tries made at the
 // same time cannot all get through; release takes it back when it was right.
 func (s *sessions) reserve(limits ...limit) (release func(), ok bool) {
+	return s.reserveBy(func() []limit { return limits })
+}
+
+// reserveBy is reserve with limits that depend on what was tried before: they
+// are asked for with s.mu held, so that nothing is tried in between.
+func (s *sessions) reserveBy(set func() []limit) (release func(), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
 	s.sweep(now)
+	limits := set()
 	for _, l := range limits {
 		if s.recent(l.key) >= l.max {
 			return nil, false
@@ -439,6 +461,13 @@ func (s *sessions) reserve(limits ...limit) (release func(), ok bool) {
 			}
 		}
 	}, true
+}
+
+// rememberSource notes that the account signed in from source. It is kept
+// with the account, so that a restart or update does not forget it.
+func (u *User) rememberSource(source string) {
+	list := append([]string{source}, slices.DeleteFunc(slices.Clone(u.KnownSources), func(x string) bool { return x == source })...)
+	u.KnownSources = list[:min(len(list), maxKnownAddresses)]
 }
 
 // sealPasskeyLogin makes the token that carries a challenge to the browser
@@ -511,10 +540,39 @@ func (m *Manager) tooManyAttempts(ip string) bool {
 	return m.sessions.locked(lockKeysIP(ip), maxAttempts)
 }
 
-// signInAttempt admits one try at signing in to an account: 10 per address
-// and per account in 15 minutes, and 5 for one account from one address, so
-// that a single address cannot use up all tries of an account.
-func (m *Manager) signInAttempt(ip, account string) (release func(), ok bool) {
+// signInAttempt admits one try at the password of an account: per address and
+// per account in 15 minutes, and a few for one account from one address, so
+// that a single address cannot use up the tries of an account. When others
+// used up those, an address that did not try much itself still gets some, and
+// one the account signed in from before is not held back by them.
+func (m *Manager) signInAttempt(ip, userID, name string) (release func(), ok bool) {
+	s := m.sessions
+	source, account := sourceOf(ip), accountKey(userID, name)
+	both := account + " from " + source
+	// Read first: the store is not asked with s.mu held.
+	known := false
+	m.store.View(func(d *Data) {
+		if u := d.userByID(userID); u != nil {
+			known = slices.Contains(u.KnownSources, source)
+		}
+	})
+	return s.reserveBy(func() []limit {
+		all := maxAttemptsAll
+		switch {
+		case known:
+			all = math.MaxInt
+		case s.recent(account) >= maxAttempts && s.recent(both) >= maxAttemptsNew:
+			all = 0
+		}
+		return []limit{{lockKeysIP(ip), maxAttempts}, {account, all}, {both, maxAttemptsBoth}}
+	})
+}
+
+// codeAttempt admits one try at the second factor. Only who knows the password
+// gets this far, so it is counted apart from the passwords, which anyone can
+// guess at, and strictly: a code is short.
+func (m *Manager) codeAttempt(ip, userID string) (release func(), ok bool) {
+	account := "code:" + userID
 	return m.sessions.reserve(limit{lockKeysIP(ip), maxAttempts}, limit{account, maxAttempts},
 		limit{account + " from " + sourceOf(ip), maxAttemptsBoth})
 }
@@ -633,7 +691,7 @@ func (m *Manager) guard(h http.HandlerFunc) http.HandlerFunc {
 		}
 		var ru reqUser
 		m.store.View(func(d *Data) {
-			if u := d.userByID(ss.userID); u != nil {
+			if u := d.userByID(ss.userID); u != nil && !u.disabled() {
 				ru = reqUser{ID: u.ID, Name: u.Username, Role: u.Role, Token: tok}
 			}
 		})
@@ -644,6 +702,10 @@ func (m *Manager) guard(h http.HandlerFunc) http.HandlerFunc {
 		}
 		if ru.Role == roleCustomer && !customerRoutes[r.Pattern] {
 			writeErr(w, http.StatusForbidden, errStaffOnly)
+			return
+		}
+		if changeRoutes[r.Pattern] && !m.takeChange(ru.ID) {
+			writeErr(w, http.StatusTooManyRequests, errTooManyChanges)
 			return
 		}
 		h(w, r.WithContext(context.WithValue(r.Context(), userKey, ru)))
@@ -688,7 +750,7 @@ func (m *Manager) audit(r *http.Request, level string, in *Instance, text string
 
 // auditKind marks account and access changes as security notifications.
 func auditKind(text string) string {
-	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "Single sign-on", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup", "Branding "} {
+	for _, p := range []string{"Password changed", "Passkey ", "New recovery codes", "Invite link made", "Rights of ", "Settings of customer ", "User ", "Sign-in reset link", "Single sign-on", "New connection key", "Notification settings", "Backup copies switched", "Opening through HassFleet", "Domain for opening", "Backup copy downloaded", "HassFleet's own backup", "Branding ", "Customer ", "Connector address ", "Invite link ", "Connection key revoked", "Limits changed", "Sessions of ", "Signed out everywhere", "Require HTTPS "} {
 		if strings.HasPrefix(text, p) {
 			return kindSecurity
 		}
@@ -783,39 +845,23 @@ func qrDataURI(text string) string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(c.PNG())
 }
 
-// ---- recovery codes -------------------------------------------------------------
-
-func newRecoveryCodes() (codes, hashes []string) {
-	for i := 0; i < 10; i++ {
-		c := strings.ToLower(randomCode(2)) // xxxx-xxxx, 40 bits
-		codes = append(codes, c)
-		hashes = append(hashes, hashRecovery(c))
-	}
-	return codes, hashes
-}
-
-func hashRecovery(c string) string {
-	sum := sha256.Sum256([]byte("hassfleet-recovery:" + normCode(c)))
-	return hex.EncodeToString(sum[:])
-}
-
-// useRecovery removes a matching code and reports whether one matched.
-func useRecovery(u *User, code string) bool {
-	h := hashRecovery(code)
-	for i, rh := range u.RecoveryHashes {
-		if subtle.ConstantTimeCompare([]byte(rh), []byte(h)) == 1 {
-			u.RecoveryHashes = append(u.RecoveryHashes[:i:i], u.RecoveryHashes[i+1:]...)
-			return true
-		}
-	}
-	return false
-}
-
 // ---- second factor checks ---------------------------------------------------------
 
 // checkSecondFactor verifies a TOTP or recovery code for user id and saves
 // the change (used step or spent recovery code).
 func (m *Manager) checkSecondFactor(userID, code string) (recovery bool, left int, ok bool) {
+	// Hashing a recovery code takes a while, so it is done before the data is
+	// locked for everyone.
+	match := ""
+	if strings.Contains(code, "-") || len(normCode(code)) == 8 {
+		var stored []string
+		m.store.View(func(d *Data) {
+			if u := d.userByID(userID); u != nil {
+				stored = slices.Clone(u.RecoveryHashes)
+			}
+		})
+		match = findRecovery(stored, code)
+	}
 	_ = m.store.UpdateKeep(func(d *Data) error {
 		u := d.userByID(userID)
 		if u == nil || u.TOTPSecret == "" {
@@ -829,11 +875,10 @@ func (m *Manager) checkSecondFactor(userID, code string) (recovery bool, left in
 			u.TOTPLastStep, ok = st, true
 			return nil
 		}
-		if strings.Contains(code, "-") || len(normCode(code)) == 8 {
-			if useRecovery(u, code) {
-				ok, recovery, left = true, true, len(u.RecoveryHashes)
-				return nil
-			}
+		// Still there: it may have been used meanwhile.
+		if spendRecovery(u, match) {
+			ok, recovery, left = true, true, len(u.RecoveryHashes)
+			return nil
 		}
 		return errors.New("wrong code")
 	})
@@ -941,10 +986,10 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	req.Username = strings.TrimSpace(req.Username)
 	var id, hash, name string
-	var hasTOTP bool
+	var hasTOTP, disabled bool
 	m.store.View(func(d *Data) {
 		if u := d.userByName(req.Username); u != nil {
-			id, hash, name, hasTOTP = u.ID, u.PasswordHash, u.Username, u.TOTPSecret != ""
+			id, hash, name, hasTOTP, disabled = u.ID, u.PasswordHash, u.Username, u.TOTPSecret != "", u.disabled()
 		}
 	})
 	// No account has a longer name; nothing is kept of what someone sends.
@@ -952,7 +997,7 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "wrong username or password")
 		return
 	}
-	release, ok := m.signInAttempt(ip, accountKey(id, req.Username))
+	release, ok := m.signInAttempt(ip, id, req.Username)
 	if !ok {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
@@ -963,15 +1008,15 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errBusy)
 		return
 	}
-	// Same work when there is no such account, so timing does not reveal
-	// usernames.
+	// Same work when there is no such account, or it is disabled, so timing
+	// does not reveal usernames.
 	check := []byte(hash)
-	if hash == "" {
+	if hash == "" || disabled {
 		check = m.dummyHash
 	}
 	wrong := bcrypt.CompareHashAndPassword(check, []byte(req.Password)) != nil
 	done()
-	if hash == "" || wrong {
+	if hash == "" || disabled || wrong {
 		m.addEvent(Event{Level: "warning", Text: fmt.Sprintf("Failed login for %q", trimTo(req.Username, 40)), IP: ip, Kind: kindSecurity, Unauth: true})
 		writeErr(w, http.StatusUnauthorized, "wrong username or password")
 		return
@@ -1014,7 +1059,7 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 			name = u.Username
 		}
 	})
-	release, ok := m.signInAttempt(ip, accountKey(ss.userID, name))
+	release, ok := m.codeAttempt(ip, ss.userID)
 	if !ok {
 		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
 		return
@@ -1046,7 +1091,7 @@ func (m *Manager) apiLoginMFA(w http.ResponseWriter, r *http.Request) {
 	}
 	m.replaceSession(tok, next, ss.userID)
 	setSessionCookie(w, r, next)
-	m.signedIn(ss.userID)
+	m.signedIn(ss.userID, ip)
 	text := "Logged in"
 	if recovery {
 		text = fmt.Sprintf("Logged in with a recovery code (%d left)", left)
@@ -1202,7 +1247,7 @@ func (m *Manager) apiTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		m.addEvent(Event{Level: "info", Text: "Authenticator app replaced", User: name, UserID: ss.userID, IP: clientIP(r), Kind: kindSecurity})
 	} else {
 		m.replaceSession(tok, newTok, ss.userID)
-		m.signedIn(ss.userID)
+		m.signedIn(ss.userID, clientIP(r))
 		m.addEvent(Event{Level: "info", Text: "Two-factor sign-in set up", User: name, UserID: ss.userID, IP: clientIP(r)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
@@ -1561,7 +1606,11 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if cred.Authenticator.CloneWarning {
-		m.addEvent(Event{Level: "error", Text: "Passkey refused: its counter went backwards (possible copy)", User: name, UserID: userID, IP: ip, Kind: kindSecurity})
+		m.sessions.fail(lockKeysIP(ip))
+		// Whoever holds the passkey can repeat this: as with wrong codes, one
+		// per account and hour goes to the security log.
+		repeated := !m.wrongCodes.list("passkey:"+userID, time.Now())
+		m.addEvent(Event{Level: "error", Text: "Passkey refused: its counter went backwards (possible copy)", User: name, UserID: userID, IP: ip, Kind: kindSecurity, Unauth: repeated})
 		writeErr(w, http.StatusUnauthorized, "the passkey was not accepted")
 		return
 	}
@@ -1590,7 +1639,7 @@ func (m *Manager) apiPasskeyLoginFinish(w http.ResponseWriter, r *http.Request) 
 		m.replaceSession(old, next, userID)
 	}
 	setSessionCookie(w, r, next)
-	m.signedIn(userID)
+	m.signedIn(userID, ip)
 	m.addEvent(Event{Level: "info", Text: "Logged in with a passkey", User: name, UserID: userID, IP: ip})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

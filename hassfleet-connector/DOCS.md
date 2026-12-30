@@ -41,6 +41,18 @@ It cannot control devices, change configuration, call other services or open
 a shell. The connection goes out from this instance to HassFleet over TLS, and
 the connector checks the manager's certificate against the key you pasted.
 
+## The permissions the app asks for
+
+- **Home Assistant API:** to read and act on the list above. The app gets
+  administrator access to Home Assistant for this.
+- **Supervisor API with the `homeassistant` role:** for the processor and
+  memory use of Home Assistant. The Supervisor gives these only to that role
+  or a higher one. The role would also allow changing, updating, stopping and
+  rebuilding Home Assistant through the Supervisor; the connector asks the
+  Supervisor for information only and calls none of those. Everything else it
+  asks the Supervisor (versions, machine, host name, network addresses) needs
+  no special role.
+
 ## Allow opening from HassFleet
 
 People who may manage this instance in HassFleet can then open this Home

@@ -226,6 +226,16 @@ updates and repairs. Choose **Next** (during first-run setup) or **Finish**.
 
 With an `http://` address the token travels unencrypted over the network.
 
+HassFleet does not accept an address that only leads to the HassFleet computer
+itself or to a link-local address (`127.0.0.1`, `localhost`, `169.254.x.x` and
+the like, also through a DNS name). Addresses on your network, such as
+`192.168.x.x`, `10.x.x.x` or `homeassistant.local`, work as before. If Home
+Assistant runs on the same computer and you can only reach it that way, set
+`HASSFLEET_ALLOW_LOCAL_DIRECT=true` on the manager, or enter its address on
+your network instead. Connections that were saved before keep working; the rule
+applies when an address is entered or changed. People who are not admins can
+try 10 addresses in a row, and then one every 10 seconds.
+
 To change the address or token later, open the instance's ⋮ menu and choose
 **Address and token**. You need to paste a token even when only the address
 changes.
@@ -280,7 +290,7 @@ instances now, and change between light and dark.
 ![The menu behind the three dots of one instance](images/instance-menu.png)
 
 HassFleet checks instances every two minutes unless you change that under
-**Settings › Connectors**. **Check now** asks Home
+**Settings › General**. **Check now** asks Home
 Assistant to look for new versions; they can take a minute to appear. On a
 phone, **Check now** on an instance's own page is in its ⋮ menu.
 
@@ -303,6 +313,34 @@ image on that machine, not from HassFleet.
 
 The result appears in **Activity**. If HassFleet hears nothing for 24 minutes,
 it says so; check the instance.
+
+With homes of more than one customer, **Overview**, **Updates**, **Repairs**
+and **Activity** have a list to show one customer at a time. The choice stays
+while you move between these pages, until you sign out or reload.
+
+### What a home's owner can switch off
+
+In the connector's own configuration the owner of a home can switch off single
+actions. All are allowed unless switched off, and HassFleet cannot switch them
+on again. It greys out or hides what is off and says so.
+
+| App option | Docker connector | When off |
+|---|---|---|
+| **Allow restart and reboot** | `HASSFLEET_ALLOW_RESTART: "false"` | No restart, safe mode or reboot |
+| **Allow installing updates** | `HASSFLEET_ALLOW_UPDATES: "false"` | No installing or skipping of updates |
+| **Allow notifications** | `HASSFLEET_ALLOW_NOTIFY: "false"` | No messages through its notify services |
+| **Allow making backups** | `HASSFLEET_ALLOW_BACKUP: "false"` | No **Back up now**, and no backup before an update |
+
+This needs the connector of this version. A direct connection has no connector,
+so there is nothing to switch off there.
+
+### Links that a home reports
+
+The addresses of a home's Home Assistant, of its devices and of release notes
+come from the home itself. HassFleet shows where such a link leads. It asks
+first when the address is not one your team typed in, not on a local network
+and not at Home Assistant Cloud, and when something about it is unusual. What
+you agree to is remembered in that browser.
 
 ### Other information
 
@@ -334,9 +372,12 @@ still not running**. A very slow start, such as a long database upgrade, can
 cause that. Connector instances need the connector from the same build.
 
 To restart several, use the restart button at the top of **Fleet** and choose
-the kind. **Every instance that can restart is already ticked**, so untick the
-ones you want to leave alone. Then choose the button at the bottom, for example
-**Restart 2 one by one**. If one does not come back, HassFleet stops there.
+the kind. **Nothing is ticked at first.** Search or choose a customer, tick the
+homes (**Tick all shown** ticks the ones listed), and choose **Next**. A second
+step names the customers and homes before anything happens. A ticked home that
+your search hides is left out. One pass takes at most 200 homes. If one does
+not come back, HassFleet stops there. **Back up now** for several homes works
+the same way.
 
 ![The choice between a normal restart and safe mode for several instances](images/restart.png)
 
@@ -418,11 +459,24 @@ that are there stay.
 
 ### Confirm it's you
 
-Downloading a copy, and removing an instance that has copies or trends, asks
-for your **Password** and a **Code from your authenticator app**, or a
-passkey. With an account that signs in only through single sign-on, sign in at
-the provider again and then do the step once more. It counts for 5 minutes, on
-that device only.
+HassFleet asks for your **Password** and a **Code from your authenticator
+app**, or a passkey, before you:
+
+- download a backup copy or export a customer's data, remove an instance that
+  has copies or trends, or delete these when moving it;
+- invite someone with **Manage**, with **All customers** or as admin, change another person's role or
+  rights, or remove or disable a person;
+- lower the number of copies to keep, for everyone or for one customer;
+- change a customer's sign-in group, level or alert addresses, or remove a
+  customer;
+- change the connector address (after setup), the domain for opening homes, or
+  where notifications go;
+- revoke a connection key, or switch **Require HTTPS** on or off.
+
+With an account that signs in only through single sign-on, sign in at the
+provider again and then do the step once more. A confirmation counts for 5
+minutes, on that device only. Making a reset link or an admin always asks for
+password and code.
 
 ![The Backups settings: number of copies, space used, free space and HassFleet's own backup](images/settings-backups.png)
 
@@ -468,9 +522,13 @@ give each connector a new key.
 | **Manage** | Also rename, replace the token, make connection keys, remove, keep, switch on and download backup copies, and open through HassFleet. Given on a whole customer, it also lets the person add instances to that customer |
 | **Admin** | Everything, including people, customers and settings |
 
+**View** includes Home Assistant's errors and logs. HassFleet hides what looks
+like a password, token or key in them, and in failure reasons, before anyone
+sees it. It goes by the shape of the text, so it cannot find every secret.
+
 People who are not admins can add at most 100 instances to one customer, 25 of
 them direct connections. An admin changes both under **Settings ›
-Connectors**. With 0 direct connections, only admins add them or change their
+General**. With 0 direct connections, only admins add them or change their
 address.
 
 Changing the URL of a direct connection also needs the right to add instances
@@ -481,6 +539,12 @@ Note that the invite window describes **Update** only as installing updates and
 checking. It also allows restarting and backing up.
 
 People see only the instances they have a level for.
+
+**All customers** is a level on every customer there is and will be, without
+making the person an admin. Homes without a customer are not part of it.
+
+The **same name** can be used for homes of different customers. Where homes are
+listed together, the customer is shown with a name that is used twice.
 
 The table and the steps above and below are about your own people (**admin**
 and **user** accounts). Your customers' people get **customer** accounts.
@@ -503,7 +567,27 @@ For each customer an admin can set:
 - **Alert e-mails**: these addresses get the offline, back online and backup
   alerts of this customer's instances, and nothing about other instances. It
   uses the mail server under [Notifications](#notifications), which must be
-  switched on.
+  switched on. You can leave out either kind.
+- **Rules for this customer**: the offline time, the backup warning, the number
+  of backup copies per home, the time zone (for the days in the history and the
+  dates in the weekly summary) and what your team is told of these homes. An
+  empty field does as for everyone. Sign-in and account alerts always follow
+  **Settings › Notifications**. The weekly summary is still sent at one moment,
+  in the time zone of the fleet.
+
+### Export or erase a customer
+
+On the customer's page, ⋮ › **Export data** downloads a ZIP file with its
+settings, people (without passwords or keys), homes, history, the activity as
+the customer reads it, and the list of backup copies; optionally the copies
+themselves. Only what is from the time the homes were theirs is in it. A home
+that has left the customer is listed under the name it had then.
+
+⋮ › **Remove customer** with **Also remove its homes, backup copies, history and
+activity** deletes these too, including what was kept from before of homes that
+are elsewhere by now. The security log (`security.log`), backups of HassFleet
+that you downloaded before and mails that were sent are not changed. Home
+Assistant itself and its own backups are not touched.
 
 ### Customer accounts
 
@@ -531,11 +615,19 @@ What they are told:
 
 **Moving an instance** to another customer, or out of one, ends a connection
 key that was not used yet, closes what people have open through HassFleet and
-removes the old customer's access at once. Rights you gave your own staff on
-the instance itself stay.
+removes the old customer's access at once. Rights given to your own staff on
+the instance itself are removed, also in open invite links.
+
+The activity, trends and backup copies from before stay with the old customer:
+your staff see them only with rights on that customer (admins always do). The
+move asks whether to keep or delete the trends and copies. HassFleet does not
+know of moves made before this update; after those, staff of the new customer
+can still see what is from before.
 
 **Removing a customer** also removes its customer accounts and open invite
-links. Its instances stay, without a customer.
+links. Its instances stay, without a customer, unless you choose to erase them
+(see above). One whose name a home without a customer already has gets the
+customer's name added.
 
 An older HassFleet reads a customer account as a user with rights on that one
 group, and then shows it more than described here.
@@ -555,6 +647,9 @@ group, and then shows it more than described here.
    code.
 4. Copy the link and send it to the person through a channel you trust.
    Anyone who has the link can use it. It works once, for 48 hours.
+
+The link closes after 5 tries with a username that is already taken; make a
+new one then.
 
 The link starts with the address you were using. A link with `10.1.0.8` only
 works on your local network.
@@ -583,7 +678,12 @@ instances.
 
 - **Rights** next to the name changes their level.
 - ⋮ › **Reset sign-in** makes a link to set a new password and authenticator.
-  Use it for a forgotten password or lost phone.
+  Use it for a forgotten password or lost phone. They are logged out as soon as
+  you make the link.
+- ⋮ › **Sign out their sessions** logs them out everywhere. They can sign in
+  again.
+- ⋮ › **Disable account** logs them out and keeps them out until you choose
+  **Enable account**. Their rights and sign-in details are kept.
 - ⋮ › **Remove** logs them out and deletes the account.
 - **Withdraw** under **Open invite links** cancels a link.
 
@@ -609,6 +709,20 @@ test**.
 5. Optional: tick **Send a summary every week** and pick **Day** and **Time**.
 6. Choose **Save**.
 
+The **Time zone** of the weekly summary and the **Address of HassFleet in
+e-mails** are fields under **Weekly summary**. Saving no longer changes them to
+those of the browser you happen to use.
+
+**Encryption: None** to a mail server on another computer is only accepted when
+you also tick **Send without encryption to this server anyway**, and never with
+a username. A server that was saved like that before keeps sending.
+
+**Your team's messages name the homes of all customers**, so the home they are
+sent through cannot belong to a customer. The weekly summary lists homes per
+customer and goes only to you. If the home chosen before an update belongs to a
+customer, nothing is sent through it, and you can still save the other settings
+until you choose another.
+
 If HassFleet itself is off, you get no messages. E-mail does not arrive while
 HassFleet cannot reach your mail server, and messages through Home Assistant do
 not arrive while it cannot reach that instance.
@@ -621,25 +735,36 @@ not arrive while it cannot reach that instance.
 |---|---|
 | **People** | Invitations, rights, customers |
 | **Notifications** | See above |
-| **Connectors** | Connector address, check interval, backup warning, opening Home Assistant |
+| **General** | Check interval, backup warning, how many homes staff can add |
+| **Connectors** | Connector address |
+| **Remote access** | Opening Home Assistant through HassFleet |
 | **Backups** | Backup copies and HassFleet's own backup |
 | **Branding** | Your own name, logo, colours, sign-in page and support contact |
 | **Appearance** | Light, dark or follow your system (saved in this browser) |
 | **Security** | Your own sign-in |
 | **About** | Version and release notes |
 
-Only admins see **People**, **Notifications**, **Connectors**, **Backups** and
-**Branding**.
+Only admins see **People**, **Notifications**, **General**, **Connectors**,
+**Remote access**, **Backups** and **Branding**. Each page has its own **Save**.
+
+### General
+
+- **Check every (seconds)**: 120 by default, from 30 to 3600.
+- **Warn when the last backup is older than (days)**: 7 by default.
+- **Homes staff can add per customer** and **Of those, direct connections**:
+  100 and 25 by default. Admins are not held to these.
 
 ### Connectors
-
-![The Connectors settings](images/settings-connectors.png)
 
 - **Domain or IP address for connectors**: used in **new** connection keys.
   Existing connectors keep the address they were given. If the old address
   stops working, give them a new key.
-- **Check every (seconds)**: 120 by default, from 30 to 3600.
-- **Warn when the last backup is older than (days)**: 7 by default.
+
+A home's ⋮ › **Revoke connection key** disconnects its connector and ends its
+token and any unused key. Make a new connection key to connect it again. Use it
+when a key or token may have been copied. **Activity** warns when one token is
+used from a second address while the first is still connected; a home whose
+internet address just changed can cause that too.
 
 ### Open Home Assistant through HassFleet
 
@@ -647,13 +772,17 @@ This lets people with **Manage**, and a customer's own people when you allow
 that, open an instance's own Home Assistant through HassFleet. It works only
 with a connector and needs:
 
-1. A domain such as `ha.example.com`, a DNS record for `*.ha.example.com`, and
+1. A **separate domain**, used for nothing else, such as `example-homes.net`,
+   a DNS record for `*.example-homes.net`, and
    a reverse proxy with a wildcard certificate that sends those names to the
    dashboard. The proxy must allow large and slow uploads for them; see
    [Reverse proxy and trusted proxies](#reverse-proxy-and-trusted-proxies).
    Enter the domain under **Domain for homes**, choose **Save**, then **Test**.
-   The dashboard itself needs a name outside that domain, for example
-   `hassfleet.example.com`.
+   The dashboard itself needs a name on another domain, for example
+   `hassfleet.example.com`. A name under the dashboard's own domain, such as
+   `ha.example.com` next to `hassfleet.example.com`, is refused: the pages of
+   a home could set cookies for the dashboard and your other sites there. A
+   domain that was set before keeps working, with a warning.
 2. The owner's permission in the connector: **Allow opening from HassFleet** in
    the app's **Configuration** tab, or `HASSFLEET_ALLOW_OPENING: "true"` for
    Docker.
@@ -662,6 +791,16 @@ with a connector and needs:
    open their homes**, and **Save**. They then open it from **My homes** and
    sign in with their Home Assistant login. Without this they read *You may not
    open this home.*
+
+All homes are below the same domain. Their pages cannot read each other, but a
+page can set a cookie for the whole domain, which the browser then sends to
+every home. Use a domain for this that nothing else uses (ideally listed on the
+[Public Suffix List](https://publicsuffix.org), which stops such cookies in the
+browser). **Remove cookies set for the whole domain** (**Settings ›
+Remote access**, off by default) makes HassFleet tell the browser to forget them;
+leave it off when a sign-in service in front of HassFleet keeps its cookie on
+that same domain. New addresses of a customer's homes end in four random
+characters.
 
 The card shows who has it open, and **Activity** says it was opened, once Home
 Assistant has had their first request. When the connector refuses to open it,
@@ -734,10 +873,32 @@ the file; a backup you make with that older one does not contain it.
 - **Change password** logs out your other sessions and disconnects
   [single sign-on](single-sign-on.md).
 - **Log out other sessions** appears when you are signed in more than once.
+  **Sign out everywhere** logs out this device too.
 - You are logged out after 30 minutes without activity, and after 12 hours at
   most.
-- After too many wrong passwords or codes, wait 15 minutes.
+- After too many wrong passwords or codes, wait 15 minutes. Others guessing at
+  your account do not keep you out: an address you signed in from before is not
+  held back by them, and a new one still gets 3 tries (100 from all addresses
+  together). A password reset makes HassFleet forget your earlier addresses.
 - **Activity** shows who did what and from which address.
+
+### Security log
+
+**Activity** keeps a limited number of lines. Sign-in problems and changes to
+accounts, rights, settings and keys are also added to `security.log` in the data
+folder. HassFleet never edits it; it starts a new file at 8 MB and keeps 20 of
+them. Admins get all of it with **Activity** › **Download security log**. It is
+not part of HassFleet's own backup, so copy the file elsewhere if you need it
+to outlive the machine.
+
+### Require HTTPS
+
+Off by default. Switch it on under **Settings › Security**, over `https://`.
+The dashboard then refuses plain HTTP, except on `localhost`; connectors are not
+affected. A reverse proxy must send `X-Forwarded-Proto: https`.
+
+`HASSFLEET_REQUIRE_HTTPS=true` or `false` sets it from the server instead. If
+you are locked out, set it to `false` and recreate the container.
 
 ### Passkeys (not tried)
 
@@ -750,6 +911,21 @@ address. Then choose **Add passkey** under **Settings › Security**.
 - Do not forward port 8080 to the internet without HTTPS in front of it.
   Without HTTPS, passwords travel unencrypted.
 - The data folder holds the keys and tokens. Protect it and any copy of it.
+
+### The encryption key outside the data folder
+
+Stored tokens and secrets are encrypted with `secret.key` in the data folder.
+To keep a copy of that folder from holding the key too, move the key and name
+its new place in `HASSFLEET_SECRET_KEY_FILE`, for example a Docker secret.
+
+1. Copy `secret.key` from the data folder to the new place. Keep a copy of it
+   somewhere safe: without it every token and authenticator is lost.
+2. Set `HASSFLEET_SECRET_KEY_FILE` to that file and recreate the container. It
+   does not start when the file is missing or holds another key.
+3. Remove `secret.key` from the data folder.
+
+HassFleet's own backup still holds the key, under the backup's password. Before
+going back to 0.16.0 or older, put `secret.key` back in the data folder.
 
 ## Reverse proxy and trusted proxies
 
@@ -772,11 +948,12 @@ not with a real internet connection.
    in the variable is wrong; use the one Activity shows.
 
 Without this setting, everyone shares one sign-in limit: one person's wrong
-passwords can lock the others out. List only the proxy, because a listed
+passwords can lock the others out. HassFleet tells admins on the Overview when
+requests arrive through a proxy that is not listed. List only the proxy, because a listed
 address can claim to be anyone.
 
 To [open Home Assistant through HassFleet](#open-home-assistant-through-hassfleet),
-the proxy also sends `*.ha.example.com` to port 8080, and for those names it
+the proxy also sends `*.example-homes.net` to port 8080, and for those names it
 must:
 
 - pass on the host name, `X-Forwarded-Proto` and WebSockets;
@@ -792,7 +969,7 @@ often with error 413.
 
 One server block for both names. It goes in nginx's `http` part, such as a file
 in `conf.d`. The certificate must cover `hassfleet.example.com` and
-`*.ha.example.com`; put your HassFleet machine's address in `proxy_pass`.
+`*.example-homes.net`; put your HassFleet machine's address in `proxy_pass`.
 
 ```nginx
 map $http_upgrade $connection_upgrade {
@@ -802,7 +979,7 @@ map $http_upgrade $connection_upgrade {
 
 server {
     listen 443 ssl;
-    server_name hassfleet.example.com *.ha.example.com;
+    server_name hassfleet.example.com *.example-homes.net;
     ssl_certificate     /etc/nginx/certs/fullchain.pem;
     ssl_certificate_key /etc/nginx/certs/privkey.pem;
 
@@ -834,7 +1011,7 @@ Not tried. You can keep DNS at Cloudflare and use your own reverse proxy:
   TCP 7443. Cloudflare's proxy does not carry that port.
 - **Dashboard with the orange cloud:** Cloudflare sees what people send,
   passwords included. Uploads over 100 MB fail. The free certificate does not
-  cover `*.ha.example.com`, so opening instances through HassFleet needs a paid
+  cover `*.example-homes.net`, so opening instances through HassFleet needs a paid
   certificate, and the 100 MB limit then also stops larger backups uploaded in
   an opened Home Assistant. Add Cloudflare's
   [address ranges](https://www.cloudflare.com/ips/) to
@@ -861,7 +1038,7 @@ The HassFleet log is the first place to look: `docker logs hassfleet`.
 | Connector says **connection key rejected** | Make a new one: ⋮ › **New connection key**. App: paste it in **Configuration** and restart. Docker: put it in `HASSFLEET_KEY` and run `docker compose up -d`. |
 | Instance **Offline** | Check the machine and its network. For a connector, check its app or container is running. |
 | Copy fails: **copying backups is switched off** | App: switch on **Allow backup copies** and restart it. Docker: set `HASSFLEET_BACKUP_COPIES: "true"` and run `docker compose up -d`. |
-| Uploading a backup in an opened Home Assistant fails, for example with error 413 | The reverse proxy limits the size of a request. Lift the limit for `*.ha.example.com`; see [nginx example](#nginx-example). |
+| Uploading a backup in an opened Home Assistant fails, for example with error 413 | The reverse proxy limits the size of a request. Lift the limit for `*.example-homes.net`; see [nginx example](#nginx-example). |
 | Copy fails: **not enough room** | Free disk space, or keep fewer copies. |
 | Backup fails: no place to store backups | Set up backups in Home Assistant (Settings › System › Backups). |
 | **Update selected** or **Restart…** is greyed out | The instance is offline, updating, restarting or busy with a backup. **Update selected** is also greyed out when nothing is ticked. |

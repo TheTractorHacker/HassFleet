@@ -139,6 +139,13 @@ func (c *customers) as(u *User, method, path, body string) *httptest.ResponseRec
 	return from(c.h, "192.0.2.1", method, path, body, "Cookie", cookieOf(c.m, u, stateFull))
 }
 
+// sure is as for someone who has just confirmed it is them.
+func (c *customers) sure(u *User, method, path, body string) *httptest.ResponseRecorder {
+	cookie := cookieOf(c.m, u, stateFull)
+	unlockSession(c.m, cookie)
+	return from(c.h, "192.0.2.1", method, path, body, "Cookie", cookie)
+}
+
 func (c *customers) data(t *testing.T) string {
 	t.Helper()
 	var raw []byte
@@ -182,6 +189,7 @@ var routeDecisions = map[string]string{
 	"GET /api/security":                "own",
 	"POST /api/security/recovery":      "own",
 	"POST /api/security/logout-others": "own",
+	"POST /api/security/logout-all":    "own",
 	"POST /api/passkeys/begin":         "own",
 	"POST /api/passkeys/finish":        "own",
 	"DELETE /api/passkeys/{id}":        "own",
@@ -221,6 +229,7 @@ var routeDecisions = map[string]string{
 	"POST /api/groups":                          "staff",
 	"PATCH /api/groups/{id}":                    "staff",
 	"DELETE /api/groups/{id}":                   "staff",
+	"GET /api/groups/{id}/export":               "staff",
 	"POST /api/instances":                       "staff",
 	"PATCH /api/instances/{id}":                 "staff",
 	"PUT /api/instances/{id}/token":             "staff",
@@ -243,6 +252,11 @@ var routeDecisions = map[string]string{
 	"PUT /api/settings/brand":                   "staff",
 	"DELETE /api/settings/brand":                "staff",
 	"GET /api/settings/brand/preview":           "staff",
+	"PUT /api/users/{id}/disabled":              "staff",
+	"POST /api/users/{id}/logout":               "staff",
+	"PUT /api/settings/https":                   "staff",
+	"GET /api/security-log":                     "staff",
+	"POST /api/instances/{id}/revoke":           "staff",
 }
 
 // targets fills in the path of a route with things a customer of a might try.
@@ -536,7 +550,7 @@ func TestCustomerIsNotToldErrorsFromOutside(t *testing.T) {
 func TestCustomerSettings(t *testing.T) {
 	c := newCustomers(t)
 	_ = c.m.store.Update(func(d *Data) error { d.SSO = &SSOSettings{AdminGroup: "fleet-admins"}; return nil })
-	w := c.as(c.boss, "POST", "/api/groups", `{"name":"Jansen","external_id":"crm-7","sso_group":"jansen","sso_level":"update","allow_open":true,"alert_emails":["Jan <jan@example.com>","JAN@example.com"," "]}`)
+	w := c.sure(c.boss, "POST", "/api/groups", `{"name":"Jansen","external_id":"crm-7","sso_group":"jansen","sso_level":"update","allow_open":true,"alert_emails":["Jan <jan@example.com>","JAN@example.com"," "]}`)
 	var made struct {
 		ID          string
 		ExternalID  string   `json:"external_id"`
@@ -622,7 +636,7 @@ func TestCustomerAccounts(t *testing.T) {
 	})
 
 	// Staff who become a customer lose what they had.
-	if w := c.as(c.boss, "PATCH", "/api/users/"+c.tech.ID, `{"role":"customer","customer":"`+c.a+`"}`); w.Code != 200 {
+	if w := c.sure(c.boss, "PATCH", "/api/users/"+c.tech.ID, `{"role":"customer","customer":"`+c.a+`"}`); w.Code != 200 {
 		t.Fatalf("change: %d %s", w.Code, w.Body)
 	}
 	if w := c.as(c.tech, "GET", "/api/instances/"+c.other, ""); w.Code != 404 {
@@ -635,7 +649,7 @@ func TestCustomerAccounts(t *testing.T) {
 	// Removing a customer takes its accounts and invites along.
 	pending, sessions := invite(c.a), cookieOf(c.m, c.anna, stateFull)
 	keep := invite(c.b)
-	if w := c.as(c.boss, "DELETE", "/api/groups/"+c.a, ""); w.Code != 200 {
+	if w := c.sure(c.boss, "DELETE", "/api/groups/"+c.a, ""); w.Code != 200 {
 		t.Fatalf("delete: %d %s", w.Code, w.Body)
 	}
 	if w := from(c.h, "192.0.2.1", "GET", "/api/instances", "", "Cookie", sessions); w.Code != 401 {
@@ -818,6 +832,12 @@ func TestCustomerOpens(t *testing.T) {
 	}
 	blocked(f.api, "no_domain")
 	f.on(t)
+	// A customer's home gets letters of its own at the end of its address.
+	in, _, _ := f.m.findInstance(f.id)
+	if !strings.HasPrefix(in.OpenName, "thuis-zo-") {
+		t.Fatal(in.OpenName)
+	}
+	f.base = "http://" + in.OpenName + ".ha.localhost"
 	blocked(f.api, "")
 	blocked(as, "not_allowed")
 	if code, out := as.send("POST", "/api/instances/"+f.id+"/open", ""); code != 403 {

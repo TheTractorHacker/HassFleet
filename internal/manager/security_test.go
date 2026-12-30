@@ -86,6 +86,13 @@ func TestLoginLimitCountsEverySpelling(t *testing.T) {
 			t.Fatalf("%q: %d", name, code)
 		}
 	}
+	// After ten wrong passwords a new address gets three tries, however the
+	// name is spelled.
+	for i, name := range names[:maxAttemptsNew] {
+		if code := login(h, "198.51.100.99", name, "wrong-password"); code != 401 {
+			t.Fatalf("try %d: %d", i+1, code)
+		}
+	}
 	if code := login(h, "198.51.100.99", "sam", testPassword); code != 429 {
 		t.Fatalf("the account limit was avoided with other spellings: %d", code)
 	}
@@ -104,16 +111,50 @@ func TestOneAddressCannotLockAnAccount(t *testing.T) {
 	if code := login(h, "198.51.100.2", "admin", testPassword); code != 200 {
 		t.Fatalf("one address locked the account: %d", code)
 	}
-	// Two addresses can use up the sign-ins, not the sensitive changes.
-	for i := 0; i < 5; i++ {
-		login(h, "198.51.100.3", "admin", "wrong-password")
+	// Nor can two or three together: whoever has not guessed yet still gets in.
+	for _, addr := range []string{"198.51.100.3", "198.51.100.5"} {
+		for i := 0; i < 5; i++ {
+			login(h, addr, "admin", "wrong-password")
+		}
 	}
-	if code := login(h, "198.51.100.4", "admin", testPassword); code != 429 {
-		t.Fatalf("account limit: %d", code)
+	if code := login(h, "198.51.100.4", "admin", testPassword); code != 200 {
+		t.Fatalf("strangers locked the account: %d", code)
 	}
 	w := from(h, "198.51.100.1", "POST", "/api/security/recovery", stepUpBody(nowCode()), "Cookie", cookieOf(m, u, stateFull))
 	if w.Code != 200 {
 		t.Fatalf("failed sign-ins blocked a sensitive change: %d %s", w.Code, w.Body)
+	}
+}
+
+// Guessing from ever more addresses stays limited, and the owner of the
+// account is still not locked out where they signed in before.
+func TestGuessingFromManyAddressesIsLimited(t *testing.T) {
+	m := newTestManager(t)
+	h := m.Handler()
+	addUser(t, m, "admin", "admin", true)
+	// The second factor is what makes an address known.
+	w := from(h, "192.0.2.50", "POST", "/api/login", `{"username":"admin","password":"`+testPassword+`"}`)
+	name, value, _ := strings.Cut(strings.Split(w.Header().Get("Set-Cookie"), ";")[0], "=")
+	if w := from(h, "192.0.2.50", "POST", "/api/login/mfa", `{"code":"`+nowCode()+`"}`, "Cookie", name+"="+value); w.Code != 200 {
+		t.Fatalf("sign in: %d %s", w.Code, w.Body)
+	}
+	tried := 0
+	for i := range 80 {
+		addr := fmt.Sprintf("198.51.100.%d", i+1)
+		for login(h, addr, "admin", "wrong-password") != 429 {
+			if tried++; tried > maxAttemptsAll {
+				t.Fatalf("no end to the guessing: %d tries", tried)
+			}
+		}
+	}
+	if tried != maxAttemptsAll {
+		t.Fatalf("tries: %d", tried)
+	}
+	if code := login(h, "203.0.113.9", "admin", testPassword); code != 429 {
+		t.Fatalf("a new address after %d wrong passwords: %d", tried, code)
+	}
+	if code := login(h, "192.0.2.50", "admin", testPassword); code != 200 {
+		t.Fatalf("where the owner signed in before: %d", code)
 	}
 }
 
@@ -301,6 +342,7 @@ func TestInviteLinksEndWithTheirMaker(t *testing.T) {
 	h := m.Handler()
 	boss := addUser(t, m, "boss", "admin", true)
 	bossCookie := cookieOf(m, boss, stateFull)
+	unlockSession(m, bossCookie)
 	for _, how := range []string{"demoted", "removed"} {
 		leaver := addUser(t, m, how, "admin", true)
 		w := from(h, "192.0.2.1", "POST", "/api/invites", `{"role":"user"}`, "Cookie", cookieOf(m, leaver, stateFull))
@@ -365,6 +407,7 @@ func TestOldEnrollmentSessionCannotReplaceTheAuthenticator(t *testing.T) {
 func TestMailPasswordStaysWithItsServer(t *testing.T) {
 	m := newTestManager(t)
 	api := newAPI(t, m)
+	unlockSession(m, api.cookie)
 	put := func(host, user, password string) int {
 		code, _ := api.send("PUT", "/api/notify", fmt.Sprintf(`{"offline_minutes":5,"mail_security":"starttls","mail_port":587,"mail_host":%q,"mail_user":%q,"mail_password":%q}`, host, user, password))
 		return code

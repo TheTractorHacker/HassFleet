@@ -2,7 +2,7 @@
 
 This guide is for you if someone else, such as a family member or the company
 that looks after your system, is going to connect your Home Assistant to their
-HassFleet. It applies to HassFleet 0.16.0.
+HassFleet. It applies to HassFleet 0.17.0.
 
 In this guide, "the owner" means the person who runs HassFleet.
 
@@ -51,6 +51,14 @@ The owner, and people the owner gives enough rights, can:
 
 HassFleet has no screen for controlling your lights, locks or other devices, or
 for changing your settings.
+
+With the connector you can switch off some of this. App: in its
+**Configuration** tab, **Allow restart and reboot**, **Allow installing
+updates**, **Allow notifications** and **Allow making backups**, then restart
+it. Docker: set `HASSFLEET_ALLOW_RESTART`, `HASSFLEET_ALLOW_UPDATES`,
+`HASSFLEET_ALLOW_NOTIFY` or `HASSFLEET_ALLOW_BACKUP` to `"false"` under
+`environment:` and run `docker compose up -d`. All are on unless you switch them
+off.
 
 How far that promise reaches depends on how you connect:
 
@@ -180,10 +188,17 @@ can reload the web page instead: your instance then stays in the list as
          HA_TOKEN: "paste-your-long-lived-token"
        volumes:
          - ./hassfleet-connector:/data
+       cap_drop: [ALL]
+       security_opt: ["no-new-privileges:true"]
+       read_only: true
+       mem_limit: 512m
+       pids_limit: 100
    ```
 
    This is the example HassFleet shows. Docker downloads the image by itself,
-   for Intel/AMD and 64-bit ARM machines.
+   for Intel/AMD and 64-bit ARM machines. The last five lines limit what the
+   connector can do on this machine; it needs no more. A file without them
+   keeps working.
 3. Fill in the three values:
    - `HASSFLEET_KEY`: the connection key from the owner.
    - `HA_URL`: the address of your Home Assistant as seen from this machine.
@@ -213,7 +228,10 @@ can reload the web page instead: your instance then stays in the list as
 
 Keep `HASSFLEET_KEY` in the file after connecting. The connector reads it at
 every start. Keep the `hassfleet-connector` folder too: it holds the
-connector's own sign-in. Both the file and the folder are private.
+connector's own sign-in. Both the file and the folder are private. With the
+`cap_drop` line the folder must belong to root, as Docker makes it: if the log
+says *permission denied* for `/data`, run
+`sudo chown -R root:root hassfleet-connector`.
 
 When the owner updates HassFleet, run `docker compose pull` and then
 `docker compose up -d`.

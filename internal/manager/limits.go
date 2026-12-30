@@ -109,7 +109,7 @@ func (m *Manager) reserveCopy(in Instance, b ha.BackupEntry) (release func(), er
 			}
 		}
 	})
-	keep := m.keepCopies()
+	keep := m.keepCopiesOf(in.ID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// What this home would hold with the new copy, after the old ones that it

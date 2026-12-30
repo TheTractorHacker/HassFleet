@@ -113,9 +113,9 @@ func (m *Manager) queueNotify(e Event) {
 		if n == nil {
 			n = defaultNotify()
 		}
-		on = n.Kinds[e.Kind] && (n.HAEnabled || n.MailEnabled)
+		on = d.ownerWants(n, e.Customer, e.Kind) && (n.HAEnabled || n.MailEnabled)
 		g := d.group(e.Customer)
-		theirs = n.MailEnabled && (e.Kind == kindOffline || e.Kind == kindBackup) && e.InstID != "" && g != nil && len(g.AlertEmails) > 0
+		theirs = n.MailEnabled && e.InstID != "" && g != nil && g.alerts(e.Kind) && len(g.AlertEmails) > 0
 	})
 	if !on && !theirs {
 		return
@@ -172,6 +172,7 @@ func (m *Manager) flushNotify() {
 	nt.pending, nt.theirs, nt.more, nt.theirsMore, nt.timer = nil, nil, 0, nil, nil
 	nt.mu.Unlock()
 	if len(list) > 0 {
+		m.addCustomers(list)
 		title, body := composeNotify(m.theBrand(), list, more)
 		m.sendNotify(title, body, "")
 	}
@@ -197,7 +198,7 @@ func (m *Manager) sendCustomerAlerts(events []Event, left map[string]int) {
 		for _, e := range events {
 			g, in := d.group(e.Customer), d.instance(e.InstID)
 			// The home may have been moved since: then it is nobody's news.
-			if g == nil || in == nil || in.Group != g.ID || len(g.AlertEmails) == 0 {
+			if g == nil || in == nil || in.Group != g.ID || len(g.AlertEmails) == 0 || !g.alerts(e.Kind) {
 				continue
 			}
 			var ok bool
@@ -232,6 +233,19 @@ func (m *Manager) sendCustomerAlerts(events []Event, left map[string]int) {
 			m.notifier.mu.Unlock()
 		}
 	}
+}
+
+// addCustomers puts the customer's name behind a home's name in list where
+// another home has the same name.
+func (m *Manager) addCustomers(list []Event) {
+	m.store.View(func(d *Data) {
+		shared := d.sharedNames()
+		for i, e := range list {
+			if c := d.customerName(e.Customer); c != "" && shared[strings.ToLower(e.Instance)] {
+				list[i].Instance += " (" + c + ")"
+			}
+		}
+	})
 }
 
 // composeNotify turns events into one title and message. more counts those
@@ -313,6 +327,11 @@ func (m *Manager) sendHA(n NotifySettings, title, body string) error {
 	if !ok {
 		return errors.New("the home for notifications no longer exists")
 	}
+	// The team's notifications name all customers' homes: they never go to a
+	// customer's.
+	if in.Group != "" {
+		return errCustomerTarget
+	}
 	if in.Mode == "direct" {
 		c, err := m.directClient(in)
 		if err != nil {
@@ -334,6 +353,21 @@ func connectorErr(msg string) error {
 		return errors.New("update the HassFleet Connector on this home to 0.5.0 or later")
 	}
 	return errors.New(msg)
+}
+
+// errCustomerTarget: the home chosen for the team's notifications belongs to a
+// customer.
+var errCustomerTarget = errors.New("the home for the team's notifications belongs to a customer, so nothing is sent there. Choose a home without a customer under Settings › Notifications")
+
+// haBlocked tells whether notifications through Home Assistant are on but go
+// to a home of a customer, and so are not sent.
+func (d *Data) haBlocked() bool {
+	n := d.Notify
+	if n == nil || !n.HAEnabled {
+		return false
+	}
+	in := d.instance(n.HAInstance)
+	return in != nil && in.Group != ""
 }
 
 // notifyServices lists notify services on an instance.
@@ -521,14 +555,13 @@ func (m *Manager) checkOffline(now time.Time) {
 	type inst struct {
 		id, name, mode string
 		joined         time.Time // its customer, if it has one
+		minutes        int
 	}
 	var list []inst
-	minutes := 5
 	m.store.View(func(d *Data) {
-		minutes = d.notify().OfflineMinutes
 		for _, in := range d.Instances {
 			if in.Enrolled || in.Mode == "direct" {
-				i := inst{id: in.ID, name: in.Name, mode: in.Mode}
+				i := inst{id: in.ID, name: in.Name, mode: in.Mode, minutes: d.offlineMinutesFor(in.Group)}
 				if in.GroupSince != nil {
 					i.joined = *in.GroupSince
 				}
@@ -559,7 +592,7 @@ func (m *Manager) checkOffline(now time.Time) {
 			l.offlineSince, l.offlineNotified = time.Time{}, false
 		case l.offlineSince.IsZero():
 			l.offlineSince = now
-		case !l.offlineNotified && now.Sub(l.offlineSince) >= time.Duration(minutes)*time.Minute:
+		case !l.offlineNotified && now.Sub(l.offlineSince) >= time.Duration(in.minutes)*time.Minute:
 			l.offlineNotified = true
 			events = append(events, Event{Level: "warning", Kind: kindOffline, Instance: in.name, InstID: in.id,
 				Text: "Offline for " + roughDuration(now.Sub(l.offlineSince))})
@@ -593,6 +626,7 @@ type notifyView struct {
 	HAEnabled      bool                 `json:"ha_enabled"`
 	HAInstance     string               `json:"ha_instance"`
 	HAService      string               `json:"ha_service"`
+	HABlocked      bool                 `json:"ha_blocked,omitempty"` // that home belongs to a customer
 	MailEnabled    bool                 `json:"mail_enabled"`
 	MailHost       string               `json:"mail_host"`
 	MailPort       int                  `json:"mail_port"`
@@ -605,6 +639,11 @@ type notifyView struct {
 	LastError      map[string]string    `json:"last_error,omitempty"`
 	LastSent       map[string]time.Time `json:"last_sent,omitempty"`
 	Weekly         *weeklyView          `json:"weekly,omitempty"` // changed with PUT /api/notify/weekly
+	// Only in requests: send without encryption to a server elsewhere.
+	MailPlainOK bool `json:"mail_plain_ok,omitempty"`
+	// Only in requests: to confirm a change of where notifications go.
+	Password string `json:"password,omitempty"`
+	Code     string `json:"code,omitempty"`
 }
 
 type weeklyView struct {
@@ -620,6 +659,7 @@ func (m *Manager) apiGetNotify(w http.ResponseWriter, r *http.Request) {
 		v = notifyView{Kinds: map[string]bool{}, OfflineMinutes: n.OfflineMinutes, HAEnabled: n.HAEnabled, HAInstance: n.HAInstance, HAService: n.HAService,
 			MailEnabled: n.MailEnabled, MailHost: n.MailHost, MailPort: n.MailPort, MailSecurity: n.MailSecurity, MailUser: n.MailUser,
 			HasPassword: n.MailPassword != "", MailFrom: n.MailFrom, MailTo: append([]string{}, n.MailTo...)}
+		v.HABlocked = d.haBlocked()
 		for _, k := range notifyKinds {
 			v.Kinds[k] = n.Kinds[k]
 		}
@@ -700,11 +740,30 @@ func (m *Manager) apiPutNotify(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "a password is only sent over an encrypted connection; choose STARTTLS or TLS")
 		return
 	}
-	err := m.store.Update(func(d *Data) error {
+	ok, err := m.updateConfirmed(w, r, v.Password, v.Code, func(d *Data, may bool) error {
 		if v.HAInstance != "" && d.instance(v.HAInstance) == nil {
 			return errors.New("unknown home")
 		}
 		n := d.notify()
+		// A choice saved before stays, so that the rest can still be saved;
+		// nothing is sent through it, see sendHA.
+		kept := n.HAEnabled && n.HAInstance == v.HAInstance && n.HAService == v.HAService
+		if v.HAEnabled && !kept && d.instance(v.HAInstance).Group != "" {
+			return errors.New("that home belongs to a customer. The team's notifications name other customers' homes, so choose a home without a customer")
+		}
+		// Without encryption to another machine only when asked for by name.
+		// What was set up like that before keeps sending.
+		if v.MailSecurity == "none" && v.MailHost != "" && !isLoopbackHost(v.MailHost) && !v.MailPlainOK &&
+			!(n.MailSecurity == "none" && strings.EqualFold(n.MailHost, v.MailHost)) {
+			return errors.New("without encryption, alerts with names and addresses of homes can be read on the way to that mail server. Choose STARTTLS or TLS, or tick Send without encryption")
+		}
+		// Where notifications go, and whether sign-in problems are among them.
+		if !may && (n.HAEnabled != v.HAEnabled || n.HAInstance != v.HAInstance || n.HAService != v.HAService ||
+			n.MailEnabled != v.MailEnabled || n.MailHost != v.MailHost || n.MailPort != v.MailPort || n.MailSecurity != v.MailSecurity ||
+			n.MailUser != strings.TrimSpace(v.MailUser) || !slices.Equal(n.MailTo, to) || v.MailPassword != "" ||
+			n.Kinds[kindSecurity] && !v.Kinds[kindSecurity]) {
+			return errUnconfirmed
+		}
 		// The stored password goes to the server it was entered for only.
 		if v.MailPassword == "" && n.MailPassword != "" && !strings.EqualFold(n.MailHost, v.MailHost) {
 			if strings.TrimSpace(v.MailUser) != "" {
@@ -730,6 +789,9 @@ func (m *Manager) apiPutNotify(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if !ok {
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

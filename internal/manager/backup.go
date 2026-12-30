@@ -266,6 +266,9 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	if encryptedOnly && !b.Protected {
 		return errNotEncrypted
 	}
+	m.mu.Lock()
+	wiped := m.wiped[in.ID]
+	m.mu.Unlock()
 	release, err := m.reserveCopy(in, b)
 	if err != nil {
 		return err
@@ -343,8 +346,14 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 	if err := save(); err != nil {
 		return err
 	}
-	keep, limit := m.keepCopies(), m.limits().copyBytesHome()
+	keep, limit := m.keepCopiesOf(in.ID), m.limits().copyBytesHome()
 	m.mu.Lock()
+	if m.wiped[in.ID] != wiped {
+		m.mu.Unlock()
+		_ = os.Remove(file)
+		_ = os.Remove(filepath.Join(dir, c.ID+".json"))
+		return errors.New("the copies of this home were deleted meanwhile")
+	}
 	list := append(slices.DeleteFunc(slices.Clone(m.copies[in.ID]), func(x Copy) bool { return x.ID == c.ID }), c)
 	sortCopies(list)
 	list, drop := splitCopies(list, keep)
@@ -436,12 +445,25 @@ func splitByNumber(list []Copy, keep int) (kept, drop []Copy) {
 	return kept, drop
 }
 
-// pruneCopies applies a lower number to keep to all instances.
+// pruneCopies applies a lower number to keep to all instances. keep is the
+// number for everyone; a customer may have its own.
 func (m *Manager) pruneCopies(keep int) {
+	own := map[string]int{}
+	m.store.View(func(d *Data) {
+		for _, in := range d.Instances {
+			if g := d.group(in.Group); g != nil && g.KeepCopies > 0 {
+				own[in.ID] = g.KeepCopies
+			}
+		}
+	})
 	m.mu.Lock()
 	var drop []string
 	for id, list := range m.copies {
-		kept, old := splitCopies(list, keep)
+		n := keep
+		if v, ok := own[id]; ok {
+			n = v
+		}
+		kept, old := splitCopies(list, n)
 		for _, d := range old {
 			drop = append(drop, filepath.Join(m.copyDir(id), d.ID))
 		}
@@ -458,6 +480,7 @@ func (m *Manager) pruneCopies(keep int) {
 func (m *Manager) removeCopies(id string) {
 	m.mu.Lock()
 	delete(m.copies, id)
+	m.wiped[id]++
 	m.mu.Unlock()
 	_ = os.RemoveAll(m.copyDir(id))
 }
@@ -540,7 +563,7 @@ func (m *Manager) autoCopy(in Instance, l *live) {
 	// of backups that are no longer on the instance.
 	list := append([]Copy{{ID: b.ID, Date: b.Date, Automatic: b.Automatic, CopiedAt: time.Now().UTC()}}, m.copies[in.ID]...)
 	sortCopies(list)
-	if _, drop := splitCopies(list, m.keepCopies()); slices.ContainsFunc(drop, func(c Copy) bool { return c.ID == b.ID }) {
+	if _, drop := splitCopies(list, m.keepCopiesOf(in.ID)); slices.ContainsFunc(drop, func(c Copy) bool { return c.ID == b.ID }) {
 		return
 	}
 	l.copying = b.ID
@@ -550,7 +573,10 @@ func (m *Manager) autoCopy(in Instance, l *live) {
 		l := m.getLive(in.ID)
 		l.copying = ""
 		first := false
-		if err != nil {
+		if err == nil {
+			l.copied(true, "Backup copied.")
+		} else {
+			l.copied(false, "Copying a backup failed. Activity says why.")
 			if l.copyFailed == nil {
 				l.copyFailed = map[string]time.Time{}
 			}
@@ -581,6 +607,8 @@ func canBackup(in Instance, l *live, kind string) string {
 	switch {
 	case !l.isOnline(in.Mode) || l.status == nil:
 		return in.Name + " is offline"
+	case l.denies(proto.DeniedBackup):
+		return ownerDenies(in, "making a backup")
 	case l.notRunning:
 		return in.Name + " is not running yet; try again when Home Assistant has started"
 	case !l.status.Backup.Available:
@@ -603,6 +631,7 @@ func (m *Manager) runBackup(in Instance, kind string, copyIt bool) bool {
 	l.backupQueued = false
 	if why := canBackup(in, l, kind); why != "" {
 		l.backupKind = ""
+		l.ended("backup", false, "The backup was not made. Activity says why.")
 		m.mu.Unlock()
 		m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup not made: " + why})
 		return false
@@ -639,17 +668,21 @@ func (m *Manager) runBackup(in Instance, kind string, copyIt bool) bool {
 		m.refresh(in.ID)
 		m.mu.Lock()
 		l.backupKind, l.backupAt, l.backupCopy = "", time.Time{}, false
+		l.ended("backup", false, "The backup was not made. Activity says why.")
 		m.mu.Unlock()
 		m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup not made: " + err.Error()})
 		return false
 	}
 	m.addEvent(Event{Level: "info", Instance: in.Name, InstID: in.ID,
 		Text: fmt.Sprintf("Backup made in %s: %s (%s)", shortDuration(time.Since(start)), backupLabel(*b), sizeText(b.Size))})
+	kind, ok, text := "backup", true, "Backup made."
 	if copyIt {
 		m.mu.Lock()
 		l.copying = b.ID
 		m.mu.Unlock()
+		text = "A copy was kept too."
 		if err := m.copyBackup(in, *b); err != nil {
+			kind, ok, text = "copy", false, "The backup was made, but copying it failed. Activity says why."
 			m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup copy failed: " + err.Error()})
 		}
 		m.mu.Lock()
@@ -658,6 +691,7 @@ func (m *Manager) runBackup(in Instance, kind string, copyIt bool) bool {
 	}
 	m.mu.Lock()
 	l.backupKind, l.backupAt, l.backupCopy = "", time.Time{}, false
+	l.ended(kind, ok, text)
 	m.mu.Unlock()
 	m.refresh(in.ID)
 	return true
@@ -771,12 +805,12 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 				m.mu.Lock()
 				m.getLive(in.ID).backupQueued = false
 				m.mu.Unlock()
-				failed = append(failed, in.Name)
+				failed = append(failed, m.labelOf(in))
 				continue
 			}
 			// The right to keep the copy may be gone since it was asked.
 			if !m.runBackup(cur, req.Kind, req.Copy && m.mayKeepCopy(userID, in.ID)) {
-				failed = append(failed, in.Name)
+				failed = append(failed, m.labelOf(in))
 			}
 		}
 		if len(failed) > 0 && len(list) > 1 {
@@ -833,9 +867,17 @@ func (m *Manager) apiDownloadCopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bid := r.PathValue("backup")
+	// A copy from when the home was with a customer the caller has no rights
+	// on is as good as not there.
+	var spans []span
+	m.store.View(func(d *Data) {
+		if u := d.userByID(currentUser(r).ID); u != nil && u.Role != "admin" {
+			spans = d.hiddenTimes(u, &in)
+		}
+	})
 	var c *Copy
 	for _, x := range m.copiesOf(in.ID) {
-		if x.ID == bid {
+		if x.ID == bid && !copyHidden(spans, x) {
 			c = &x
 			break
 		}
@@ -856,7 +898,9 @@ func (m *Manager) apiDownloadCopy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	m.audit(r, "info", &in, "Backup copy downloaded: "+c.Date.Format("2 Jan 2006 15:04"))
-	name := fmt.Sprintf("%s_%s_%s.tar", fileSafe(in.Name), c.Date.Format("2006-01-02_1504"), c.ID)
+	home := in.Name
+	m.store.View(func(d *Data) { home = d.longName(&in, d.sharedNames()) })
+	name := fmt.Sprintf("%s_%s_%s.tar", fileSafe(home), c.Date.Format("2006-01-02_1504"), c.ID)
 	w.Header().Set("Content-Type", "application/x-tar")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	// The server's WriteTimeout is far too short to send a large backup. It
@@ -909,10 +953,10 @@ func (m *Manager) apiLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusBadGateway, redact(err.Error()))
 		return
 	}
-	logs = cleanLogs(logs, maxLogs)
+	logs = cleanLogs(logs, maxLogs) // and secrets hidden
 	if logs == nil {
 		logs = []ha.LogEntry{}
 	}

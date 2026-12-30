@@ -110,6 +110,25 @@ func (h *history) remove(id string) {
 	h.dirty = true
 }
 
+// drop removes the hours and days of an instance for which gone says so,
+// given the first and last second they cover.
+func (h *history) drop(id string, gone func(start, end time.Time) bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.inst[id]
+	if s == nil {
+		return
+	}
+	cut := func(list []bucket, length time.Duration) []bucket {
+		return slices.DeleteFunc(slices.Clone(list), func(b bucket) bool {
+			start := time.Unix(b.T, 0)
+			return gone(start, start.Add(length-time.Second))
+		})
+	}
+	s.Hours, s.Days = cut(s.Hours, time.Hour), cut(s.Days, 24*time.Hour)
+	h.dirty = true
+}
+
 // at returns the bucket that starts at t, adding it when needed, and drops
 // buckets beyond keep. Buckets are in order of time.
 func at(list *[]bucket, t int64, keep int) *bucket {
@@ -335,9 +354,14 @@ func (m *Manager) sampleOnline(now time.Time) {
 		online[i] = m.getLive(in.ID).isOnline(in.Mode)
 	}
 	m.mu.Unlock()
-	now = now.In(m.zone())
+	zones := map[string]*time.Location{}
 	for i, in := range list {
-		m.history.addOnline(in.ID, now, online[i], d)
+		loc := zones[in.Group]
+		if loc == nil {
+			loc = m.zoneOf(in.Group)
+			zones[in.Group] = loc
+		}
+		m.history.addOnline(in.ID, now.In(loc), online[i], d)
 	}
 }
 
@@ -463,6 +487,10 @@ func (m *Manager) apiHistory(w http.ResponseWriter, r *http.Request) {
 	s := m.history.get(in.ID)
 	if currentUser(r).Role == roleCustomer {
 		s = customerHistory(s, in)
+	} else {
+		var spans []span
+		m.store.View(func(d *Data) { spans = d.hiddenTimes(d.userByID(currentUser(r).ID), &in) })
+		s = visibleHistory(s, spans)
 	}
-	writeJSON(w, http.StatusOK, s.view(time.Now().In(m.zone()), days))
+	writeJSON(w, http.StatusOK, s.view(time.Now().In(m.zoneOf(in.Group)), days))
 }

@@ -2,7 +2,7 @@
 
 This guide is for you if you were invited to a HassFleet dashboard. HassFleet
 shows one or more Home Assistant systems on one screen. Each one is called an
-**instance**. This guide applies to HassFleet 0.16.0.
+**instance**. This guide applies to HassFleet 0.17.0.
 
 The screenshots show demo data.
 
@@ -153,7 +153,10 @@ You need Update or Manage.
 4. Click **Update selected**.
 5. Read the message. It tells you if Home Assistant restarts. Click **Update**.
 
-The status changes to **Updating**. The result appears under **Activity**.
+The status changes to **Updating** and a bar shows how far it is, with a
+percentage when Home Assistant gives one. When it ends, the instance says for
+five minutes whether it worked, and the result also appears under
+**Activity**.
 
 Updates listed under **Install on the device itself** cannot be installed from
 HassFleet. Update them on the device or service itself. **Skip this** (or
@@ -233,7 +236,8 @@ passkeys are removed.
 ### Someone else may have your phone or password
 
 1. Go to **Settings** › **Security**.
-2. Click **Log out other sessions**, if that button is shown.
+2. Click **Sign out everywhere** and sign in again. This logs out every
+   device.
 3. Change your password under **Password** with **Change password**. This also
    disconnects single sign-on, if you had connected it.
 4. Click **Replace authenticator**.

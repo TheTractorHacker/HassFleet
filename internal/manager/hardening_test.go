@@ -180,7 +180,9 @@ func TestReusedNamesShowNothingOld(t *testing.T) {
 	if w := from(h, "10.9.8.7", "POST", "/api/groups", `{"name":"Secret customer"}`, as(m, sam)...); w.Code != 200 {
 		t.Fatalf("group: %d %s", w.Code, w.Body)
 	}
-	if w := from(h, "192.0.2.1", "DELETE", "/api/users/"+sam.ID, "", as(m, boss)...); w.Code != 200 {
+	sure := cookieOf(m, boss, stateFull)
+	unlockSession(m, sure)
+	if w := from(h, "192.0.2.1", "DELETE", "/api/users/"+sam.ID, "", "Cookie", sure); w.Code != 200 {
 		t.Fatalf("remove: %d %s", w.Code, w.Body)
 	}
 	other := addUser(t, m, "sam", "user", true)

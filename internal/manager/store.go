@@ -52,6 +52,13 @@ type Instance struct {
 	OpenOn    bool       `json:"open_on,omitempty"`
 	OpenSince *time.Time `json:"open_since,omitempty"`
 	OpenName  string     `json:"open_name,omitempty"`
+	// Former are the customers it was with before, oldest first. What is
+	// from then stays theirs, see tenancy.go.
+	Former []Former `json:"former,omitempty"`
+	// Guard: the direct address was entered since HassFleet checks them, so
+	// it may not lead back to HassFleet's machine, see direct.go. Addresses
+	// saved before keep working as they did.
+	Guard bool `json:"guard_address,omitempty"`
 }
 
 // Data is everything persisted in hassfleet.json.
@@ -71,16 +78,21 @@ type Data struct {
 	HomesPerCustomer  *int `json:"homes_per_customer,omitempty"`
 	DirectPerCustomer *int `json:"direct_per_customer,omitempty"`
 	// EncryptedCopiesOnly refuses to keep backups that are not encrypted.
-	EncryptedCopiesOnly bool            `json:"encrypted_copies_only,omitempty"`
-	TimeZone            string          `json:"time_zone,omitempty"`      // of the weekly summary and the days in the history
-	OpenDomain          string          `json:"open_domain,omitempty"`    // instances open at <name>.<this>
-	SelfBackupAt        *time.Time      `json:"self_backup_at,omitempty"` // when HassFleet's own backup was last downloaded
-	Notify              *NotifySettings `json:"notify,omitempty"`
-	Instances           []*Instance     `json:"instances"`
-	RetiredNames        []string        `json:"retired_names,omitempty"` // open names of removed instances
-	Groups              []*Group        `json:"groups,omitempty"`
-	Invites             []*Invite       `json:"invites,omitempty"`
-	SSO                 *SSOSettings    `json:"sso,omitempty"`
+	EncryptedCopiesOnly bool `json:"encrypted_copies_only,omitempty"`
+	// RequireHTTPS refuses the dashboard over plain HTTP, see https.go.
+	RequireHTTPS bool   `json:"require_https,omitempty"`
+	TimeZone     string `json:"time_zone,omitempty"`   // of the weekly summary and the days in the history
+	OpenDomain   string `json:"open_domain,omitempty"` // instances open at <name>.<this>
+	// OpenTidyCookies removes cookies for all of OpenDomain that a browser
+	// sends to one home, see open.go.
+	OpenTidyCookies bool            `json:"open_tidy_cookies,omitempty"`
+	SelfBackupAt    *time.Time      `json:"self_backup_at,omitempty"` // when HassFleet's own backup was last downloaded
+	Notify          *NotifySettings `json:"notify,omitempty"`
+	Instances       []*Instance     `json:"instances"`
+	RetiredNames    []string        `json:"retired_names,omitempty"` // open names of removed instances
+	Groups          []*Group        `json:"groups,omitempty"`
+	Invites         []*Invite       `json:"invites,omitempty"`
+	SSO             *SSOSettings    `json:"sso,omitempty"`
 }
 
 // SSOSettings is how people sign in through an identity provider. Customers
@@ -107,9 +119,13 @@ type Store struct {
 	path string
 	d    Data
 	gcm  atomic.Pointer[cipher.AEAD] // seals tokens; replaced by a restore
+	key  atomic.Pointer[[]byte]      // the key of gcm, for HassFleet's own backup
 }
 
-func openStore(dir string) (*Store, error) {
+func openStore(dir string) (*Store, error) { return openStoreKey(dir, "") }
+
+// openStoreKey is openStore with the key from keyFile when one is named.
+func openStoreKey(dir, keyFile string) (*Store, error) {
 	s := &Store{path: filepath.Join(dir, "hassfleet.json")}
 	if raw, err := os.ReadFile(s.path); err == nil {
 		if err := json.Unmarshal(raw, &s.d); err != nil {
@@ -119,11 +135,7 @@ func openStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	s.d.normalize()
-	key, err := loadOrCreateFile(filepath.Join(dir, "secret.key"), func() ([]byte, error) {
-		k := make([]byte, 32)
-		_, err := rand.Read(k)
-		return k, err
-	})
+	key, err := secretKey(dir, keyFile)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +144,12 @@ func openStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	s.gcm.Store(&gcm)
+	s.key.Store(&key)
+	if keyFile != "" {
+		if err := s.checkKey(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
@@ -211,6 +229,7 @@ func (s *Store) replace(d Data, key []byte, before func() error) error {
 	}
 	s.d = d
 	s.gcm.Store(&gcm)
+	s.key.Store(&key)
 	return nil
 }
 

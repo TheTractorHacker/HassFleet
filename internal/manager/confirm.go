@@ -50,6 +50,38 @@ func (m *Manager) confirmNow(w http.ResponseWriter, r *http.Request, password, c
 	return m.stepUpOK(w, r, password, code)
 }
 
+// confirmFields reads password and code of a request that has nothing else to
+// say, such as one that removes something.
+func confirmFields(w http.ResponseWriter, r *http.Request) (password, code string, ok bool) {
+	var req struct{ Password, Code string }
+	if r.ContentLength != 0 {
+		if err := readJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return "", "", false
+		}
+	}
+	return req.Password, req.Code, true
+}
+
+// errUnconfirmed: the change needs the person to confirm it's them.
+var errUnconfirmed = errors.New("confirm it's you first")
+
+// updateConfirmed is Store.Update for a change to who can do or see what. fn
+// returns errUnconfirmed, having changed nothing, when the change needs the
+// person to have confirmed and may is false. ok is false when the request was
+// answered: password and code were missing or wrong.
+func (m *Manager) updateConfirmed(w http.ResponseWriter, r *http.Request, password, code string, fn func(d *Data, may bool) error) (ok bool, err error) {
+	may := m.justConfirmed(r)
+	run := func(may bool) error { return m.store.Update(func(d *Data) error { return fn(d, may) }) }
+	if err = run(may); errors.Is(err, errUnconfirmed) {
+		if !m.confirmNow(w, r, password, code) {
+			return false, nil
+		}
+		err = run(true)
+	}
+	return true, err
+}
+
 func (m *Manager) unlock(r *http.Request) {
 	m.sessions.with(currentUser(r).Token, func(s *session) { s.unlocked = time.Now() })
 }
@@ -123,6 +155,13 @@ func (m *Manager) apiConfirmPasskeyFinish(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "that took too long; try again")
 		return
 	}
+	// Counted with the passwords and codes of stepUp: every refusal is a line
+	// in the security log, so there is an end to them.
+	release, ok := m.sessions.reserve(limit{"stepup:" + u.ID, maxAttempts})
+	if !ok {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a few minutes")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	cred, err := wa.FinishLogin(user, *data, r)
 	if err != nil || cred == nil || cred.Authenticator.CloneWarning {
@@ -130,6 +169,7 @@ func (m *Manager) apiConfirmPasskeyFinish(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusForbidden, "the passkey was not accepted")
 		return
 	}
+	release()
 	now := time.Now().UTC()
 	id := base64.RawURLEncoding.EncodeToString(cred.ID)
 	_ = m.store.UpdateKeep(func(d *Data) error {

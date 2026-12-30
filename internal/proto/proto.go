@@ -61,6 +61,9 @@ const (
 	// OK Response the stream carries HTTP/1.1 requests from the manager,
 	// which the connector passes on to its Home Assistant.
 	OpOpen = "open"
+	// Since 0.17.0:
+	// read only how far the update entities are. It changes nothing.
+	OpProgress = "progress"
 )
 
 // OpenErrorHeader is set on an answer over an OpOpen stream that comes from
@@ -90,7 +93,20 @@ type Hello struct {
 	// Opening is set when the owner allows people to open Home Assistant
 	// through HassFleet (since 0.12.0).
 	Opening bool `json:"opening,omitempty"`
+	// Denied is what the owner switched off in the connector: Denied…
+	// below. The connector refuses it itself; this only lets the manager say
+	// so beforehand. Older managers ignore it.
+	Denied []string `json:"denied,omitempty"`
 }
+
+// What the owner of an instance can switch off in the connector. All of it is
+// allowed until they do.
+const (
+	DeniedRestart = "restart" // restart, safe mode and reboot
+	DeniedInstall = "install" // install and skip updates
+	DeniedNotify  = "notify"  // send messages through its notify services
+	DeniedBackup  = "backup"  // make a backup
+)
 
 // Welcome is the manager's answer to Hello.
 type Welcome struct {
@@ -138,7 +154,8 @@ type Response struct {
 	// OpLogs
 	Logs []ha.LogEntry `json:"logs,omitempty"`
 	// OpBackup: the backup that was made.
-	Backup *ha.BackupEntry `json:"backup,omitempty"`
+	Backup   *ha.BackupEntry  `json:"backup,omitempty"`
+	Progress []ha.UpdateState `json:"progress,omitempty"` // OpProgress
 }
 
 // Write sends v as one length-prefixed JSON frame.
