@@ -61,9 +61,6 @@ func (l *live) applyReport(r *proto.InstallReport) (news bool) {
 			l.updFailed = map[string]ha.InstallFailure{}
 		}
 		f.Reason = strings.TrimSpace(shownLine(f.Reason, maxError))
-		if l.updMoved {
-			f.Reason = ""
-		}
 		l.updFailed[f.EntityID] = f
 		news = true
 	}
@@ -73,24 +70,18 @@ func (l *live) applyReport(r *proto.InstallReport) (news bool) {
 // endRun forgets the running installation. Call with m.mu held.
 func (l *live) endRun() {
 	l.updating, l.updFrom, l.updChecks, l.updQuiet = time.Time{}, nil, 0, time.Time{}
-	l.updRun, l.updRunning, l.updFailed, l.updMoved = "", "", nil, false
+	l.updRun, l.updRunning, l.updFailed = "", "", nil
+	l.updBegan, l.updGroup = time.Time{}, ""
 }
 
-// homeMoved drops the reasons of an installation that is running while the home
-// changes customer: an error may quote what is the old customer's. How
-// something ended before the move is kept from the new one by its time.
-func (m *Manager) homeMoved(id string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	l := m.live[id]
-	if l == nil || l.updating.IsZero() {
-		return
+// runBegan is when the running installation was asked for. What it says is of
+// that time: the home may change customer while the home is asked or while it
+// installs. Call with m.mu held.
+func (l *live) runBegan() time.Time {
+	if l.updBegan.IsZero() {
+		return l.updating
 	}
-	l.updMoved = true
-	for eid, f := range l.updFailed {
-		f.Reason = ""
-		l.updFailed[eid] = f
-	}
+	return l.updBegan
 }
 
 // failures are the updates of the running installation that are not in. Call
@@ -110,9 +101,6 @@ func (l *live) failures() []updateError {
 
 // noReason says why there is none, and where to look.
 func (l *live) noReason() string {
-	if l.updMoved {
-		return "The reason is not shown: the home changed customer while it installed."
-	}
 	if semverLess(l.connectorVersion, reasonsSince) {
 		return "The connector on this home does not pass on why; " + reasonsSince + " does."
 	}

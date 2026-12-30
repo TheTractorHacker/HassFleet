@@ -350,29 +350,48 @@ func TestLateWithReason(t *testing.T) {
 	}
 }
 
-// What a home said while it was one customer's is not told to the next.
-func TestMovedHomeDropsReasons(t *testing.T) {
-	m := followManager(t)
-	now := time.Now()
-	l := &live{updating: now.Add(-time.Minute), updRun: "r", updFrom: map[string]ha.Update{
-		"update.a": {Title: "A", Installed: "1"}, "update.b": {Title: "B", Installed: "1"}}}
-	l.status = &ha.Status{UpdatesOff: []string{}, Updates: []ha.Update{{EntityID: "update.a", Installed: "1"}, {EntityID: "update.b", Installed: "1"}}}
-	l.applyReport(&proto.InstallReport{Run: "r", Running: "update.b", Failed: []ha.InstallFailure{{EntityID: "update.a", Reason: "theirs"}}})
-	m.mu.Lock()
-	m.live["x"] = l
-	m.mu.Unlock()
-	m.homeMoved("x")
-	l.applyReport(&proto.InstallReport{Run: "r", Failed: []ha.InstallFailure{{EntityID: "update.b", Reason: "theirs too"}}})
-	l.finishUpdate(nil, []string{"A", "B"})
-	if o := l.outcome; strings.Contains(o.Text, "theirs") || !strings.Contains(o.Text, "changed customer") {
-		t.Fatalf("text: %q", o.Text)
+// A home can change customer while HassFleet asks it to install, or while it
+// installs. What that run says stays with the customer it began at.
+func TestMovedHomeKeepsReasonsToItsCustomer(t *testing.T) {
+	c := newCustomers(t)
+	sam := addUser(t, c.m, "sam", "user", true)
+	_ = c.m.store.Update(func(d *Data) error {
+		d.userByID(sam.ID).Access = []Grant{{Group: c.b, Level: "manage"}}
+		return nil
+	})
+	began := time.Now().UTC()
+	if w := c.as(c.boss, "PATCH", "/api/instances/"+c.mine, `{"group":"`+c.b+`"}`); w.Code != 200 {
+		t.Fatalf("move: %d %s", w.Code, w.Body)
 	}
-	for _, e := range l.outcome.Errors {
-		if e.Reason != "" {
-			t.Fatalf("reason: %+v", e)
+	// Marked as running only now, as when the move fell into the asking.
+	c.m.mu.Lock()
+	l := c.m.getLive(c.mine)
+	l.updating, l.updBegan, l.updGroup, l.updRun = time.Now().UTC(), began, c.a, "r"
+	l.updFrom = map[string]ha.Update{"update.a": {Title: "A", Installed: "1"}}
+	l.status = &ha.Status{UpdatesOff: []string{}, Updates: []ha.Update{{EntityID: "update.a", Installed: "1"}}}
+	l.applyReport(&proto.InstallReport{Run: "r", Failed: []ha.InstallFailure{{EntityID: "update.a", Reason: "what-A-has"}}})
+	c.m.mu.Unlock()
+	unseen := func(when string) {
+		t.Helper()
+		for _, u := range []*User{sam, c.bert} {
+			for _, path := range []string{"/api/instances/" + c.mine, "/api/events"} {
+				if strings.Contains(c.seen(t, u, path), "what-A-has") {
+					t.Errorf("%s: %s reads it in %s", when, u.Username, path)
+				}
+			}
+		}
+		if !strings.Contains(c.seen(t, c.boss, "/api/instances/"+c.mine), "what-A-has") {
+			t.Errorf("%s: the admin lost it", when)
 		}
 	}
-	if l.updMoved {
-		t.Fatal("still marked")
+	unseen("running")
+	c.m.mu.Lock()
+	l.finishUpdate(nil, []string{"A"})
+	o := *l.outcome
+	c.m.mu.Unlock()
+	in, _, _ := c.m.findInstance(c.mine)
+	for _, e := range failureEvents(in, o, "") {
+		c.m.addEvent(e)
 	}
+	unseen("ended")
 }

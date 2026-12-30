@@ -262,7 +262,7 @@ func redactView(v *instanceView, in Instance) {
 	}
 	if o := v.Outcome; o != nil {
 		// Like a copy: not what happened while it was someone else's.
-		if from, ok := in.ownSince(); !ok || !from.IsZero() && o.At.Before(from) {
+		if from, ok := in.ownSince(); !ok || !from.IsZero() && o.since().Before(from) {
 			v.Outcome = nil
 		} else {
 			// Their Activity leaves the reason out, so it is not sent there.

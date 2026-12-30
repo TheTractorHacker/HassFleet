@@ -81,7 +81,8 @@ type live struct {
 	updRun     string
 	updRunning string
 	updFailed  map[string]ha.InstallFailure
-	updMoved   bool // the home changed customer meanwhile
+	updBegan   time.Time // when it was asked for, and whose the home was
+	updGroup   string
 	// follow reads this home often; followedOut stops it being started again
 	// for something that never ends. See progress.go.
 	following   bool
@@ -1009,7 +1010,7 @@ func (m *Manager) refresh(id string) {
 				events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "Updated: " + strings.Join(ok, ", "), Kind: kindUpdateDone})
 			}
 			if len(failed) > 0 {
-				events = append(events, failureEvents(in, l.outcome.Errors, l.noReason())...)
+				events = append(events, failureEvents(in, *l.outcome, l.noReason())...)
 			}
 		}
 	}
@@ -1108,6 +1109,8 @@ func (l *live) backingUp() bool {
 func (m *Manager) install(id string, entityIDs []string, backup bool, by ...string) error {
 	var in Instance
 	var found bool
+	// Before the home is read: a move from here on is after the run began.
+	began := time.Now().UTC()
 	m.store.View(func(d *Data) {
 		if p := d.instance(id); p != nil {
 			in, found = *p, true
@@ -1150,7 +1153,8 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	m.mu.Lock()
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}
 	l.updQuiet, l.outcome, l.followedOut = time.Time{}, nil, false
-	l.updRun, l.updRunning, l.updFailed, l.updMoved = run, "", nil, false
+	l.updRun, l.updRunning, l.updFailed = run, "", nil
+	l.updBegan, l.updGroup = began, in.Group
 	for _, eid := range entityIDs {
 		from := ha.Update{EntityID: eid, Title: eid}
 		if l.status != nil {
@@ -1186,10 +1190,12 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	return nil
 }
 
-// failureEvents are the lines about the updates that were not installed.
-func failureEvents(in Instance, list []updateError, noReason string) (out []Event) {
-	for _, line := range notUpdatedLines(list, noReason) {
-		out = append(out, Event{Level: "warning", Instance: in.Name, InstID: in.ID, Text: line, Kind: kindUpdateDone})
+// failureEvents are the lines about the updates that were not installed. They
+// quote the home, so they are of the customer it was with when the run began.
+func failureEvents(in Instance, o outcome, noReason string) (out []Event) {
+	for _, line := range notUpdatedLines(o.Errors, noReason) {
+		out = append(out, Event{Level: "warning", Instance: in.Name, InstID: in.ID, Text: line, Kind: kindUpdateDone,
+			Customer: o.group, keepCustomer: !o.began.IsZero()})
 	}
 	return out
 }

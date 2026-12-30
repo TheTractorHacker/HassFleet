@@ -45,6 +45,17 @@ type outcome struct {
 	NoReason string `json:"no_reason,omitempty"`
 	// What is to be said besides Errors, when those are not all that is wrong.
 	Note string `json:"note,omitempty"`
+	// Of an installation: when it was asked for, and whose the home was then.
+	began time.Time
+	group string
+}
+
+// since is the start of the time that o tells about.
+func (o *outcome) since() time.Time {
+	if o.began.IsZero() {
+		return o.At
+	}
+	return o.began
 }
 
 // runItem is one of the updates of a running installation.
@@ -94,6 +105,7 @@ func (l *live) finishUpdate(updated, notUpdated []string) {
 		text = append(text, "Updated: "+strings.Join(updated, ", ")+".")
 	}
 	l.ended("update", len(notUpdated) == 0, "")
+	l.outcome.began, l.outcome.group = l.updBegan, l.updGroup
 	l.outcome.Text = oneLine(strings.Join(text, " "), maxEventText)
 	l.outcome.Failed, l.outcome.Errors = failed, missing
 	if missing != nil {
@@ -252,6 +264,7 @@ func (m *Manager) follow(id string) {
 		}
 		late := !ran.IsZero() && time.Since(ran) > updateWait
 		var known []updateError // what did say why
+		var gaveUp outcome
 		if late {
 			for _, e := range l.failures() {
 				if e.Reason != "" {
@@ -261,6 +274,8 @@ func (m *Manager) follow(id string) {
 			text := "No word on the update after " + shortDuration(updateWait) + "; check the home."
 			l.ended("update", false, strings.Join(append(notUpdatedLines(known, ""), text), " "))
 			l.outcome.Errors = known
+			l.outcome.began, l.outcome.group = l.updBegan, l.updGroup
+			gaveUp = *l.outcome
 			for _, e := range known {
 				l.outcome.Failed = append(l.outcome.Failed, e.EntityID)
 			}
@@ -271,7 +286,7 @@ func (m *Manager) follow(id string) {
 		}
 		m.mu.Unlock()
 		if late {
-			for _, e := range failureEvents(in, known, "") {
+			for _, e := range failureEvents(in, gaveUp, "") {
 				m.addEvent(e)
 			}
 			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: id, Text: "No word on the update after " + shortDuration(updateWait) + "; check the home", Kind: kindUpdateDone})

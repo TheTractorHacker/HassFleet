@@ -756,7 +756,7 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 	}
 	v.NotRunning = l.notRunning && v.Online
 	v.Updating = !l.updating.IsZero()
-	v.Run, v.runAt = l.run(), l.updating
+	v.Run, v.runAt = l.run(), l.runBegan()
 	v.Marketplace = marketplaceState(in, l)
 	// An update entity can stay in progress for ever. That must not hide what
 	// else is wrong with the home, or keep open pages reading every few seconds.
@@ -812,7 +812,7 @@ func (m *Manager) viewFor(userID, id string) (instanceView, bool) {
 	if len(spans) > 0 {
 		v.Copies = slices.DeleteFunc(v.Copies, func(c Copy) bool { return copyHidden(spans, c) })
 		// How something ended names what was done, so it stays behind too.
-		if o := v.Outcome; o != nil && hidden(spans, o.At, o.At) {
+		if o := v.Outcome; o != nil && hidden(spans, o.since(), o.At) {
 			v.Outcome = nil
 		}
 		if !v.runAt.IsZero() && hidden(spans, v.runAt, v.runAt) {
@@ -1261,7 +1261,6 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	if moved {
 		m.endOpen([]string{renamed.ID})
-		m.homeMoved(renamed.ID)
 	}
 	if wipe && moved {
 		m.removeCopies(renamed.ID)
