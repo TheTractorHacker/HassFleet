@@ -45,9 +45,9 @@ type StatusError struct {
 	Method, URL string
 	Status      int
 	Body        string // the start of the answer
-	// Message is what Home Assistant said in the form it says errors in. It is
-	// not part of Error, and only installing an update passes it on: the
-	// address answered as Home Assistant and listed that update just before.
+	// Message is what Home Assistant said in the form it says errors in, as
+	// far as told passes it on. It is not part of Error, and only installing an
+	// update shows it.
 	Message string
 }
 
@@ -67,6 +67,20 @@ func (c *Client) said(method, url string, status int, body string) string {
 	}
 	log.Printf("%s %q answered %d: %q", method, url, status, clip(body, 512))
 	return ""
+}
+
+// notAccepted is how Home Assistant refuses to install from its Marketplace
+// before the warning is accepted.
+const notAccepted = "Open the Marketplace and read the warning first, installing and updating work once it is accepted"
+
+// told is what may be passed on of Home Assistant's own words. For a direct
+// connection only words known from here are: the address may lead elsewhere by
+// the time of the call, and what a server there says is not for showing.
+func (c *Client) told(message string) string {
+	if !c.direct || message == "" || message == notAccepted {
+		return message
+	}
+	return "Home Assistant reported an error; the HassFleet log has what it said"
 }
 
 var errorCode = regexp.MustCompile(`^[a-z_]{1,40}$`)

@@ -81,6 +81,7 @@ type live struct {
 	updRun     string
 	updRunning string
 	updFailed  map[string]ha.InstallFailure
+	updMoved   bool // the home changed customer meanwhile
 	// follow reads this home often; followedOut stops it being started again
 	// for something that never ends. See progress.go.
 	following   bool
@@ -1149,7 +1150,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	m.mu.Lock()
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}
 	l.updQuiet, l.outcome, l.followedOut = time.Time{}, nil, false
-	l.updRun, l.updRunning, l.updFailed = run, "", nil
+	l.updRun, l.updRunning, l.updFailed, l.updMoved = run, "", nil, false
 	for _, eid := range entityIDs {
 		from := ha.Update{EntityID: eid, Title: eid}
 		if l.status != nil {

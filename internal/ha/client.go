@@ -299,7 +299,7 @@ func (c *Client) do(ctx context.Context, hc *http.Client, method, url string, bo
 	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		return &StatusError{Method: method, URL: url, Status: resp.StatusCode, Message: message(resp.Header, raw),
+		return &StatusError{Method: method, URL: url, Status: resp.StatusCode, Message: c.told(message(resp.Header, raw)),
 			Body: c.said(method, url, resp.StatusCode, string(raw[:min(len(raw), 512)]))}
 	}
 	if out == nil {

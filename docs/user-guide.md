@@ -159,7 +159,9 @@ five minutes whether it worked, and the result also appears under
 **Activity**.
 
 When an update does not install, the instance, the **Updates** page and
-**Activity** say why, in Home Assistant's words.
+**Activity** say why, in Home Assistant's words. For a **Direct** connection only
+the Marketplace warning message is shown; ask your admin to look in the
+HassFleet log for the rest.
 
 Home Assistant 2026.11 and newer install nothing from their **Marketplace**
 until its warning is accepted, for each user separately. HassFleet says so next

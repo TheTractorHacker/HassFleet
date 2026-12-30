@@ -3,6 +3,7 @@ package ha_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -27,8 +28,8 @@ func failures(c *ha.Client, ids ...string) (map[string]ha.InstallFailure, error)
 	return out, err
 }
 
-// The reason Home Assistant answers with is passed on, the same by a direct
-// connection, and one failure does not stop the others.
+// The reason Home Assistant answers with is passed on, a direct connection
+// says only that there is one, and one failure does not stop the others.
 func TestInstallReasons(t *testing.T) {
 	srv := hatest.New(t)
 	direct, err := ha.NewDirect(srv.URL, hatest.Token)
@@ -43,11 +44,16 @@ func TestInstallReasons(t *testing.T) {
 		if err == nil {
 			t.Fatal("no error")
 		}
-		why := got[z2m].Reason
-		if !strings.HasPrefix(why, "The download failed: no  space xxx") || len(why) > 2503 || got[z2m].NeedsAcceptance {
+		why, short := got[z2m].Reason, "No update available for "+mushroom
+		if c == direct {
+			short = "Home Assistant reported an error; the HassFleet log has what it said"
+			if why != short {
+				t.Fatalf("direct reason: %q", why)
+			}
+		} else if !strings.HasPrefix(why, "The download failed: no  space xxx") || len(why) > 2503 {
 			t.Fatalf("reason: %d %q", len(why), why)
 		}
-		if got[mushroom].Reason != "No update available for "+mushroom || got["update.gone"].Reason == "" || len(got) != 3 {
+		if got[z2m].NeedsAcceptance || got[mushroom].Reason != short || got["update.gone"].Reason == "" || len(got) != 3 {
 			t.Fatalf("failures: %+v", got)
 		}
 		if n := len(srv.Installed()) - before; n != 3 {
@@ -150,5 +156,24 @@ func TestMarketplaceVersions(t *testing.T) {
 		if got := [2]bool{ha.HasMarketplace(v), ha.WarningKnown(v)}; got != want {
 			t.Errorf("%q: %v, want %v", v, got, want)
 		}
+	}
+}
+
+// A direct address may lead elsewhere by the time of the install, so only words
+// known from Home Assistant are passed on of what it says.
+func TestDirectReasonsAreNotPassedOn(t *testing.T) {
+	srv := hatest.New(t)
+	c, err := ha.NewDirect(srv.URL, hatest.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.FailInstall(z2m, 500, "secret of an internal service")
+	got, err := failures(c, z2m)
+	if f := got[z2m]; f.Reason == "" || strings.Contains(f.Reason, "secret") || strings.Contains(fmt.Sprint(err), "secret") {
+		t.Fatalf("failure: %+v %v", f, err)
+	}
+	srv.FailInstall(z2m, 500, hatest.NotAccepted)
+	if got, _ := failures(c, z2m); got[z2m].Reason != hatest.NotAccepted {
+		t.Fatalf("known words: %+v", got)
 	}
 }

@@ -1261,6 +1261,7 @@ func (m *Manager) apiRenameInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	if moved {
 		m.endOpen([]string{renamed.ID})
+		m.homeMoved(renamed.ID)
 	}
 	if wipe && moved {
 		m.removeCopies(renamed.ID)

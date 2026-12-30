@@ -349,3 +349,30 @@ func TestLateWithReason(t *testing.T) {
 		t.Fatalf("outcome: %+v", o)
 	}
 }
+
+// What a home said while it was one customer's is not told to the next.
+func TestMovedHomeDropsReasons(t *testing.T) {
+	m := followManager(t)
+	now := time.Now()
+	l := &live{updating: now.Add(-time.Minute), updRun: "r", updFrom: map[string]ha.Update{
+		"update.a": {Title: "A", Installed: "1"}, "update.b": {Title: "B", Installed: "1"}}}
+	l.status = &ha.Status{UpdatesOff: []string{}, Updates: []ha.Update{{EntityID: "update.a", Installed: "1"}, {EntityID: "update.b", Installed: "1"}}}
+	l.applyReport(&proto.InstallReport{Run: "r", Running: "update.b", Failed: []ha.InstallFailure{{EntityID: "update.a", Reason: "theirs"}}})
+	m.mu.Lock()
+	m.live["x"] = l
+	m.mu.Unlock()
+	m.homeMoved("x")
+	l.applyReport(&proto.InstallReport{Run: "r", Failed: []ha.InstallFailure{{EntityID: "update.b", Reason: "theirs too"}}})
+	l.finishUpdate(nil, []string{"A", "B"})
+	if o := l.outcome; strings.Contains(o.Text, "theirs") || !strings.Contains(o.Text, "changed customer") {
+		t.Fatalf("text: %q", o.Text)
+	}
+	for _, e := range l.outcome.Errors {
+		if e.Reason != "" {
+			t.Fatalf("reason: %+v", e)
+		}
+	}
+	if l.updMoved {
+		t.Fatal("still marked")
+	}
+}
