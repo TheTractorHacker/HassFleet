@@ -432,7 +432,7 @@ func (m *Manager) recheck(inst string, c Copy) {
 		return
 	}
 	in, _, _ := m.findInstance(inst)
-	m.addEvent(Event{Level: "error", Instance: in.Name, InstID: inst, Kind: kindBackup, Text: damagedText(c)})
+	m.addEvent(c.originIn(in).file(Event{Level: "error", Instance: in.Name, InstID: inst, Kind: kindBackup, Text: damagedText(c)}))
 }
 
 // saveCheck stores the result of a check. It reports false when the copy was

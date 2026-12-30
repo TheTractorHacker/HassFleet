@@ -2,6 +2,13 @@
 // a test checks that the current version has one.
 const RELEASES = [
   {
+    version: "0.17.2",
+    notes: [
+      "A home you move to another customer no longer shows them how a backup, restart or update asked before the move turned out. The earlier customer keeps its history, and admins see everything.",
+      "Nothing changes in the connector.",
+    ],
+  },
+  {
     version: "0.17.1",
     notes: [
       "When an update does not install, you now see why, in Home Assistant's words.",

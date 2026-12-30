@@ -79,8 +79,10 @@ func canRestart(in Instance, l *live, kind string) string {
 	return ""
 }
 
-// startRestart asks the instance to restart and marks it as restarting.
-func (m *Manager) startRestart(in Instance, kind string) error {
+// startRestart asks the instance to restart and marks it as restarting. by is
+// what was asked.
+func (m *Manager) startRestart(by origin, in Instance, kind string) error {
+	in = by.named(in)
 	m.mu.Lock()
 	l := m.getLive(in.ID)
 	l.restartQueued = false
@@ -89,7 +91,7 @@ func (m *Manager) startRestart(in Instance, kind string) error {
 		m.mu.Unlock()
 		return errors.New(why)
 	}
-	l.restartKind, l.restartAt, l.restartSawDown = kind, time.Now().UTC(), false
+	l.restartKind, l.restartAt, l.restartSawDown, l.restartBy = kind, time.Now().UTC(), false, by
 	m.mu.Unlock()
 	var err error
 	if in.Mode == "direct" {
@@ -108,7 +110,7 @@ func (m *Manager) startRestart(in Instance, kind string) error {
 	}
 	if err != nil {
 		m.mu.Lock()
-		l.restartKind, l.restartAt = "", time.Time{}
+		l.restartKind, l.restartAt, l.restartBy = "", time.Time{}, origin{}
 		m.mu.Unlock()
 	}
 	return err
@@ -118,7 +120,7 @@ func (m *Manager) startRestart(in Instance, kind string) error {
 // how it went. It reports whether the instance came back.
 func (m *Manager) waitRestart(in Instance, kind string) bool {
 	m.mu.Lock()
-	start := m.getLive(in.ID).restartAt
+	start, by := m.getLive(in.ID).restartAt, m.getLive(in.ID).restartBy
 	m.mu.Unlock()
 	deadline := start.Add(restartWait[kind])
 	for {
@@ -134,26 +136,26 @@ func (m *Manager) waitRestart(in Instance, kind string) bool {
 		back := !down && !starting && l.lastOK.After(start) && (l.restartSawDown || time.Since(start) >= restartMinDown)
 		late := time.Now().After(deadline)
 		if back || late {
-			l.restartKind, l.restartAt = "", time.Time{}
+			l.restartKind, l.restartAt, l.restartBy = "", time.Time{}, origin{}
 			text := restartDone[kind] + "."
 			if !back {
 				text = "Still not back after " + shortDuration(time.Since(start)) + "."
 			}
-			l.ended("restart", back, text)
+			l.ended(by, "restart", back, text)
 		}
 		m.mu.Unlock()
 		switch {
 		case back:
-			m.addEvent(Event{Level: "info", Instance: in.Name, InstID: in.ID,
-				Text: fmt.Sprintf("%s, back after %s", restartDone[kind], shortDuration(time.Since(start)))})
+			m.addEvent(by.file(Event{Level: "info", Instance: in.Name, InstID: in.ID,
+				Text: fmt.Sprintf("%s, back after %s", restartDone[kind], shortDuration(time.Since(start)))}))
 			return true
 		case late:
 			text := "Still not back %s after %s. Check it on the spot."
 			if starting {
 				text = "Answers, but still not running %s after %s. Check it."
 			}
-			m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindOffline,
-				Text: fmt.Sprintf(text, shortDuration(time.Since(start)), restartAsked[kind])})
+			m.addEvent(by.file(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindOffline,
+				Text: fmt.Sprintf(text, shortDuration(time.Since(start)), restartAsked[kind])}))
 			return false
 		}
 	}
@@ -182,15 +184,15 @@ func (m *Manager) apiRestart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	in, _, ok := m.need(w, r, lvlUpdate)
+	in, by, _, ok := m.needAsked(w, r, lvlUpdate)
 	if !ok {
 		return
 	}
-	if err := m.startRestart(in, req.Kind); err != nil {
+	if err := m.startRestart(by, in, req.Kind); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m.audit(r, "info", &in, restartWhat[req.Kind])
+	m.auditAsOf(r, "info", in, by, restartWhat[req.Kind])
 	go m.waitRestart(in, req.Kind)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -211,47 +213,48 @@ func (m *Manager) apiRestartMany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "choose the homes to restart")
 		return
 	}
-	var list []Instance
+	var list []asking
 	seen := map[string]bool{}
 	for _, id := range req.IDs {
-		in, _, found := m.findInstance(id)
-		if !found || m.levelOf(r, id) < lvlUpdate {
+		in, by, level := m.askedBy(currentUser(r).ID, id)
+		if level < lvlUpdate {
 			writeErr(w, http.StatusForbidden, "you may not restart one of these homes")
 			return
 		}
 		if !seen[id] {
 			seen[id] = true
-			list = append(list, in)
+			list = append(list, asking{in, by})
 		}
 	}
 	m.mu.Lock()
-	for _, in := range list {
-		if why := canRestart(in, m.getLive(in.ID), req.Kind); why != "" {
+	for _, q := range list {
+		if why := canRestart(q.in, m.getLive(q.in.ID), req.Kind); why != "" {
 			m.mu.Unlock()
 			writeErr(w, http.StatusBadRequest, why)
 			return
 		}
 	}
-	for _, in := range list {
-		m.getLive(in.ID).restartQueued, m.getLive(in.ID).restartKind = true, req.Kind
+	for _, q := range list {
+		m.getLive(q.in.ID).restartQueued, m.getLive(q.in.ID).restartKind = true, req.Kind
 	}
 	m.mu.Unlock()
-	for _, in := range list {
-		m.audit(r, "info", &in, restartWhat[req.Kind]+" (one by one with other homes)")
+	for _, q := range list {
+		m.auditAsOf(r, "info", q.in, q.by, restartWhat[req.Kind]+" (one by one with other homes)")
 	}
 	go m.restartOneByOne(list, req.Kind, currentUser(r).ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (m *Manager) restartOneByOne(list []Instance, kind, userID string) {
-	for n, in := range list {
+func (m *Manager) restartOneByOne(list []asking, kind, userID string) {
+	for n, q := range list {
+		in, by := q.in, q.by
 		if !m.waitBackup(in) {
 			m.mu.Lock()
 			l := m.getLive(in.ID)
 			l.restartQueued, l.restartKind = false, ""
 			m.mu.Unlock()
-			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: in.ID,
-				Text: "Not restarted: " + in.Name + " is still busy with a backup or restore"})
+			m.addEvent(by.file(Event{Level: "warning", Instance: in.Name, InstID: in.ID,
+				Text: "Not restarted: " + in.Name + " is still busy with a backup or restore"}))
 			continue
 		}
 		cur, ok := m.stillMay(userID, in.ID, lvlUpdate)
@@ -260,28 +263,28 @@ func (m *Manager) restartOneByOne(list []Instance, kind, userID string) {
 			l := m.getLive(in.ID)
 			l.restartQueued, l.restartKind = false, ""
 			m.mu.Unlock()
-			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: in.ID,
-				Text: "Not restarted: " + in.Name + " was removed, or the right to restart it was"})
+			m.addEvent(by.file(Event{Level: "warning", Instance: in.Name, InstID: in.ID,
+				Text: "Not restarted: " + in.Name + " was removed, or the right to restart it was"}))
 			continue
 		}
-		in = cur
-		err := m.startRestart(in, kind)
+		in = by.named(cur)
+		err := m.startRestart(by, in, kind)
 		if err == nil && m.waitRestart(in, kind) {
 			continue
 		}
 		if err != nil {
-			m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Text: "Could not " + lower(restartWhat[kind]) + ": " + err.Error()})
+			m.addEvent(by.file(Event{Level: "error", Instance: in.Name, InstID: in.ID, Text: "Could not " + lower(restartWhat[kind]) + ": " + err.Error()}))
 		}
 		m.mu.Lock()
 		if err != nil {
-			m.getLive(in.ID).ended("restart", false, "Could not "+lower(restartWhat[kind])+". Activity says why.")
+			m.getLive(in.ID).ended(by, "restart", false, "Could not "+lower(restartWhat[kind])+". Activity says why.")
 		}
 		var rest []string
 		var left []Instance
 		for _, o := range list[n+1:] {
-			l := m.getLive(o.ID)
+			l := m.getLive(o.in.ID)
 			l.restartQueued, l.restartKind = false, ""
-			left = append(left, o)
+			left = append(left, o.in)
 		}
 		m.mu.Unlock()
 		for _, o := range left {

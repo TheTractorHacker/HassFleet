@@ -124,7 +124,9 @@ func (m *Manager) eraseCustomer(id string, gone []Instance, former, people []str
 	m.history.save()
 	m.mu.Lock()
 	m.events = slices.DeleteFunc(m.events, func(e Event) bool {
-		return e.Customer == id || e.Customer == "" && (homes[e.InstID] || e.InstID == "" && slices.Contains(people, e.UserID))
+		// A line that is nobody's may quote what was theirs.
+		_, was := left[e.InstID]
+		return e.Customer == id || e.Customer == nobody && (was || homes[e.InstID]) || e.Customer == "" && (homes[e.InstID] || e.InstID == "" && slices.Contains(people, e.UserID))
 	})
 	m.mu.Unlock()
 	m.saveEvents()

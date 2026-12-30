@@ -331,14 +331,14 @@ func TestOutcomeOfBackup(t *testing.T) {
 	fake := hatest.New(t)
 	id := addDirect(t, m, newAPI(t, m), "Kantoor", fake.URL)
 	in, _, _ := m.findInstance(id)
-	if !m.runBackup(in, ha.BackupAuto, false) {
+	if !m.runBackup(origin{}, in, ha.BackupAuto, false) {
 		t.Fatal("no backup")
 	}
 	if o := m.testView(id).Outcome; o == nil || o.Kind != "backup" || !o.OK {
 		t.Fatalf("outcome: %+v", o)
 	}
 	fake.FailNextBackup("disk full")
-	m.runBackup(in, ha.BackupAuto, false)
+	m.runBackup(origin{}, in, ha.BackupAuto, false)
 	if o := m.testView(id).Outcome; o == nil || o.OK || strings.Contains(o.Text, "disk full") {
 		t.Fatalf("outcome: %+v", o)
 	}
@@ -376,12 +376,12 @@ func TestOutcomeForACustomer(t *testing.T) {
 // The copy that follows the backup of an update leaves its outcome alone.
 func TestCopyKeepsTheUpdateOutcome(t *testing.T) {
 	l := &live{}
-	l.copied(true, "Backup copied.")
+	l.copied(origin{}, true, "Backup copied.")
 	if l.outcome == nil || l.outcome.Kind != "copy" {
 		t.Fatalf("outcome: %+v", l.outcome)
 	}
 	l.finishUpdate(nil, []string{"Zigbee2MQTT (still 1)"})
-	l.copied(true, "Backup copied.")
+	l.copied(origin{}, true, "Backup copied.")
 	if l.outcome.Kind != "update" || l.outcome.OK {
 		t.Fatalf("outcome: %+v", l.outcome)
 	}

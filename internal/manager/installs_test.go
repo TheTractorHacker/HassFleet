@@ -367,7 +367,7 @@ func TestMovedHomeKeepsReasonsToItsCustomer(t *testing.T) {
 	// Marked as running only now, as when the move fell into the asking.
 	c.m.mu.Lock()
 	l := c.m.getLive(c.mine)
-	l.updating, l.updBegan, l.updGroup, l.updName, l.updRun = time.Now().UTC(), began, c.a, "name-with-A", "r"
+	l.updating, l.upd, l.updRun = time.Now().UTC(), origin{began, c.a, "name-with-A"}, "r"
 	l.updFrom = map[string]ha.Update{"update.a": {Title: "A", Installed: "1"}}
 	l.status = &ha.Status{UpdatesOff: []string{}, Updates: []ha.Update{{EntityID: "update.a", Installed: "1"}}}
 	l.applyReport(&proto.InstallReport{Run: "r", Failed: []ha.InstallFailure{{EntityID: "update.a", Reason: "what-A-has"}}})
@@ -412,13 +412,13 @@ func TestSlowAnswerStaysWithItsCustomer(t *testing.T) {
 		d.userByID(sam.ID).Access = []Grant{{Group: c.b, Level: "manage"}}
 		return nil
 	})
-	asked, _, _ := c.m.findInstance(c.mine)
+	asked, by, _ := c.m.asked(c.mine)
 	if w := c.as(c.boss, "PATCH", "/api/instances/"+c.mine, `{"group":"`+c.b+`"}`); w.Code != 200 {
 		t.Fatalf("move: %d %s", w.Code, w.Body)
 	}
 	r := httptest.NewRequest("POST", "/api/marketplace/accept", nil)
 	r = r.WithContext(context.WithValue(r.Context(), userKey, reqUser{ID: c.boss.ID, Name: c.boss.Username, Role: c.boss.Role}))
-	c.m.auditAsOf(r, "warning", asked, "Marketplace warning not accepted: what-A-has")
+	c.m.auditAsOf(r, "warning", asked, by, "Marketplace warning not accepted: what-A-has")
 	for _, u := range []*User{sam, c.bert} {
 		if strings.Contains(c.seen(t, u, "/api/events"), "Marketplace warning") {
 			t.Errorf("%s reads it", u.Username)

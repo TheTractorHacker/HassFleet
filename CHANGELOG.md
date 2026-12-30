@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.17.2
+
+A home moved to another customer while something is under way: its new customer no longer reads how it went. **Nothing changes in the connector**: the ones you have keep working, and updating them only keeps the version numbers the same.
+
+- Backups, backup copies and restarts, also the ones waiting their turn, now stay with the customer they were asked for, like installing updates does: their lines in **Activity**, their errors and how they ended on the home. So do skipping, checking for updates, replacing the token and accepting the Marketplace warning. Admins see everything, and the earlier customer keeps its lines.
+- Why the last backup failed, which Home Assistant tells without saying when, is not shown to the new customer when it may be from before the move. That also holds while Home Assistant is still busy with a backup HassFleet stopped waiting for. HassFleet now keeps when it happened, so that a restart of HassFleet does not hide it from the customer it belongs to. Right after this update, an earlier reason is not shown to a customer, or to staff of one customer, for a home that has not been with them from the start.
+- A backup failure that may be another customer's, such as one first seen after a home moved away and back, is in **Activity** for those who may see every customer only.
+
 ## 0.17.1
 
 Why an update did not install, and Home Assistant's Marketplace warning. **Update the connectors to 0.17.1** for both. Older connectors keep working.

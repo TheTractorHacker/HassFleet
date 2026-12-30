@@ -81,9 +81,11 @@ type live struct {
 	updRun     string
 	updRunning string
 	updFailed  map[string]ha.InstallFailure
-	updBegan   time.Time // when it was asked for, and whose the home was
-	updGroup   string
-	updName    string // and its name with them
+	upd        origin // what was asked, see origin.go
+	// Whether it backs up first, and the backups there were when it began.
+	updBackup bool
+	updHad    map[string]bool
+	updWiped  int // Manager.wiped then
 	// follow reads this home often; followedOut stops it being started again
 	// for something that never ends. See progress.go.
 	following   bool
@@ -93,6 +95,9 @@ type live struct {
 	// Updates being asked for, not yet marked as running.
 	installing int
 
+	// When the last status that was taken over was asked for. Readings can
+	// overlap, and one asked for before it says nothing newer.
+	readAt time.Time
 	// The last status that listed the backups and when it was read, for the
 	// backup alerts.
 	backupStatus *ha.Status
@@ -111,6 +116,7 @@ type live struct {
 	restartAt      time.Time
 	restartSawDown bool
 	restartQueued  bool
+	restartBy      origin // what was asked, while one runs
 
 	// A backup: which kind, when it started (zero when none runs), whether
 	// it waits for its turn, and whether it is copied after. backupCopies
@@ -120,6 +126,22 @@ type live struct {
 	backupQueued bool
 	backupCopy   bool
 	backupCopies bool
+	backupBy     origin // what was asked, while one runs
+	// The newest backup made for something that was asked.
+	madeID string
+	madeBy origin
+	// A backup HassFleet asked for that failed, until a listing that was asked
+	// for after, with no backup running, has been read. failedWhy is the reason
+	// Home Assistant gave for it, until any listing asked for after it.
+	failedBy  origin
+	failedAt  time.Time
+	failedWhy string
+	// When the last status that listed the backups with none running was asked
+	// for, and whose the home was then. One that is running may yet fail.
+	listed origin
+	// Between when the failed backup that the status shows happened; a zero
+	// failFrom is any time before.
+	failFrom, failSeen time.Time
 	// Whether the connector's owner allows opening through HassFleet.
 	opening bool
 	// Where the connector last connected from, and when a second address
@@ -912,13 +934,9 @@ func (m *Manager) pollLoop() {
 
 // refresh fetches the current status of one instance.
 func (m *Manager) refresh(id string) {
-	var in Instance
-	var found bool
-	m.store.View(func(d *Data) {
-		if p := d.instance(id); p != nil {
-			in, found = *p, true
-		}
-	})
+	// Noted before the home is asked: what is then found to have changed
+	// happened since.
+	in, read, found := m.asked(id)
 	if !found {
 		return
 	}
@@ -939,13 +957,16 @@ func (m *Manager) refresh(id string) {
 		}
 	}
 	cleanStatus(st)
-	backupDays, group := 7, in.Group
+	backupDays, cur := 7, in
 	m.store.View(func(d *Data) {
 		if p := d.instance(id); p != nil {
-			group = p.Group // it may have been moved meanwhile
+			cur = *p // it may have been moved meanwhile
 		}
-		backupDays = d.backupDaysFor(group)
+		backupDays = d.backupDaysFor(cur.Group)
 	})
+	group := cur.Group
+	var keep *backupFailed // to be kept for the next start
+	listed := false
 	now := time.Now().In(m.zoneOf(group))
 	if err == nil && st != nil && !st.NotRunning {
 		m.history.addStatus(id, now, st)
@@ -953,6 +974,9 @@ func (m *Manager) refresh(id string) {
 	var events []Event
 	m.mu.Lock()
 	l := m.getLive(id)
+	if st != nil && read.at.Before(l.readAt) {
+		st = nil // a later reading came first
+	}
 	if err != nil {
 		if in.Mode == "direct" || l.sess != nil {
 			l.lastError = oneLine(err.Error(), maxError)
@@ -970,7 +994,7 @@ func (m *Manager) refresh(id string) {
 		if old != nil && old.NotRunning {
 			old = nil // only shown so far; this one is the baseline
 		}
-		l.notRunning = false
+		l.notRunning, l.readAt = false, read.at
 		broke, fixed := failedChanges(old, st)
 		for _, e := range broke {
 			text := fmt.Sprintf("Integration %s failed to set up (%s)", e.Title, strings.ReplaceAll(e.State, "_", " "))
@@ -985,22 +1009,61 @@ func (m *Manager) refresh(id string) {
 		if news := newUpdates(old, st); len(news) > 0 {
 			events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "New updates: " + strings.Join(news, ", "), Kind: kindUpdates})
 		}
+		l.noteRunBackup(st.Backup.Backups)
+		since, why := l.changedBy(cur), st.Backup.LastFailed
+		// The reason Home Assistant gave for the backup HassFleet asked for:
+		// it is that one's, also when the one before failed for the same.
+		ours := why != "" && why == l.failedWhy && read.at.After(l.failedAt)
+		if ours {
+			since = l.failedBy
+		}
 		if was, now, known := backupChange(l.backupStatus, st, backupDays, l.backupRead, time.Now()); known && was != now {
 			if now {
 				events = append(events, Event{Level: "warning", Instance: in.Name, InstID: id, Kind: kindBackup,
 					Text: fmt.Sprintf("No backup in the last %d days", backupDays)})
 			} else {
-				events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "A new backup was made", Kind: kindBackup})
+				by, newest := read, ""
+				if len(st.Backup.Backups) > 0 {
+					newest = st.Backup.Backups[0].ID
+				}
+				if home, when, ok := m.asked(id); ok && st.Backup.LastBackup != nil {
+					by = l.backupOrigin(home, when, newest, *st.Backup.LastBackup)
+				}
+				events = append(events, by.file(Event{Level: "info", Instance: in.Name, InstID: id, Text: "A new backup was made", Kind: kindBackup}))
 			}
 		}
 		// runBackup reports the failure of a backup HassFleet asked for. While
 		// it copies that backup, a failure is another one's.
-		making := !l.backupAt.IsZero() && l.copying == ""
-		if why := backupFailure(l.backupStatus, st); why != "" && !making {
-			events = append(events, Event{Level: "error", Instance: in.Name, InstID: id, Text: "Backup failed in Home Assistant: " + why, Kind: kindBackup})
+		if why := backupFailure(l.backupStatus, st); why != "" && !l.makingBackup() {
+			events = append(events, since.file(Event{Level: "error", Instance: in.Name, InstID: id, Text: "Backup failed in Home Assistant: " + why, Kind: kindBackup}))
 		}
 		if st.Backup.Available {
+			switch saved := in.BackupFailed; {
+			case why == "":
+				l.failFrom, l.failSeen = time.Time{}, time.Time{}
+			case ours:
+				l.failFrom, l.failSeen = since.at, time.Now()
+			case l.listed.at.IsZero() && saved != nil && saved.Sum == reasonSum(why):
+				// The one that was there before HassFleet started.
+				l.failFrom, l.failSeen = saved.From, saved.Seen
+			case l.backupStatus == nil:
+				l.failFrom, l.failSeen = time.Time{}, time.Now()
+			case why != l.backupStatus.Backup.LastFailed:
+				l.failFrom, l.failSeen = since.at, time.Now()
+			}
 			l.backupStatus, l.backupRead = st, time.Now()
+			if read.at.After(l.failedAt) {
+				l.failedWhy = ""
+			}
+			if !st.Backup.Busy {
+				l.listed, listed = read, true
+				if read.at.After(l.failedAt) {
+					l.failedBy, l.failedAt = origin{}, time.Time{}
+				}
+				if why != "" {
+					keep = &backupFailed{reasonSum(why), l.failFrom, l.failSeen}
+				}
+			}
 		}
 		events = append(events, healthChanges(old, st, in.Name, id)...)
 		l.status, l.lastOK, l.lastError = st, time.Now().UTC(), ""
@@ -1010,9 +1073,16 @@ func (m *Manager) refresh(id string) {
 		}
 		if done, ok, failed := l.updateProgress(st, time.Now()); done {
 			l.finishUpdate(ok, failed)
-			if len(ok) > 0 {
-				m.history.addUpdates(id, now, len(ok))
-				events = append(events, Event{Level: "info", Instance: in.Name, InstID: id, Text: "Updated: " + strings.Join(ok, ", "), Kind: kindUpdateDone})
+			if by := l.outcome.by; len(ok) > 0 {
+				// Counted when it ended, or, for a home that moved, when it was
+				// asked: that is whose these updates are.
+				switch {
+				case by.at.IsZero() || by.group == group:
+					m.history.addUpdates(id, now, len(ok))
+				case m.wiped[id] == l.updWiped: // not deleted with the move
+					m.history.addUpdates(id, by.at.In(now.Location()), len(ok))
+				}
+				events = append(events, by.file(Event{Level: "info", Instance: in.Name, InstID: id, Text: "Updated: " + strings.Join(ok, ", "), Kind: kindUpdateDone}))
 			}
 			if len(failed) > 0 {
 				events = append(events, failureEvents(in, *l.outcome, l.noReason())...)
@@ -1034,11 +1104,36 @@ func (m *Manager) refresh(id string) {
 		l.autoChecked, autoCheck = time.Now(), true
 	}
 	m.mu.Unlock()
+	if listed {
+		m.keepBackupFailure(id, keep)
+	}
 	for _, e := range events {
 		m.addEvent(e)
 	}
 	if autoCheck {
 		go m.autoCheck(id, in.Name)
+	}
+}
+
+// keepBackupFailure notes f with the home, when it is not what is noted.
+func (m *Manager) keepBackupFailure(id string, f *backupFailed) {
+	same := true
+	m.store.View(func(d *Data) {
+		if p := d.instance(id); p != nil {
+			old := p.BackupFailed
+			same = old == f || old != nil && f != nil && old.Sum == f.Sum && old.From.Equal(f.From) && old.Seen.Equal(f.Seen)
+		}
+	})
+	if same {
+		return
+	}
+	if err := m.store.Update(func(d *Data) error {
+		if p := d.instance(id); p != nil {
+			p.BackupFailed = f
+		}
+		return nil
+	}); err != nil {
+		log.Printf("when the last backup failed is not saved: %v", err)
 	}
 }
 
@@ -1111,19 +1206,17 @@ func (l *live) backingUp() bool {
 }
 
 // install starts updates on an instance and follows them, see progress.go.
-func (m *Manager) install(id string, entityIDs []string, backup bool, by ...string) error {
-	var in Instance
-	var found bool
-	// Before the home is read: a move from here on is after the run began.
-	began := time.Now().UTC()
-	m.store.View(func(d *Data) {
-		if p := d.instance(id); p != nil {
-			in, found = *p, true
-		}
-	})
+func (m *Manager) install(id string, entityIDs []string, backup bool, who ...string) error {
+	in, by, found := m.asked(id)
 	if !found {
 		return errors.New("unknown home")
 	}
+	return m.installAsked(by, in, entityIDs, backup, who...)
+}
+
+// installAsked is install for a home that was read, and asked, already.
+func (m *Manager) installAsked(by origin, in Instance, entityIDs []string, backup bool, who ...string) error {
+	id := in.ID
 	if len(entityIDs) == 0 {
 		return errors.New("select at least one update")
 	}
@@ -1159,7 +1252,13 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	l.updating, l.updChecks, l.updFrom = time.Now().UTC(), 0, map[string]ha.Update{}
 	l.updQuiet, l.outcome, l.followedOut = time.Time{}, nil, false
 	l.updRun, l.updRunning, l.updFailed = run, "", nil
-	l.updBegan, l.updGroup, l.updName = began, in.Group, in.Name
+	l.upd, l.updBackup, l.updHad, l.updWiped = by, backup, nil, m.wiped[id]
+	if st := l.backupStatus; st != nil {
+		l.updHad = map[string]bool{}
+		for _, b := range st.Backup.Backups {
+			l.updHad[b.ID] = true
+		}
+	}
 	for _, eid := range entityIDs {
 		from := ha.Update{EntityID: eid, Title: eid}
 		if l.status != nil {
@@ -1177,7 +1276,7 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 	}
 	m.mu.Unlock()
 	if direct != nil {
-		go m.installDirect(direct, in, run, entityIDs, backup)
+		go m.installDirect(by, direct, in, run, entityIDs, backup)
 	}
 	what := "update"
 	if len(entityIDs) > 1 {
@@ -1188,23 +1287,17 @@ func (m *Manager) install(id string, entityIDs []string, backup bool, by ...stri
 		note = ", backup first"
 	}
 	e := Event{Level: "info", Instance: in.Name, InstID: id, Text: "Started " + itoa(len(entityIDs)) + " " + what + note}
-	if len(by) == 3 {
-		e.User, e.UserID, e.IP = by[0], by[1], by[2]
+	if len(who) == 3 {
+		e.User, e.UserID, e.IP = who[0], who[1], who[2]
 	}
-	m.addEvent(e)
+	m.addEvent(by.file(e))
 	return nil
 }
 
-// failureEvents are the lines about the updates that were not installed. They
-// quote the home, so they are of the customer it was with when the run began.
+// failureEvents are the lines about the updates that were not installed.
 func failureEvents(in Instance, o outcome, noReason string) (out []Event) {
-	name := o.name
-	if name == "" {
-		name = in.Name
-	}
 	for _, line := range notUpdatedLines(o.Errors, noReason) {
-		out = append(out, Event{Level: "warning", Instance: name, InstID: in.ID, Text: line, Kind: kindUpdateDone,
-			Customer: o.group, keepCustomer: !o.began.IsZero()})
+		out = append(out, o.by.file(Event{Level: "warning", Instance: in.Name, InstID: in.ID, Text: line, Kind: kindUpdateDone}))
 	}
 	return out
 }

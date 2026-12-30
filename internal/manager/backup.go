@@ -158,8 +158,8 @@ func (m *Manager) loadCopies() {
 					log.Printf("details of backup copy %s not saved: %v", p, err)
 				}
 				in, _, _ := m.findInstance(d.Name())
-				m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: d.Name(),
-					Text: "The details of a backup copy were lost; they are rebuilt from the file (" + c.Date.Format("2 Jan 2006 15:04") + ")"})
+				m.addEvent(c.originIn(in).file(Event{Level: "warning", Instance: in.Name, InstID: d.Name(),
+					Text: "The details of a backup copy were lost; they are rebuilt from the file (" + c.Date.Format("2 Jan 2006 15:04") + ")"}))
 			}
 			c.Name, c.Problem = oneLine(c.Name, 300), oneLine(c.Problem, maxError)
 			m.copies[d.Name()] = append(m.copies[d.Name()], c)
@@ -249,8 +249,8 @@ var errNotEncrypted = errors.New("HassFleet only keeps encrypted backups, and th
 
 // copyBackup downloads a backup into HassFleet, checks it and reports the
 // result, then removes the copies beyond the number to keep. It returns an
-// error when there is no copy.
-func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
+// error when there is no copy. by is what was asked that the copy comes of.
+func (m *Manager) copyBackup(by origin, in Instance, b ha.BackupEntry) error {
 	if b.Agent == "" {
 		return errors.New("this backup is not stored on the home itself, so HassFleet cannot copy it")
 	}
@@ -367,11 +367,11 @@ func (m *Manager) copyBackup(in Instance, b ha.BackupEntry) error {
 		_ = os.Remove(filepath.Join(dir, d.ID+".json"))
 	}
 	if c.Problem != "" {
-		m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup,
-			Text: damagedText(c) + ". The backup in Home Assistant may be damaged too; make a new one"})
+		m.addEvent(by.file(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup,
+			Text: damagedText(c) + ". The backup in Home Assistant may be damaged too; make a new one"}))
 		return nil
 	}
-	m.addEvent(Event{Level: "info", Instance: in.Name, InstID: in.ID, Text: fmt.Sprintf("Backup copied to HassFleet: %s (%s)", backupLabel(b), sizeText(n))})
+	m.addEvent(by.file(Event{Level: "info", Instance: in.Name, InstID: in.ID, Text: fmt.Sprintf("Backup copied to HassFleet: %s (%s)", backupLabel(b), sizeText(n))}))
 	return nil
 }
 
@@ -566,17 +566,25 @@ func (m *Manager) autoCopy(in Instance, l *live) {
 	if _, drop := splitCopies(list, m.keepCopiesOf(in.ID)); slices.ContainsFunc(drop, func(c Copy) bool { return c.ID == b.ID }) {
 		return
 	}
+	// By itself, so it is of now; unless the backup is older than the home's
+	// customer, or was made for something that was asked before.
+	cur, now, found := m.asked(in.ID)
+	if !found {
+		return
+	}
+	by := l.backupOrigin(cur, now, b.ID, b.Date)
+	in = by.named(cur)
 	l.copying = b.ID
 	go func() {
-		err := m.copyBackup(in, b)
+		err := m.copyBackup(by, in, b)
 		m.mu.Lock()
 		l := m.getLive(in.ID)
 		l.copying = ""
 		first := false
 		if err == nil {
-			l.copied(true, "Backup copied.")
+			l.copied(by, true, "Backup copied.")
 		} else {
-			l.copied(false, "Copying a backup failed. Activity says why.")
+			l.copied(by, false, "Copying a backup failed. Activity says why.")
 			if l.copyFailed == nil {
 				l.copyFailed = map[string]time.Time{}
 			}
@@ -586,7 +594,7 @@ func (m *Manager) autoCopy(in Instance, l *live) {
 		}
 		m.mu.Unlock()
 		if first {
-			m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup copy failed: " + err.Error()})
+			m.addEvent(by.file(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup copy failed: " + err.Error()}))
 		}
 	}()
 }
@@ -624,20 +632,21 @@ func canBackup(in Instance, l *live, kind string) string {
 }
 
 // runBackup makes a backup and, when asked, copies it into HassFleet. It
-// reports whether the backup was made.
-func (m *Manager) runBackup(in Instance, kind string, copyIt bool) bool {
+// reports whether the backup was made. by is what was asked.
+func (m *Manager) runBackup(by origin, in Instance, kind string, copyIt bool) bool {
+	in = by.named(in)
 	m.mu.Lock()
 	l := m.getLive(in.ID)
 	l.backupQueued = false
 	if why := canBackup(in, l, kind); why != "" {
 		l.backupKind = ""
-		l.ended("backup", false, "The backup was not made. Activity says why.")
+		l.ended(by, "backup", false, "The backup was not made. Activity says why.")
 		m.mu.Unlock()
-		m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup not made: " + why})
+		m.addEvent(by.file(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup not made: " + why}))
 		return false
 	}
 	start := time.Now().UTC()
-	l.backupKind, l.backupAt, l.backupCopy = kind, start, copyIt
+	l.backupKind, l.backupAt, l.backupCopy, l.backupBy = kind, start, copyIt, by
 	m.mu.Unlock()
 
 	var b *ha.BackupEntry
@@ -663,35 +672,46 @@ func (m *Manager) runBackup(in Instance, kind string, copyIt bool) bool {
 	}
 	cleanBackup(b)
 	if err != nil {
+		// Should the home not be read now, a later listing shows this failure.
+		why, ok := strings.CutPrefix(err.Error(), ha.BackupFailed)
+		if !ok {
+			why = "" // not Home Assistant's reason
+		}
+		m.mu.Lock()
+		l.failedBy, l.failedAt, l.failedWhy = by, time.Now(), shownLine(why, 500)
+		m.mu.Unlock()
 		// Read while the backup still counts as running, so that refresh
 		// does not report this failure a second time.
 		m.refresh(in.ID)
 		m.mu.Lock()
-		l.backupKind, l.backupAt, l.backupCopy = "", time.Time{}, false
-		l.ended("backup", false, "The backup was not made. Activity says why.")
+		l.backupKind, l.backupAt, l.backupCopy, l.backupBy = "", time.Time{}, false, origin{}
+		l.ended(by, "backup", false, "The backup was not made. Activity says why.")
 		m.mu.Unlock()
-		m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup not made: " + err.Error()})
+		m.addEvent(by.file(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup not made: " + err.Error()}))
 		return false
 	}
-	m.addEvent(Event{Level: "info", Instance: in.Name, InstID: in.ID,
-		Text: fmt.Sprintf("Backup made in %s: %s (%s)", shortDuration(time.Since(start)), backupLabel(*b), sizeText(b.Size))})
+	m.mu.Lock()
+	l.madeID, l.madeBy = b.ID, by
+	m.mu.Unlock()
+	m.addEvent(by.file(Event{Level: "info", Instance: in.Name, InstID: in.ID,
+		Text: fmt.Sprintf("Backup made in %s: %s (%s)", shortDuration(time.Since(start)), backupLabel(*b), sizeText(b.Size))}))
 	kind, ok, text := "backup", true, "Backup made."
 	if copyIt {
 		m.mu.Lock()
 		l.copying = b.ID
 		m.mu.Unlock()
 		text = "A copy was kept too."
-		if err := m.copyBackup(in, *b); err != nil {
+		if err := m.copyBackup(by, in, *b); err != nil {
 			kind, ok, text = "copy", false, "The backup was made, but copying it failed. Activity says why."
-			m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup copy failed: " + err.Error()})
+			m.addEvent(by.file(Event{Level: "error", Instance: in.Name, InstID: in.ID, Kind: kindBackup, Text: "Backup copy failed: " + err.Error()}))
 		}
 		m.mu.Lock()
 		l.copying = ""
 		m.mu.Unlock()
 	}
 	m.mu.Lock()
-	l.backupKind, l.backupAt, l.backupCopy = "", time.Time{}, false
-	l.ended(kind, ok, text)
+	l.backupKind, l.backupAt, l.backupCopy, l.backupBy = "", time.Time{}, false, origin{}
+	l.ended(by, kind, ok, text)
 	m.mu.Unlock()
 	m.refresh(in.ID)
 	return true
@@ -706,7 +726,7 @@ func (m *Manager) apiBackup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	in, _, ok := m.need(w, r, lvlUpdate)
+	in, by, _, ok := m.needAsked(w, r, lvlUpdate)
 	if !ok {
 		return
 	}
@@ -726,8 +746,8 @@ func (m *Manager) apiBackup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, why)
 		return
 	}
-	m.audit(r, "info", &in, backupWhat[req.Kind]+copyNote(req.Copy))
-	go m.runBackup(in, req.Kind, req.Copy)
+	m.auditAsOf(r, "info", in, by, backupWhat[req.Kind]+copyNote(req.Copy))
+	go m.runBackup(by, in, req.Kind, req.Copy)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -763,11 +783,11 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "choose the homes to back up")
 		return
 	}
-	var list []Instance
+	var list []asking
 	seen := map[string]bool{}
 	for _, id := range req.IDs {
-		in, _, found := m.findInstance(id)
-		if !found || m.levelOf(r, id) < lvlUpdate {
+		in, by, level := m.askedBy(currentUser(r).ID, id)
+		if level < lvlUpdate {
 			writeErr(w, http.StatusForbidden, "you may not back up one of these homes")
 			return
 		}
@@ -777,29 +797,30 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 		}
 		if !seen[id] {
 			seen[id] = true
-			list = append(list, in)
+			list = append(list, asking{in, by})
 		}
 	}
 	m.mu.Lock()
-	for _, in := range list {
-		if why := canBackup(in, m.getLive(in.ID), req.Kind); why != "" {
+	for _, q := range list {
+		if why := canBackup(q.in, m.getLive(q.in.ID), req.Kind); why != "" {
 			m.mu.Unlock()
 			writeErr(w, http.StatusBadRequest, why)
 			return
 		}
 	}
-	for _, in := range list {
-		l := m.getLive(in.ID)
+	for _, q := range list {
+		l := m.getLive(q.in.ID)
 		l.backupQueued, l.backupKind, l.backupCopy = true, req.Kind, req.Copy
 	}
 	m.mu.Unlock()
-	for _, in := range list {
-		m.audit(r, "info", &in, backupWhat[req.Kind]+copyNote(req.Copy)+" (one by one with other homes)")
+	for _, q := range list {
+		m.auditAsOf(r, "info", q.in, q.by, backupWhat[req.Kind]+copyNote(req.Copy)+" (one by one with other homes)")
 	}
 	userID := currentUser(r).ID
 	go func() {
 		var failed []string
-		for _, in := range list {
+		for _, q := range list {
+			in := q.in
 			cur, ok := m.stillMay(userID, in.ID, lvlUpdate)
 			if !ok {
 				m.mu.Lock()
@@ -809,7 +830,7 @@ func (m *Manager) apiBackupMany(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			// The right to keep the copy may be gone since it was asked.
-			if !m.runBackup(cur, req.Kind, req.Copy && m.mayKeepCopy(userID, in.ID)) {
+			if !m.runBackup(q.by, cur, req.Kind, req.Copy && m.mayKeepCopy(userID, in.ID)) {
 				failed = append(failed, m.labelOf(in))
 			}
 		}
@@ -951,6 +972,11 @@ func (m *Manager) apiLogs(w http.ResponseWriter, r *http.Request) {
 		case err == nil:
 			logs = resp.Logs
 		}
+	}
+	// That took a while: the home may be someone else's by now.
+	if _, still := m.stillMay(currentUser(r).ID, in.ID, lvlView); !still {
+		writeErr(w, http.StatusNotFound, "unknown home")
+		return
 	}
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, redact(err.Error()))

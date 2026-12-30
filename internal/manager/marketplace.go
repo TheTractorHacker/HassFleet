@@ -133,17 +133,17 @@ func (m *Manager) apiAcceptMarketplace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "choose the homes")
 		return
 	}
-	var list []Instance
+	var list []asking
 	seen := map[string]bool{}
 	for _, id := range req.IDs {
-		in, _, found := m.findInstance(id)
-		if !found || m.levelOf(r, id) < lvlUpdate {
+		in, by, level := m.askedBy(currentUser(r).ID, id)
+		if level < lvlUpdate {
 			writeErr(w, http.StatusForbidden, "you may not install updates on one of these homes")
 			return
 		}
 		if !seen[id] {
 			seen[id] = true
-			list = append(list, in)
+			list = append(list, asking{in, by})
 		}
 	}
 	if !req.Agreed {
@@ -160,7 +160,8 @@ func (m *Manager) apiAcceptMarketplace(w http.ResponseWriter, r *http.Request) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 8)
-	for _, in := range list {
+	for _, q := range list {
+		in, by := q.in, q.by
 		slots <- struct{}{}
 		wg.Add(1)
 		go func() {
@@ -171,17 +172,17 @@ func (m *Manager) apiAcceptMarketplace(w http.ResponseWriter, r *http.Request) {
 			// Rights can change while the homes before it are asked.
 			cur, ok := m.stillMay(u.ID, in.ID, lvlUpdate)
 			if ok {
-				user, tried, err = m.acceptMarketplace(cur)
+				user, tried, err = m.acceptMarketplace(by.named(cur))
 			}
 			if err == nil {
 				text := "Marketplace warning accepted"
 				if user != "" {
 					text += " for the Home Assistant user " + user
 				}
-				m.auditAsOf(r, "info", cur, text)
+				m.auditAsOf(r, "info", cur, by, text)
 				m.noteAccepted(in.ID)
 			} else if tried {
-				m.auditAsOf(r, "warning", cur, "Marketplace warning not accepted: "+err.Error())
+				m.auditAsOf(r, "warning", cur, by, "Marketplace warning not accepted: "+err.Error())
 			}
 			if tried {
 				// Also after an error: an answer that got lost may have been a yes.

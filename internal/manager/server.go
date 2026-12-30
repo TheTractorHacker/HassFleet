@@ -721,6 +721,8 @@ type instanceView struct {
 	Marketplace string `json:"marketplace,omitempty"`
 
 	runAt time.Time // when the running update began
+	// Between when the failed backup of the status happened, see live.
+	failFrom, failSeen time.Time
 }
 
 func (m *Manager) view(in Instance, backupDays, level int) instanceView {
@@ -751,6 +753,10 @@ func (m *Manager) view(in Instance, backupDays, level int) instanceView {
 		v.LastOK = &t
 	}
 	v.LastError, v.Status = redact(l.lastError), l.status
+	v.failFrom, v.failSeen = l.failFrom, l.failSeen
+	if v.failSeen.IsZero() {
+		v.failSeen = time.Now()
+	}
 	for i := range v.Copies {
 		v.Copies[i].Problem = redact(v.Copies[i].Problem)
 	}
@@ -817,6 +823,9 @@ func (m *Manager) viewFor(userID, id string) (instanceView, bool) {
 		}
 		if !v.runAt.IsZero() && hidden(spans, v.runAt, v.runAt) {
 			forgetReasons(v.Run)
+		}
+		if hidden(spans, v.failFrom, v.failSeen) {
+			forgetFailedBackup(&v)
 		}
 	}
 	v.OpenBlocker = m.openBlocker(in, allowed, domain)
@@ -1128,6 +1137,7 @@ func (m *Manager) apiRevokeKey(w http.ResponseWriter, r *http.Request) {
 	m.audit(r, "info", &Instance{ID: id, Name: name}, "Connection key revoked")
 	m.endOpen([]string{id})
 	unfollowed := false
+	var run origin // of the update that is no longer followed
 	m.mu.Lock()
 	if l := m.live[id]; l != nil {
 		l.lastSource = ""
@@ -1137,14 +1147,15 @@ func (m *Manager) apiRevokeKey(w http.ResponseWriter, r *http.Request) {
 		// Nothing more is heard from there, so a running update is not left
 		// showing as running.
 		if !l.updating.IsZero() {
-			l.ended("update", false, unfollowedText+".")
+			run = l.upd
+			l.ended(run, "update", false, unfollowedText+".")
 			l.endRun()
 			unfollowed = true
 		}
 	}
 	m.mu.Unlock()
 	if unfollowed {
-		m.addEvent(Event{Level: "warning", Instance: name, InstID: id, Text: unfollowedText, Kind: kindUpdateDone})
+		m.addEvent(run.file(Event{Level: "warning", Instance: name, InstID: id, Text: unfollowedText, Kind: kindUpdateDone}))
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1360,7 +1371,8 @@ func (m *Manager) forget(id string) {
 
 func (m *Manager) apiRefresh(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, _, ok := m.need(w, r, lvlUpdate); !ok {
+	in, by, _, ok := m.needAsked(w, r, lvlUpdate)
+	if !ok {
 		return
 	}
 	// Ask Home Assistant to look for new versions first; a failure there
@@ -1371,8 +1383,7 @@ func (m *Manager) apiRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	m.refresh(id)
 	m.refreshSoon(id)
-	in, _, _ := m.findInstance(id)
-	m.audit(r, "info", &in, "Checked for updates")
+	m.auditAsOf(r, "info", in, by, "Checked for updates")
 	// That took a while: the rights may be gone by now.
 	u := currentUser(r)
 	v, ok := m.viewFor(u.ID, id)
@@ -1429,7 +1440,7 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	in, _, ok := m.need(w, r, lvlManage)
+	in, by, _, ok := m.needAsked(w, r, lvlManage)
 	if !ok {
 		return
 	}
@@ -1472,7 +1483,7 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case moved:
 		if err := m.guardAddress(r.Context(), c); err != nil {
-			m.audit(r, "warning", &in, "A new address did not work: "+trimTo(c.BaseURL, 200))
+			m.auditAsOf(r, "warning", in, by, "A new address did not work: "+trimTo(c.BaseURL, 200))
 			m.writeLocalAddress(w, r, err)
 			return
 		}
@@ -1487,7 +1498,7 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		if moved {
 			what = "A new address did not work: " + trimTo(c.BaseURL, 200)
 		}
-		m.audit(r, "warning", &in, what)
+		m.auditAsOf(r, "warning", in, by, what)
 		m.writeNoConnection(w, r, c.BaseURL, err)
 		return
 	}
@@ -1522,9 +1533,9 @@ func (m *Manager) apiInstanceToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err.Error())
 		return
 	}
-	m.audit(r, "info", &in, "Access token replaced")
+	m.auditAsOf(r, "info", in, by, "Access token replaced")
 	if moved {
-		m.audit(r, "info", &in, "Address changed to "+trimTo(c.BaseURL, 200))
+		m.auditAsOf(r, "info", in, by, "Address changed to "+trimTo(c.BaseURL, 200))
 	}
 	m.refresh(in.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -1550,11 +1561,11 @@ func (m *Manager) apiSkip(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	in, _, ok := m.need(w, r, lvlUpdate)
+	in, by, _, ok := m.needAsked(w, r, lvlUpdate)
 	if !ok {
 		return
 	}
-	if err := m.skip(in, req.EntityIDs); err != nil {
+	if err := m.skip(by.named(in), req.EntityIDs); err != nil {
 		writeActionErr(w, r, err)
 		return
 	}
@@ -1562,7 +1573,7 @@ func (m *Manager) apiSkip(w http.ResponseWriter, r *http.Request) {
 	if len(req.EntityIDs) > 1 {
 		what = itoa(len(req.EntityIDs)) + " updates"
 	}
-	m.audit(r, "info", &in, "Skipped "+what)
+	m.auditAsOf(r, "info", in, by, "Skipped "+what)
 	m.refresh(in.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1576,11 +1587,12 @@ func (m *Manager) apiInstall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, _, ok := m.need(w, r, lvlUpdate); !ok {
+	in, by, _, ok := m.needAsked(w, r, lvlUpdate)
+	if !ok {
 		return
 	}
 	u := currentUser(r)
-	if err := m.install(r.PathValue("id"), req.EntityIDs, req.Backup, u.Name, u.ID, clientIP(r)); err != nil {
+	if err := m.installAsked(by, in, req.EntityIDs, req.Backup, u.Name, u.ID, clientIP(r)); err != nil {
 		writeActionErr(w, r, err)
 		return
 	}

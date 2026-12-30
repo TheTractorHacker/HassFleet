@@ -154,7 +154,7 @@ func TestNewCopyIsNotedBeforeItsCheck(t *testing.T) {
 		_ = json.Unmarshal(raw, &during)
 		return check(file)
 	}
-	if err := m.copyBackup(in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: int64(len(data))}); err != nil {
+	if err := m.copyBackup(origin{}, in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: int64(len(data))}); err != nil {
 		t.Fatal(err)
 	}
 	if during.ID != "abc" || during.Unfinished != 1 {
@@ -173,7 +173,7 @@ func TestEncryptedCopiesOnly(t *testing.T) {
 	sealed := tarOf(index, [2]string{"./homeassistant.tar.gz", secured()})
 	copyIt := func(data []byte, protected bool) (error, int) {
 		in, asked := copiesFrom(t, m, "x", data)
-		err := m.copyBackup(in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: int64(len(data)), Protected: protected})
+		err := m.copyBackup(origin{}, in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: int64(len(data)), Protected: protected})
 		return err, *asked
 	}
 	// Off unless it is switched on.
@@ -291,7 +291,7 @@ func TestCopyOverTheLimitIsNotFetched(t *testing.T) {
 	gigabyte = 100
 	_ = m.store.Update(func(d *Data) error { d.CopyGBHome = 1; return nil })
 	in, asked := copiesFrom(t, m, "x", make([]byte, 101))
-	err := m.copyBackup(in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: 101})
+	err := m.copyBackup(origin{}, in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: 101})
 	if err == nil || !strings.Contains(err.Error(), "per home") || *asked != 0 {
 		t.Fatalf("%v, fetched %d times", err, *asked)
 	}

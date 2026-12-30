@@ -210,7 +210,7 @@ func TestMovedHomeKeepsItsOutcomeToItsCustomer(t *testing.T) {
 	})
 	ended := func(text string) {
 		c.m.mu.Lock()
-		c.m.getLive(c.mine).ended("update", true, text)
+		c.m.getLive(c.mine).ended(origin{}, "update", true, text)
 		c.m.mu.Unlock()
 	}
 	ended("Updated: what A had.")

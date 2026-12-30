@@ -45,18 +45,16 @@ type outcome struct {
 	NoReason string `json:"no_reason,omitempty"`
 	// What is to be said besides Errors, when those are not all that is wrong.
 	Note string `json:"note,omitempty"`
-	// Of an installation: when it was asked for, and whose the home was then.
-	began time.Time
-	group string
-	name  string
+	// What was asked that ended like this, see origin.go.
+	by origin
 }
 
 // since is the start of the time that o tells about.
 func (o *outcome) since() time.Time {
-	if o.began.IsZero() {
+	if o.by.at.IsZero() {
 		return o.At
 	}
-	return o.began
+	return o.by.at
 }
 
 // runItem is one of the updates of a running installation.
@@ -71,19 +69,19 @@ type runItem struct {
 	NeedsAcceptance bool   `json:"needs_acceptance,omitempty"`
 }
 
-// ended records how something ended. Call with m.mu held.
-func (l *live) ended(kind string, ok bool, text string) {
-	l.outcome = &outcome{Kind: kind, OK: ok, At: time.Now().UTC(), Text: oneLine(text, maxError)}
+// ended records how something that was asked for ended. Call with m.mu held.
+func (l *live) ended(by origin, kind string, ok bool, text string) {
+	l.outcome = &outcome{Kind: kind, OK: ok, At: time.Now().UTC(), Text: oneLine(text, maxError), by: by}
 }
 
 // copied records a copy that was made by itself. One follows the backup of an
 // update, so it does not replace how an update or restart ended. Call with
 // m.mu held.
-func (l *live) copied(ok bool, text string) {
+func (l *live) copied(by origin, ok bool, text string) {
 	if o := l.outcome; o != nil && time.Since(o.At) < outcomeFor && (o.Kind == "update" || o.Kind == "restart") {
 		return
 	}
-	l.ended("copy", ok, text)
+	l.ended(by, "copy", ok, text)
 }
 
 // finishUpdate ends a running update with what was and was not installed, as
@@ -105,8 +103,7 @@ func (l *live) finishUpdate(updated, notUpdated []string) {
 	if len(updated) > 0 {
 		text = append(text, "Updated: "+strings.Join(updated, ", ")+".")
 	}
-	l.ended("update", len(notUpdated) == 0, "")
-	l.outcome.began, l.outcome.group, l.outcome.name = l.updBegan, l.updGroup, l.updName
+	l.ended(l.upd, "update", len(notUpdated) == 0, "")
 	l.outcome.Text = oneLine(strings.Join(text, " "), maxEventText)
 	l.outcome.Failed, l.outcome.Errors = failed, missing
 	if missing != nil {
@@ -273,9 +270,8 @@ func (m *Manager) follow(id string) {
 				}
 			}
 			text := "No word on the update after " + shortDuration(updateWait) + "; check the home."
-			l.ended("update", false, strings.Join(append(notUpdatedLines(known, ""), text), " "))
+			l.ended(l.upd, "update", false, strings.Join(append(notUpdatedLines(known, ""), text), " "))
 			l.outcome.Errors = known
-			l.outcome.began, l.outcome.group, l.outcome.name = l.updBegan, l.updGroup, l.updName
 			gaveUp = *l.outcome
 			for _, e := range known {
 				l.outcome.Failed = append(l.outcome.Failed, e.EntityID)
@@ -290,7 +286,7 @@ func (m *Manager) follow(id string) {
 			for _, e := range failureEvents(in, gaveUp, "") {
 				m.addEvent(e)
 			}
-			m.addEvent(Event{Level: "warning", Instance: in.Name, InstID: id, Text: "No word on the update after " + shortDuration(updateWait) + "; check the home", Kind: kindUpdateDone})
+			m.addEvent(gaveUp.by.file(Event{Level: "warning", Instance: in.Name, InstID: id, Text: "No word on the update after " + shortDuration(updateWait) + "; check the home", Kind: kindUpdateDone}))
 			continue
 		}
 		changed := false

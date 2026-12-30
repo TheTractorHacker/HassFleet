@@ -71,17 +71,17 @@ func (l *live) applyReport(r *proto.InstallReport) (news bool) {
 func (l *live) endRun() {
 	l.updating, l.updFrom, l.updChecks, l.updQuiet = time.Time{}, nil, 0, time.Time{}
 	l.updRun, l.updRunning, l.updFailed = "", "", nil
-	l.updBegan, l.updGroup, l.updName = time.Time{}, "", ""
+	l.upd, l.updBackup, l.updHad = origin{}, false, nil
 }
 
 // runBegan is when the running installation was asked for. What it says is of
 // that time: the home may change customer while the home is asked or while it
 // installs. Call with m.mu held.
 func (l *live) runBegan() time.Time {
-	if l.updBegan.IsZero() {
+	if l.upd.at.IsZero() {
 		return l.updating
 	}
-	return l.updBegan
+	return l.upd.at
 }
 
 // failures are the updates of the running installation that are not in. Call
@@ -134,7 +134,7 @@ func notUpdatedLines(list []updateError, noReason string) (lines []string) {
 }
 
 // installDirect installs on a direct connection and keeps track of what fails.
-func (m *Manager) installDirect(c *ha.Client, in Instance, run string, entityIDs []string, backup bool) {
+func (m *Manager) installDirect(by origin, c *ha.Client, in Instance, run string, entityIDs []string, backup bool) {
 	failures := 0
 	err := c.Install(context.Background(), entityIDs, backup, func(running string, failed *ha.InstallFailure) {
 		report := &proto.InstallReport{Run: run, Running: running}
@@ -154,6 +154,6 @@ func (m *Manager) installDirect(c *ha.Client, in Instance, run string, entityIDs
 		}
 	})
 	if err != nil && failures == 0 {
-		m.addEvent(Event{Level: "error", Instance: in.Name, InstID: in.ID, Text: "Update failed: " + err.Error(), Kind: kindUpdateDone})
+		m.addEvent(by.file(Event{Level: "error", Instance: in.Name, InstID: in.ID, Text: "Update failed: " + err.Error(), Kind: kindUpdateDone}))
 	}
 }

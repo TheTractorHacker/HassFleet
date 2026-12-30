@@ -24,7 +24,7 @@ func TestBackupCopyIsLimited(t *testing.T) {
 	in := Instance{ID: "x", Name: "Kantoor", Mode: "direct", URL: srv.URL, EncToken: m.store.seal("token")}
 	copyIt := func(size int64, want string) {
 		t.Helper()
-		err := m.copyBackup(in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: size})
+		err := m.copyBackup(origin{}, in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: size})
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("size %d: %v, want %q", size, err, want)
 		}

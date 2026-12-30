@@ -55,10 +55,29 @@ type Instance struct {
 	// Former are the customers it was with before, oldest first. What is
 	// from then stays theirs, see tenancy.go.
 	Former []Former `json:"former,omitempty"`
+	// BackupFailed is which reason the last backup failed for, as last listed,
+	// and between when that happened. Home Assistant does not say when, so it
+	// is kept for the next start.
+	BackupFailed *backupFailed `json:"backup_failed,omitempty"`
 	// Guard: the direct address was entered since HassFleet checks them, so
 	// it may not lead back to HassFleet's machine, see direct.go. Addresses
 	// saved before keep working as they did.
 	Guard bool `json:"guard_address,omitempty"`
+}
+
+// backupFailed: see Instance.BackupFailed; From and Seen are live.failFrom and
+// failSeen. Sum is of the reason, see reasonSum: its words may name what was a
+// former customer's, and are not kept.
+type backupFailed struct {
+	Sum  string    `json:"sum"`
+	From time.Time `json:"from,omitzero"`
+	Seen time.Time `json:"seen"`
+}
+
+// reasonSum tells one reason from another without keeping it.
+func reasonSum(why string) string {
+	sum := sha256.Sum256([]byte(why))
+	return hex.EncodeToString(sum[:])
 }
 
 // Data is everything persisted in hassfleet.json.

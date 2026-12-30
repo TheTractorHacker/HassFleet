@@ -15,7 +15,7 @@ import (
 func TestCustomerOutcomeDoesNotPointAtActivity(t *testing.T) {
 	c := newCustomers(t)
 	c.m.mu.Lock()
-	c.m.getLive(c.mine).ended("backup", false, "The backup was not made. Activity says why.")
+	c.m.getLive(c.mine).ended(origin{}, "backup", false, "The backup was not made. Activity says why.")
 	c.m.mu.Unlock()
 	if s := c.seen(t, c.anna, "/api/instances/"+c.mine); strings.Contains(s, "Activity says why") || !strings.Contains(s, "Your IT team can see why.") {
 		t.Errorf("customer: %s", s)

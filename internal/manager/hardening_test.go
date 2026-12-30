@@ -331,10 +331,10 @@ func TestWhatInstancesSayIsBounded(t *testing.T) {
 		t.Errorf("services: %d %v", len(services), err)
 	}
 	in, _, _ := m.findInstance(id)
-	if err := m.startRestart(in, ha.RestartCore); err == nil || len(err.Error()) > 1000 || strings.ContainsAny(err.Error(), "\r\n\u2028") {
+	if err := m.startRestart(origin{}, in, ha.RestartCore); err == nil || len(err.Error()) > 1000 || strings.ContainsAny(err.Error(), "\r\n\u2028") {
 		t.Errorf("a refusal is not bounded: %v", err == nil)
 	}
-	m.runBackup(in, ha.BackupCore, false)
+	m.runBackup(origin{}, in, ha.BackupCore, false)
 	if m.countEvents(func(e Event) bool { return strings.HasPrefix(e.Text, "Backup made in ") && len(e.Text) < 500 }) != 1 {
 		t.Error("backup name not bounded")
 	}
@@ -451,7 +451,7 @@ func TestBackupOfUnknownSizeIsNotCopied(t *testing.T) {
 	defer srv.Close()
 	in := Instance{ID: "x", Name: "Kantoor", Mode: "direct", URL: srv.URL, EncToken: m.store.seal("token")}
 	for _, size := range []int64{0, -1} {
-		err := m.copyBackup(in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: size, Date: time.Now()})
+		err := m.copyBackup(origin{}, in, ha.BackupEntry{ID: "abc", Agent: "backup.local", Size: size, Date: time.Now()})
 		if err == nil || !strings.Contains(err.Error(), "how big") {
 			t.Fatalf("size %d: %v", size, err)
 		}

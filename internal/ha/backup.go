@@ -133,6 +133,10 @@ func (bi *backupInfoRaw) lastFailure() string {
 	return ""
 }
 
+// BackupFailed begins the error of a backup that Home Assistant says failed;
+// its reason follows.
+const BackupFailed = "the backup failed: "
+
 // BackupPoll is how often Backup asks whether the backup is done.
 var BackupPoll = 3 * time.Second
 
@@ -231,7 +235,7 @@ func (c *Client) Backup(ctx context.Context, kind string) (*BackupEntry, error) 
 		}
 		// A quick backup can start and fail between two looks.
 		if why := bi.lastFailure(); why != "" && (sawBusy || why != before.lastFailure()) {
-			return nil, errors.New("the backup failed: " + why)
+			return nil, errors.New(BackupFailed + why)
 		}
 		if sawBusy || time.Since(start) > 30*time.Second {
 			return nil, errors.New("Home Assistant made no backup; check its log")

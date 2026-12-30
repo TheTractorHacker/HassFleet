@@ -245,24 +245,30 @@ func (m *Manager) isAdmin(r *http.Request) bool { return currentUser(r).Role == 
 // need loads the instance in the path and checks the caller's level. An
 // instance the caller may not see answers as unknown.
 func (m *Manager) need(w http.ResponseWriter, r *http.Request, want int) (Instance, int, bool) {
+	in, _, days, ok := m.needAsked(w, r, want)
+	return in, days, ok
+}
+
+// needAsked is need for what is then asked of the home: by is of the same
+// reading as the rights, so a move is before or after both.
+func (m *Manager) needAsked(w http.ResponseWriter, r *http.Request, want int) (in Instance, by origin, days int, ok bool) {
 	id := r.PathValue("id")
-	var in Instance
-	var lv, days int
+	var lv int
 	m.store.View(func(d *Data) {
 		days = d.BackupDays
-		if p := d.instance(id); p != nil {
-			in, lv, days = *p, d.level(d.userByID(currentUser(r).ID), p), d.backupDaysFor(p.Group)
+		if in, by, ok = d.asked(id); ok {
+			lv, days = d.level(d.userByID(currentUser(r).ID), d.instance(id)), d.backupDaysFor(in.Group)
 		}
 	})
 	if lv == lvlNone {
 		writeErr(w, http.StatusNotFound, "unknown home")
-		return in, days, false
+		return in, by, days, false
 	}
 	if lv < want {
 		writeErr(w, http.StatusForbidden, "you may not do this for "+in.Name)
-		return in, days, false
+		return in, by, days, false
 	}
-	return in, days, true
+	return in, by, days, true
 }
 
 // stepUpOK checks the caller's password and code again and answers 403

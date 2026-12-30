@@ -747,13 +747,13 @@ func (m *Manager) audit(r *http.Request, level string, in *Instance, text string
 	m.addEvent(e)
 }
 
-// auditAsOf is audit for the answer of a home that was asked as in: the home
-// may have changed customer while it was slow to answer, and what it said
-// stays with the customer it was asked for.
-func (m *Manager) auditAsOf(r *http.Request, level string, in Instance, text string) {
+// auditAsOf is audit for what was asked of a home before: it may have changed
+// customer meanwhile, such as while it was slow to answer, and the line stays
+// with the customer it was asked for.
+func (m *Manager) auditAsOf(r *http.Request, level string, in Instance, by origin, text string) {
 	e := auditLine(r, level, text)
-	e.Instance, e.InstID, e.Customer, e.keepCustomer = in.Name, in.ID, in.Group, true
-	m.addEvent(e)
+	e.Instance, e.InstID = in.Name, in.ID
+	m.addEvent(by.file(e))
 }
 
 func auditLine(r *http.Request, level, text string) Event {

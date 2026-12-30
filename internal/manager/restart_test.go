@@ -128,7 +128,7 @@ func TestRestartThroughConnector(t *testing.T) {
 	waitFor(t, "online", func() bool { v := m.testView(id); return v.Online && v.Status != nil })
 
 	in, _, _ := m.findInstance(id)
-	if err := m.startRestart(in, ha.RestartHost); err != nil {
+	if err := m.startRestart(origin{}, in, ha.RestartHost); err != nil {
 		t.Fatal(err)
 	}
 	if !m.waitRestart(in, ha.RestartHost) {

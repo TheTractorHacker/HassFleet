@@ -26,11 +26,11 @@ func TestQueuedRestartUsesTheInstanceAndRightsOfThatMoment(t *testing.T) {
 	stale, _, _ := m.findInstance(id)
 	stale.URL = "http://127.0.0.1:1"
 
-	m.restartOneByOne([]Instance{stale}, ha.RestartCore, nobody.ID)
+	m.restartOneByOne([]asking{{in: stale}}, ha.RestartCore, nobody.ID)
 	if n := len(fake.Restarts()); n != 0 || !m.hasEvent("Een", "Not restarted") {
 		t.Fatalf("restarted %d times without the right", n)
 	}
-	m.restartOneByOne([]Instance{stale}, ha.RestartCore, admin.ID)
+	m.restartOneByOne([]asking{{in: stale}}, ha.RestartCore, admin.ID)
 	if n := len(fake.Restarts()); n != 1 {
 		t.Fatalf("restarted %d times at the current address", n)
 	}

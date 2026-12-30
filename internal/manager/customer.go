@@ -253,6 +253,10 @@ func redactView(v *instanceView, in Instance) {
 		v.LastError = "HassFleet cannot reach it"
 	}
 	v.Status = customerStatus(v.Status)
+	// Why a backup from before failed is theirs not to read either.
+	if from, ok := in.ownSince(); !ok || !from.IsZero() && v.failFrom.Before(from) {
+		forgetFailedBackup(v)
+	}
 	// A running update that began before the home was theirs keeps its errors.
 	if from, ok := in.ownSince(); !ok || !from.IsZero() && v.runAt.Before(from) {
 		forgetReasons(v.Run)
@@ -290,6 +294,16 @@ func redactView(v *instanceView, in Instance) {
 		copies = append(copies, c)
 	}
 	v.Copies = copies
+}
+
+// forgetFailedBackup takes why the last backup failed out of a view.
+func forgetFailedBackup(v *instanceView) {
+	if v.Status == nil || v.Status.Backup.LastFailed == "" {
+		return
+	}
+	st := *v.Status // the home's own is shared
+	st.Backup.LastFailed = ""
+	v.Status = &st
 }
 
 // ownSince is from when what is known of in belongs to its customer. The zero
