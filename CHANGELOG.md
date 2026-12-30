@@ -8,6 +8,8 @@ A home moved to another customer while something is under way: its new customer 
 - Why the last backup failed, which Home Assistant tells without saying when, is not shown to the new customer when it may be from before the move. That also holds while Home Assistant is still busy with a backup HassFleet stopped waiting for. HassFleet now keeps when it happened, so that a restart of HassFleet does not hide it from the customer it belongs to. Right after this update, an earlier reason is not shown to a customer, or to staff of one customer, for a home that has not been with them from the start.
 - A backup failure that may be another customer's, such as one first seen after a home moved away and back, is in **Activity** for those who may see every customer only.
 
+**Going back to 0.17.1** works on the same data. A HassFleet backup made by 0.17.2 cannot be restored on 0.17.1, so download one before you update, and 0.17.1 shows a moved home's new customer the earlier backup failure again.
+
 ## 0.17.1
 
 Why an update did not install, and Home Assistant's Marketplace warning. **Update the connectors to 0.17.1** for both. Older connectors keep working.
